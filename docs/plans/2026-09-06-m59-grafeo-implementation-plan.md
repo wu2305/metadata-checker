@@ -89,9 +89,12 @@ session 仍使用已发布扫描栈，不启用准备格式。重新接线必须
 
 > 授权：用户在[本会话](https://app.devin.ai/sessions/49da50eb73f74cb694eba7ae7136af82)明确授权补充各阶段验收目标并开始第一包。本节补充已批准 M59
 > plan 的切换门槛，不回写历史结论，也不代表任何阶段已验收通过。
-> 临时基线：第一包从 57aeed3990caaa9a762dfbe125d113eb2dc7ce69 建功能分支，
-> PR 暂以 codex/reconcile-github-branches 为 base 并依赖 PR #50；PR #50 合入后，
-> 后续 PR 应转以 main 为 base。
+> 首片历史基线：source-gold 首片从 57aeed3990caaa9a762dfbe125d113eb2dc7ce69 建功能分支；
+> PR #51 当时以 codex/reconcile-github-branches 为 base 并依赖 PR #50。
+> 当前基线（2026-11-22）：PR #50 已通过 merge commit
+> <code>968b6184bbf24814fddf57e4fe9130e4f52121ba</code> 合入 <code>main</code>；PR #51 已关闭，
+> 并在正文顶部指向接续的 [PR #52](https://cnb.cool/wu2305/metadata-checker/-/pulls/52)，
+> 后者以 <code>main</code> 为 base。首片的 source-gold 子集有 CI 证据，但 S1 尚未整体通过。
 
 ### S1：固定源数据的独立图事实 gold（启动中）
 
@@ -140,5 +143,5 @@ M59-REPLAY 状态为 queued；其真实全量重建与图产物正确性是 D1 �
 M59-BASELINE 状态为 deferred，单独排期且不能替代 D1 正确性验收。若 deferred / draft
 事实能力属于目标图完整性范围，须显式提升为相应阶段的 gate；否则标为未支持/未知。
 
-当前状态：S1 第一包实施中；完整来源矩阵、origin_file / ownership、跨页局部模型
-隔离及 M59-PATH 尚未通过。S2–S4 均未开始/未通过。
+当前状态：S1 source-gold 首片已交付并有 PR #51 CI 证据；完整来源矩阵、origin_file /
+ownership、跨页局部模型隔离及 M59-PATH 尚未通过。S2–S4 均未开始/未通过。

@@ -8,9 +8,13 @@
 
 本节按用户在[本会话](https://app.devin.ai/sessions/49da50eb73f74cb694eba7ae7136af82)的授权补充切换前验收状态；详细 stage acceptance 见
 [M59 实施计划的 2026-11-22 门禁](../../plans/2026-09-06-m59-grafeo-implementation-plan.md#2026-11-22-切换前四阶段事实验收门禁)。
-本包临时基于集成 tip 57aeed3990caaa9a762dfbe125d113eb2dc7ce69，PR 暂以
-codex/reconcile-github-branches 为 base 并依赖 PR #50；#50 合入后后续 PR 转以
-main 为 base。本节是验收计划与当前状态，不是实现或通过记录。
+首片历史基线：本包起自集成 tip 57aeed3990caaa9a762dfbe125d113eb2dc7ce69；PR #51
+当时以 codex/reconcile-github-branches 为 base 并依赖 PR #50。本节记录的是验收计划，
+不是阶段通过结论。
+当前基线（2026-11-22）：PR #50 已通过 merge commit
+<code>968b6184bbf24814fddf57e4fe9130e4f52121ba</code> 合入 <code>main</code>；PR #51 已关闭，
+并在正文顶部指向接续的 [PR #52](https://cnb.cool/wu2305/metadata-checker/-/pulls/52)，
+后者以 <code>main</code> 为 base。source-gold 首片有 CI 证据，但 S1 尚未整体通过。
 
 - **S1：启动中。** 本包建立固定 .spg / .tbl 源夹具及 Grafeo 全量、重开、
   no-op、被引目标页改写的独立事实断言。断言以源 JSON 为依据，不读取 redb 作为
