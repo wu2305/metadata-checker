@@ -133,11 +133,8 @@ impl GraphStoreError {
         text.match_indices(code).any(|(start, _)| {
             // 码的左边界同样要比：否则 `FOO_GRAPH_OWNERSHIP_SCHEMA_STALE`
             // 这类拼接文本会命中后缀。
-            let left_ok = start == 0
-                || !text[..start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(is_code_char);
+            let left_ok =
+                start == 0 || !text[..start].chars().next_back().is_some_and(is_code_char);
             let rest = &text[start + code.len()..];
             let right_ok = !rest.chars().next().is_some_and(is_code_char);
             left_ok && right_ok
