@@ -24,6 +24,14 @@
 //! 与 `graph_redb` 的 `open_with_ownership` / `replace_ownership_ledgers` /
 //! `ownership_ledgers` 同名能力，落在同一批 `IndexState` 节点上。扫描编排侧
 //! （`src/scanner/`）此包不动，`.grafeo` + ownership 的入口仍 fail-closed。
+//!
+//! **入口分工（写入控制）**：带绑定的是 `open_with_ownership` /
+//! `open_read_only_with_ownership`；未绑定的 `open` / `open_read_only` 一旦
+//! 发现库上有任何 ownership marker 就拒载 `GRAPH_PROJECT_BINDING_REQUIRED`。
+//! 不设这道闸的话，普通扫描会往绑定库里写图而不动账本、未绑定读又能把别人的
+//! 库当普通图读出来，绑定形同虚设。口径与 redb 一侧一致的是这条**结论**
+//! （未绑定入口不碰绑定库），不是逐条实现路径：grafeo 不做 redb 的
+//! `open_for_project` 准备态，也不把损坏场景的错误码改成 STALE。
 
 use crate::diff_refresh::DiffRefreshCheckpoint;
 use crate::graph::{Edge, FileState, Node, NodeType};
@@ -133,9 +141,17 @@ fn is_ownership_marker_key(key: &str) -> bool {
 /// 构造一条 ownership 拒载错误。
 ///
 /// 统一走 `GraphStoreError::OpenFailed`：`code()` 只按变体取码，ownership 的
-/// 三种稳定错误（STALE / REQUIRED / MISMATCH）都靠 reason 文本承载，与 redb
-/// 侧 `anyhow::bail!("GRAPH_...")` 的文本形态一致。做成 `OpenFailed` 而不是
-/// `Corrupted` 是因为这些状态**都可通过从源重建解决**，不是数据损坏。
+/// 三种稳定错误（STALE / REQUIRED / MISMATCH）都靠 reason 文本承载，形态上
+/// 与 redb 侧 `anyhow::bail!("GRAPH_...")` 一致（同样是「稳定错误码 + 说明」
+/// 的一段文本）。做成 `OpenFailed` 而不是 `Corrupted` 是因为这些状态**都可
+/// 通过从源重建解决**，不是数据损坏。
+///
+/// 注意**不是**逐条错误码的完全对齐：真正坏掉的持久化数据（账本 JSON 解不
+/// 出来、账本 key 与 payload 分叉、未知 `IndexState` key）在这里保持
+/// `DeserializeFailed` / `Corrupted`，而 redb 侧同一份坏库报的是
+/// `GRAPH_OWNERSHIP_SCHEMA_STALE`。这条差异是有意的——「库坏了」和「打开
+/// 方式不对」应当给出不同的可执行结论，硬把损坏改说成 STALE 会诱导调用方
+/// 去换个绑定重试。
 fn ownership_stale(reason: &str) -> GraphStoreError {
     GraphStoreError::OpenFailed {
         path: "<grafeo>".to_string(),
@@ -145,9 +161,10 @@ fn ownership_stale(reason: &str) -> GraphStoreError {
 
 /// 断言一条 ownership marker 判定成立；不成立就按拒绝载入处理。
 ///
-/// `reason` 必须带稳定错误码前缀（`GRAPH_OWNERSHIP_SCHEMA_STALE` /
+/// `reason` 必须**以**稳定错误码开头（`GRAPH_OWNERSHIP_SCHEMA_STALE` /
 /// `GRAPH_PROJECT_BINDING_*`）：调用方与诊断层按前缀分流，这是两后端共用的
-/// 唯一可 grep 证据。
+/// 唯一可 grep 证据。判定侧对应 `GraphStoreError::reason_code_is`，它按「码 +
+/// 边界（文本结束 / `:` / 空白）」比对，不做任意位置子串匹配。
 fn ensure_marker(condition: bool, reason: &str) -> GraphStoreResult<()> {
     if condition {
         return Ok(());
@@ -342,6 +359,10 @@ impl GrafeoGraphStore {
     ///
     /// **路径须以 `.grafeo` 结尾**：grafeo 对新路径按扩展名选存储格式，
     /// 只有单文件格式支持 `open_read_only`（共享读），目录格式是 legacy WAL 布局。
+    ///
+    /// **这是未绑定入口**：库上只要留着任何 ownership 记录（4 个 marker 之一），
+    /// 就直接拒载 `GRAPH_PROJECT_BINDING_REQUIRED`，见
+    /// `reject_unbound_open_of_owned_database`。
     pub fn open(path: impl AsRef<Path>) -> GraphStoreResult<Self> {
         let path = path.as_ref();
         let db = GrafeoDB::with_config(Config::persistent(path)).map_err(|err| {
@@ -352,15 +373,74 @@ impl GrafeoGraphStore {
         })?;
         let mut store = Self::attach(db);
         store.rebuild_lookups()?;
+        store.reject_unbound_open_of_owned_database()?;
         Ok(store)
     }
 
     /// 以只读方式打开已有库（多进程共享读，不回放 WAL、不允许写）
+    ///
+    /// 与 `open` 共用同一道未绑定拒载闸：只读入口同样不许读绑定库，否则
+    /// 「换个入口就能看别人的库」这条越权读永远绕得过去。
     pub fn open_read_only(path: impl AsRef<Path>) -> GraphStoreResult<Self> {
         let path = path.as_ref();
         let db = GrafeoDB::open_read_only(path).map_err(|err| GraphStoreError::OpenFailed {
             path: path.display().to_string(),
             reason: err.to_string(),
+        })?;
+        let mut store = Self::attach(db);
+        store.rebuild_lookups()?;
+        store.reject_unbound_open_of_owned_database()?;
+        Ok(store)
+    }
+
+    /// 未绑定入口的拒载闸：磁盘上存在任一 ownership marker 即拒绝打开。
+    ///
+    /// 为什么需要这道闸：`open` / `open_read_only` 是普通扫描（`scanner::indexer`）、
+    /// runtime 读侧与所有未带项目绑定的调用方会走的入口，它们不知道绑定、也不校验
+    /// 绑定。若放行，两条真实的坏后果是：
+    /// 1. **写污染**：普通 `--build-graph` 会往一个已绑定库写节点、`file_state:`、
+    ///    `scanner_entry:`，甚至顺着 `sync_ownership_records` 之外的路径改侧状态；
+    ///    账本（`origin_file:` 记录）说的是「这些文件贡献了哪些事实」，而普通扫描
+    ///    改图却不动账本，两边就此分叉，绑定方下次打开读到的是「账本与图对不上」的健康库。
+    /// 2. **越权读**：不给绑定就能把别人项目的库当普通图读出来，项目绑定形同虚设。
+    ///
+    /// 判据取「任一 marker 存在」（含残缺 marker）而不是「4 个 marker 齐」：残缺
+    /// marker 正说明这个库处于 ownership 状态机里，交给普通路径去「顺手修一下」
+    /// 只会把可诊断的坏库洗成看不出来的坏库。同理不区分
+    /// `project_binding_schema_version` 单独存在的准备态库——它已经声明了绑定意图，
+    /// 不属于未绑定入口的处理范围。
+    ///
+    /// 错误码用 `GRAPH_PROJECT_BINDING_REQUIRED` 而不是 STALE：库没坏，是打开方式
+    /// 不对，换成带绑定的入口（`open_with_ownership` / `open_read_only_with_ownership`）
+    /// 就能读。这也是 spec `2026-09-21-project-binding-gate-design.md` 第 3 条
+    /// 「未绑定 open / readonly / scanner 不能访问绑定库」的落地位置。
+    fn reject_unbound_open_of_owned_database(&self) -> GraphStoreResult<()> {
+        if self.disk_ownership_markers().iter().any(Option::is_some) {
+            return Err(ownership_stale(
+                "GRAPH_PROJECT_BINDING_REQUIRED: this graph declares project ownership; open it with its project binding (open_with_ownership / open_read_only_with_ownership)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 底层原始入口：**不设未绑定拒载闸**，只重建查找表。
+    ///
+    /// 只有测试用得上它，所以整段落在 `cfg(test)` 之外但标了 `#[doc(hidden)]`——
+    /// 集成测试（`tests/`）在本 crate 结构下拿不到 `pub(crate)`，而「坏库 / 半写库」
+    /// 这类现场必须绕过生产入口才造得出来、才读得回原值：
+    /// - 造坏 marker、事后核对磁盘值有没有被补写（`test_*` 三件套的前置）；
+    /// - 断言未绑定入口拒载之后库内容一个字节没动。
+    ///
+    /// 生产代码不得调用：它存在的意义恰恰是**能**打开绑定库，而这正是生产入口
+    /// 要挡的事。除了 `test_` 前缀，方法名里也写明 raw。
+    #[doc(hidden)]
+    pub fn test_open_raw(path: impl AsRef<Path>) -> GraphStoreResult<Self> {
+        let path = path.as_ref();
+        let db = GrafeoDB::with_config(Config::persistent(path)).map_err(|err| {
+            GraphStoreError::OpenFailed {
+                path: path.display().to_string(),
+                reason: err.to_string(),
+            }
         })?;
         let mut store = Self::attach(db);
         store.rebuild_lookups()?;
@@ -474,6 +554,12 @@ impl GrafeoGraphStore {
     // 才能造出来。集成测试（`tests/m59_p2_grafeo_ownership_tests.rs`）在当前
     // crate 结构下拿不到 `pub(crate)` 可见性，所以这里选择显式暴露而不另建
     // 一套 feature 或给生产路径加后门开关。
+    //
+    // 配对使用 `GrafeoGraphStore::test_open_raw`：生产入口 `open()` 加了未绑定
+    // 拒载闸之后，已绑定库只能经 raw 入口拿到可写的测试句柄。这些方法本身
+    // 不改生产路径语义（生产代码不调用它们），但**默认构建里任何 crate 使用者
+    // 都能调用**——`#[doc(hidden)]` 挡的是文档，不是编译期。这是刻意的：能写
+    // 这个库文件的人本来就能用文件工具改坏它。
     // ------------------------------------------------------------------
 
     /// 直接覆盖/新建一条 `IndexState` 记录（绕过一切校验）。
@@ -568,10 +654,11 @@ impl GrafeoGraphStore {
 
     /// 库里是否已有任何持久化内容（节点、边、侧状态、账本都算）。
     ///
-    /// 与 redb `ensure_or_initialize_ownership` 的 `populated` 判据对齐：判的是
-    /// 「这个库曾经存过东西」，不是「图好不好看」。`IndexState` 节点不能算进
-    /// 项目图，但属于库里已有的内容，必须算——否则一个只写过 checkpoint 的
-    /// 库会被误认为空库而被补上 ownership marker。
+    /// 判的是「这个库曾经存过东西」，不是「图好不好看」。`IndexState` 节点不能
+    /// 算进项目图，但属于库里已有的内容，必须算——否则一个只写过 checkpoint
+    /// 的库会被误认为空库而被补上 ownership marker。redb
+    /// `ensure_or_initialize_ownership` 的 `populated` 判据同理而不同形（那边判
+    /// 表非空），这里按我们自己能看到的四类内容逐项判。
     fn ownership_database_is_populated(&self) -> GraphStoreResult<bool> {
         if !self.node_ids.is_empty() || self.edge_count()? > 0 {
             return Ok(true);
@@ -635,9 +722,13 @@ impl GrafeoGraphStore {
 
     /// 严格校验磁盘上的 marker 与本句柄的绑定是否匹配。
     ///
-    /// 判定顺序刻意与 redb `validate_ownership_markers` 一致：先版本、再绑定、
-    /// 最后完整性。先报版本是因为「版本不认识」比「绑定不对」更靠上游——版本
-    /// 都不认识时谈绑定没有意义。
+    /// 判定顺序刻意固定为「版本 → 账本版本 → 绑定 schema → 绑定值」，
+    /// 与 redb `validate_ownership_markers` 同序：先报版本是因为「版本不认识」
+    /// 比「绑定不对」更靠上游——版本都不认识时谈绑定没有意义。
+    ///
+    /// 顺序本身是被测的契约：同时坏两个 marker 时报的是**先命中的那一条**
+    /// （见 `m59_p2_grafeo_ownership_tests::two_broken_markers_report_the_first_failing_check`），
+    /// 重排这四行会改变诊断结论。
     fn validate_ownership_markers(&self, binding: &ProjectBinding) -> GraphStoreResult<()> {
         let [ownership, ledger_version, binding_schema, project] = self.disk_ownership_markers();
 
@@ -704,6 +795,11 @@ impl GrafeoGraphStore {
     /// 删除排在写入之后：先删后写的话，中途失败会让「本应保留的记录」暂时
     /// 消失；先写后删则只是「旧记录多留一会儿」，两种都是半状态，但后者在
     /// 崩溃后不影响已有键的解析（多出来的记录本身就是合法的账本条目）。
+    ///
+    /// **已知边界**：本轮若崩在中间，磁盘上是「marker 完整 + 账本半新半旧」，
+    /// 下一次打开会读到它并判成健康（`validate_ownership_markers` 只看 marker）。
+    /// 收敛靠调用方下一轮给出全量快照，而不是靠本函数自愈——见
+    /// `IndexStateStore::persist_index` 文档里的同一段说明。
     fn sync_ownership_records(&mut self) -> GraphStoreResult<()> {
         if !self.ownership_enabled {
             // 非 ownership 句柄不写 marker、也不碰账本记录。这里静默返回而不是
@@ -928,10 +1024,13 @@ impl GrafeoGraphStore {
             // 「重建库」这个可执行结论。
         } else if let Some(origin_file) = key.strip_prefix(PREFIX_OWNERSHIP_LEDGER) {
             // 账本记录按来源文件路径还原。这里做两件校验：JSON 能解出来、
-            // 且 payload 里的 `origin_file` 与 key 的后缀一致（与 redb
-            // `load_ownership_ledgers_from_path` 的同类断言同口径）。
-            // 不一致意味着 key 与内容已经分叉，按损坏处理比「信 key 丢 payload」
-            // 或「信 payload 丢 key」都诚实。
+            // 且 payload 里的 `origin_file` 与 key 的后缀一致——redb
+            // `load_ownership_ledgers_from_path` 有同类断言，但**错误码不同**：
+            // redb 侧笼统报 `GRAPH_OWNERSHIP_SCHEMA_STALE`，这里坚持
+            // `DeserializeFailed` / `Corrupted`。理由是这条分叉是持久化数据真坏
+            // 了，不是「打开方式不对」；报 STALE 会诱导调用方换个绑定重试，
+            // 换个绑定读到的还是同一份分叉数据。不一致意味着 key 与内容已经
+            // 分叉，按损坏处理比「信 key 丢 payload」或「信 payload 丢 key」都诚实。
             let ledger: FileContributionLedger =
                 serde_json::from_str(&value).map_err(|err| GraphStoreError::DeserializeFailed {
                     reason: format!("还原来源账本 {origin_file} 失败：{err}"),
@@ -1270,6 +1369,15 @@ impl IndexStateStore for GrafeoGraphStore {
     ///
     /// ownership 句柄（`open_with_ownership`）在侧状态之后追加一段账本同步，
     /// 写入顺序与失败语义见 `sync_ownership_records`。
+    ///
+    /// **已知边界（半账本可读）**：账本同步失败时本函数提前返回 `Err`，上面的
+    /// `dirty_nodes` / `removed_nodes` 清理也跟着跳过——图已落盘、脏集合没清，
+    /// 同一句柄下一轮 `persist_index` 会重放（方向正确）。真正没有兜住的是
+    /// 「进程直接退出」：内存账本丢失，磁盘上留下「marker 完整 + 账本缺几条」，
+    /// 而 `validate_ownership_markers` 只看 marker，会把它判成健康库。若之后
+    /// 没有调用方再 `replace_ownership_ledgers`，这个库会长期停在半账本状态。
+    /// 修法属于 ownership 扫描接线包（补一次全量重放/一致性核对），本包只在
+    /// 这里把边界写清楚，不假装已经解决。
     fn persist_index(&mut self, commit: IndexCommit) -> GraphStoreResult<IndexReport> {
         let IndexCommit {
             file_states,

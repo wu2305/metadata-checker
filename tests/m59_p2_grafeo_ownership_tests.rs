@@ -108,11 +108,12 @@ fn reopen(path: &Path, binding: &ProjectBinding) -> GrafeoGraphStore {
 
 /// 直接改写磁盘上某条 `IndexState` 记录的 value，用来构造「坏库」现场。
 ///
-/// 走的是公开的 `IndexStateStore::persist_index` 之外的路径不重要——重点是构造
-/// 出**本实现正常流程不会写出**的组合（半 marker、错误版本等），再看打开入口
-/// 怎么处置。这里用正常写入 + 直接改值两步，避免为测试另开后门 API。
+/// 走 `GrafeoGraphStore::test_open_raw` 而不是生产入口 `open()`：后者现在对
+/// 任何带 ownership marker 的库都报 `GRAPH_PROJECT_BINDING_REQUIRED`（这正是
+/// 本文件 `unbound_entries_reject_bound_database` 要钉的行为）。造坏库、读回
+/// 磁盘原值这两步都必须绕过那道闸，所以测试统一走 raw 句柄。
 fn force_marker_value(path: &Path, key: &str, value: Option<&str>) {
-    let mut store = GrafeoGraphStore::open(path).expect("open raw store");
+    let mut store = GrafeoGraphStore::test_open_raw(path).expect("open raw store");
     match value {
         Some(text) => store
             .test_force_state_record(key, text)
@@ -123,6 +124,22 @@ fn force_marker_value(path: &Path, key: &str, value: Option<&str>) {
     }
     store.close().expect("close raw store");
 }
+
+/// 打开 raw 句柄读一条 `IndexState` 记录的磁盘原值（绕过未绑定拒载闸）。
+fn raw_state_value(path: &Path, key: &str) -> Option<String> {
+    let store = GrafeoGraphStore::test_open_raw(path).expect("open raw store");
+    let value = store.test_state_record_value(key);
+    store.close().expect("close raw store");
+    value
+}
+
+/// 四个 ownership marker，顺序与 `validate_ownership_markers` 的判定顺序一致。
+const MARKER_KEYS: [&str; 4] = [
+    "ownership_schema_version",
+    "ownership_ledger_version",
+    "project_binding_schema_version",
+    "project_binding",
+];
 
 // ------------------------------------------------------------------ 用例
 
@@ -169,32 +186,136 @@ fn read_only_ownership_entry_never_initializes() {
     );
 }
 
-/// 普通入口（无绑定）打开已启用 ownership 的库：句柄必须自称禁用账本。
+/// **负例**：未绑定入口（`open` / `open_read_only`）不许打开已绑定库。
 ///
-/// 语义边界：普通入口读到 marker 不报错（redb 的 `GraphDB::open` 对
-/// ownership 库的处理更严，这里是显式差异，原因见 `open_with_ownership` 文档），
-/// 但**绝不能**把账本冒充成自己的。
+/// 这是 P1-1 的核心：放行的话，普通 `--build-graph` 会往绑定库里写图而不动账本
+/// （写污染），未绑定读又能把别人的库当普通图读出来（越权读）。两个入口都要挡。
+///
+/// 同时断言**拒载不改写磁盘**：4 个 marker 与账本原值一个字节没变——拒载不等于
+/// 「顺手把库修一修」。
 #[test]
-fn plain_entry_reports_ownership_disabled() {
-    let path = unique_db_path("plain-entry");
+fn unbound_entries_reject_bound_database() {
+    let path = unique_db_path("unbound-reject");
     let binding = binding_of("project-a");
-    GrafeoGraphStore::open_with_ownership(&path, &binding)
-        .expect("initialize")
-        .close()
-        .expect("close");
 
-    let mut plain = GrafeoGraphStore::open(&path).expect("plain open");
-    assert_eq!(plain.ownership_enabled(), false);
-    assert_eq!(plain.ownership_ledgers(), None, "未启用时账本必须是 None");
-    assert_eq!(plain.project_binding(), None);
+    let mut store = GrafeoGraphStore::open_with_ownership(&path, &binding).expect("initialize");
+    let ledgers = ledgers_of(&["app/a.spg"], "r1");
+    store
+        .replace_ownership_ledgers(ledgers.clone())
+        .expect("replace ledgers");
+    persist(&mut store);
+    store.close().expect("close");
+
+    // 拒载前的磁盘快照（marker + 账本记录）。
+    let before: Vec<Option<String>> = MARKER_KEYS.iter().map(|key| raw_state_value(&path, key)).collect();
+    let ledger_before = raw_state_value(&path, "origin_file:app/a.spg");
+
+    // 写入入口：拒载。
+    let error = match GrafeoGraphStore::open(&path) {
+        Ok(_) => panic!("未绑定的写入入口不得打开绑定库"),
+        Err(error) => error,
+    };
     assert_eq!(
-        plain
-            .replace_ownership_ledgers(ledgers_of(&["a.spg"], "r1"))
-            .is_err(),
+        error.reason_code_is("GRAPH_PROJECT_BINDING_REQUIRED"),
         true,
-        "未启用 ownership 的句柄不得接受账本替换"
+        "未绑定写入入口应报 GRAPH_PROJECT_BINDING_REQUIRED，实际：{error}"
     );
-    plain.close().expect("close plain");
+    assert_eq!(
+        error.reason_code_is("GRAPH_PROJECT_BINDING"),
+        false,
+        "宽码不得命中（错误码按边界比对）：{error}"
+    );
+
+    // 只读入口：同样拒载。
+    let ro_error = match GrafeoGraphStore::open_read_only(&path) {
+        Ok(_) => panic!("未绑定的只读入口不得打开绑定库"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        ro_error.reason_code_is("GRAPH_PROJECT_BINDING_REQUIRED"),
+        true,
+        "未绑定只读入口应报 GRAPH_PROJECT_BINDING_REQUIRED，实际：{ro_error}"
+    );
+
+    // 磁盘未被改动。
+    let after: Vec<Option<String>> = MARKER_KEYS.iter().map(|key| raw_state_value(&path, key)).collect();
+    assert_eq!(after, before, "拒载不得改写 marker");
+    assert_eq!(
+        raw_state_value(&path, "origin_file:app/a.spg"),
+        ledger_before,
+        "拒载不得改写账本"
+    );
+
+    // 带绑定入口照旧能开、账本照旧读得到：拒载拦的是未绑定入口，不是库。
+    let reopened = reopen(&path, &binding);
+    assert_eq!(reopened.ownership_ledgers(), Some(&ledgers));
+    reopened.close().expect("close");
+}
+
+/// **正例**：库上没有任何 ownership marker 时，未绑定入口照常可用。
+///
+/// 普通扫描与 runtime 读侧走的就是这条路，闸门不能把它们一起挡掉。
+#[test]
+fn unbound_entries_still_open_plain_database() {
+    let path = unique_db_path("unbound-plain");
+
+    let mut store = GrafeoGraphStore::open(&path).expect("plain open");
+    store
+        .upsert_node(node_of("comp:a#root", Some("a.spg")))
+        .expect("upsert node");
+    persist(&mut store);
+    store.close().expect("close");
+
+    let reader = GrafeoGraphStore::open_read_only(&path).expect("plain read-only open");
+    assert_eq!(reader.node_count().expect("count"), 1);
+    assert_eq!(reader.ownership_enabled(), false);
+    assert_eq!(reader.ownership_ledgers(), None, "未启用时账本必须是 None");
+    assert_eq!(reader.project_binding(), None);
+    reader.close().expect("close reader");
+
+    let reopened = GrafeoGraphStore::open(&path).expect("plain reopen");
+    assert_eq!(reopened.node_count().expect("count"), 1);
+    reopened.close().expect("close reopened");
+}
+
+/// 闸门判据是「任一 marker 存在」，残缺 marker 也在内。
+///
+/// 残缺 marker 正说明这个库处在 ownership 状态机里，交给未绑定路径「顺手修
+/// 一下」只会把可诊断的坏库洗成看不出来的坏库：要么 STALE（要求重建），要么
+/// REQUIRED（要求带绑定打开），不能是「打开成功、悄悄当普通库用」。
+#[test]
+fn unbound_entries_reject_even_partial_markers() {
+    for (label, key, remaining) in [
+        (
+            "only-ownership-schema",
+            "ownership_schema_version",
+            "2",
+        ),
+        (
+            "only-project-binding-schema",
+            "project_binding_schema_version",
+            "1",
+        ),
+    ] {
+        let path = unique_db_path(label);
+        GrafeoGraphStore::open(&path).expect("create empty").close().expect("close");
+        force_marker_value(&path, key, Some(remaining));
+
+        let error = match GrafeoGraphStore::open(&path) {
+            Ok(_) => panic!("{label}: 残缺 marker 也必须拒载未绑定入口"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.reason_code_is("GRAPH_PROJECT_BINDING_REQUIRED"),
+            true,
+            "{label}: 实际：{error}"
+        );
+        assert_eq!(
+            raw_state_value(&path, key),
+            Some(remaining.to_string()),
+            "{label}: 拒载不得补写或删除 marker"
+        );
+    }
 }
 
 /// 双 marker 校验：4 个 marker 必须同时是当前版本，改掉任意一个都拒载。
@@ -276,7 +397,7 @@ fn every_marker_is_checked_and_never_repaired() {
             Err(error) => error,
         };
         assert_eq!(
-            error.has_code(expected_code),
+            error.reason_code_is(expected_code),
             true,
             "{label}: 期望 {expected_code} 拒载，实际：{error}"
         );
@@ -287,17 +408,15 @@ fn every_marker_is_checked_and_never_repaired() {
             Err(error) => error,
         };
         assert_eq!(
-            ro_error.has_code(expected_code),
+            ro_error.reason_code_is(expected_code),
             true,
             "{label}: 只读入口期望 {expected_code}，实际：{ro_error}"
         );
 
         // 红线断言：库内容保持原样，坏值没被洗成好值。
-        let raw = GrafeoGraphStore::open(&path).expect("raw open");
-        let actual = raw.test_state_record_value(key);
+        let actual = raw_state_value(&path, key);
         let expected = bad_value.map(str::to_string);
         assert_eq!(actual, expected, "{label}: {key} 被补写覆盖了");
-        raw.close().expect("close raw");
     }
 }
 
@@ -327,21 +446,16 @@ fn populated_store_without_markers_is_rejected() {
     );
 
     // 拒载之后库里仍不得出现任何 ownership marker。
-    let raw = GrafeoGraphStore::open(&path).expect("raw open");
-    for key in [
-        "ownership_schema_version",
-        "ownership_ledger_version",
-        "project_binding_schema_version",
-        "project_binding",
-    ] {
+    for key in MARKER_KEYS {
         assert_eq!(
-            raw.test_state_record_value(key),
+            raw_state_value(&path, key),
             None,
             "拒载后不得补写 marker {key}"
         );
     }
+    let raw = GrafeoGraphStore::open(&path).expect("plain reopen");
     assert_eq!(raw.node_count().expect("count"), 1, "拒载不得改动已有图");
-    raw.close().expect("close raw");
+    raw.close().expect("close plain");
 }
 
 /// 只有侧状态（checkpoint / file_states）而没有图的库，同样算「非空」，必须拒载。
@@ -543,20 +657,22 @@ fn graph_and_ledger_changes_land_together() {
 #[test]
 fn unknown_state_key_still_reports_corrupted() {
     let path = unique_db_path("unknown-key");
-    GrafeoGraphStore::open(&path)
-        .expect("open")
+    GrafeoGraphStore::test_open_raw(&path)
+        .expect("open raw")
         .close()
-        .expect("close");
+        .expect("close raw");
 
     force_marker_value(&path, "ownership_ledger_v2", Some("whatever"));
-    let error = match GrafeoGraphStore::open(&path) {
+    // 判定走 raw 入口：生产 `open()` 在 marker 校验之前就要过未绑定拒载闸，
+    // 那条闸会把「未知 key 判 Corrupted」这条断言挡成 REQUIRED，测不到本意。
+    let error = match GrafeoGraphStore::test_open_raw(&path) {
         Ok(_) => panic!("未知索引状态 key 必须判 Corrupted"),
         Err(error) => format!("{error}"),
     };
     // `Display` 只输出 reason，不带变体名——用稳定错误码判定，别去搜 "CORRUPTED"
     // 之外的实现细节。
     assert_eq!(error.contains("未知索引状态 key"), true, "{error}");
-    match GrafeoGraphStore::open(&path) {
+    match GrafeoGraphStore::test_open_raw(&path) {
         Ok(_) => panic!("未知索引状态 key 必须判 Corrupted"),
         Err(err) => assert_eq!(err.code(), "GRAPH_DB_CORRUPTED"),
     }
@@ -585,12 +701,19 @@ fn ledger_record_key_payload_divergence_reports_corrupted() {
     assert_eq!(error.code(), "GRAPH_DB_CORRUPTED", "{error}");
 }
 
-/// `G_`：无事务下 marker 与账本的写入顺序是「账本先、marker 后」。
+/// `G_`：**中间态可读性**——marker 健康、账本多出一条记录时，重开照常读到。
 ///
-/// 做法：在已经写好账本的库上模拟「提交只完成了账本那一段」——直接把一条账本
-/// 记录手工塞进去（marker 保持健康），重开时必须照常读到这条账本。反过来的
-/// 顺序（marker 先写）会让中途失败留下「承诺齐了、内容不齐」的库，这类库
-/// 无法靠重放收敛，是这条用例要挡住的形态。
+/// 这里要说清楚本用例**不测什么**：它不验证写入顺序。做法是手工把一条账本记录
+/// 塞进已经写完 marker 的库，磁盘上的形态与「账本先写、marker 后写」的中间态
+/// 长得一样，但没有任何一个字节是 `initialize_ownership` /
+/// `sync_ownership_records` 按那套顺序写出来的——顺序由那两个函数的代码结构
+/// 保证（账本 → 删除 → marker），不需要靠这个用例兜。
+///
+/// 本用例钉的是：收尾方（下一个打开这个库的句柄）必须接受并且**读到**这个中间态。
+/// 这是「顺序落盘 + 下一轮全量重放」能收敛的前提——如果中间态被判成坏库，那
+/// 顺序再对也没有意义。反过来说，标记已给、账本还没到位的那种崩溃窗口在这里
+/// 读不到（marker 完整就算健康，见 `sync_ownership_records` 的文档），那是
+/// 已知边界，不在本用例范围内。
 #[test]
 fn g_ledger_records_precede_markers_on_disk() {
     let path = unique_db_path("write-order");
@@ -618,4 +741,89 @@ fn g_ledger_records_precede_markers_on_disk() {
         "账本先落盘的中间态必须可读（重放能收敛的前提）"
     );
     store.close().expect("close");
+}
+
+/// 同时坏两个 marker：报的是**判定顺序里先命中**的那一条。
+///
+/// 单点改坏（`every_marker_is_checked_and_never_repaired`）证明不了顺序——四个
+/// 判定是四条线性 `ensure_marker`，重排这四行同样能让单点用例全绿，但诊断结论
+/// 会变。这里用两组双坏组合把「先版本、后绑定」钉住：
+/// - ownership schema + 绑定值同时坏 → 报 STALE（版本那一条先命中）；
+/// - 账本版本 + 绑定 schema 同时坏 → 报 STALE（账本版本在前）。
+///
+/// 同时断言两处磁盘值都没被补写：双坏是最容易被「顺手修一个、留一个」洗掉的形态。
+#[test]
+fn two_broken_markers_report_the_first_failing_check() {
+    // (用例名, 第一个坏 marker 及其坏值, 第二个坏 marker 及其坏值, 期望错误码)
+    let cases: &[(&str, &str, &str, &str, &str, &str)] = &[
+        (
+            "ownership-schema-and-binding",
+            "ownership_schema_version",
+            "1",
+            "project_binding",
+            "project-b",
+            "GRAPH_OWNERSHIP_SCHEMA_STALE",
+        ),
+        (
+            "ledger-version-and-binding-schema",
+            "ownership_ledger_version",
+            "999",
+            "project_binding_schema_version",
+            "999",
+            "GRAPH_OWNERSHIP_SCHEMA_STALE",
+        ),
+        (
+            "ownership-schema-and-ledger-version",
+            "ownership_schema_version",
+            "999",
+            "ownership_ledger_version",
+            "999",
+            "GRAPH_OWNERSHIP_SCHEMA_STALE",
+        ),
+    ];
+
+    for (label, first_key, first_value, second_key, second_value, expected_code) in cases {
+        let path = unique_db_path(label);
+        let binding = binding_of("project-a");
+        GrafeoGraphStore::open_with_ownership(&path, &binding)
+            .expect("initialize")
+            .close()
+            .expect("close");
+
+        force_marker_value(&path, first_key, Some(first_value));
+        force_marker_value(&path, second_key, Some(second_value));
+
+        for (入口, result) in [
+            (
+                "write",
+                GrafeoGraphStore::open_with_ownership(&path, &binding).map(|_| ()),
+            ),
+            (
+                "read-only",
+                GrafeoGraphStore::open_read_only_with_ownership(&path, &binding).map(|_| ()),
+            ),
+        ] {
+            let error = match result {
+                Ok(()) => panic!("{label}/{入口}: 双坏 marker 必须拒载"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.reason_code_is(expected_code),
+                true,
+                "{label}/{入口}: 期望 {expected_code}，实际：{error}"
+            );
+        }
+
+        // 双坏不得被「修好一半」：两处原值都要原样留在磁盘上。
+        assert_eq!(
+            raw_state_value(&path, first_key),
+            Some((*first_value).to_string()),
+            "{label}: {first_key} 被补写覆盖了"
+        );
+        assert_eq!(
+            raw_state_value(&path, second_key),
+            Some((*second_value).to_string()),
+            "{label}: {second_key} 被补写覆盖了"
+        );
+    }
 }
