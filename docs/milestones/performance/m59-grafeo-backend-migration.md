@@ -20,7 +20,9 @@
   no-op、被引目标页改写的独立事实断言。断言以源 JSON 为依据，不读取 redb 作为
   expected，不用全量/增量相等代替语义检查。该 slice 核验节点路径、组件 JSON 路径、
   关系和字段属性；不把旧兼容 API 的 origin_file=None 记作正确来源。当前 scanner 的
-  origin_file / 完整 ownership、跨页局部模型隔离、M59-PATH 和完整事实矩阵仍未通过。
+  origin_file / 完整 ownership、跨页局部模型隔离和完整事实矩阵仍未通过。
+  M59-PATH 已作废（`voided`）：随 `src/path.rs` 冻结待退役，不再修复，其
+  same_page 与物理字段识别不再作为 S1 门禁，旧输出不得当作 GQL 对等基准。
 - **S2：未开始。** Grafeo project binding / ownership 入口仍 fail closed；Grafeo
   diff-refresh 持久化、增删改恢复、重启和崩溃加源回退恢复仍需在同一 source gold 上验收。
 - **S3：未开始。** C5 实际执行
@@ -56,7 +58,10 @@
   [branch-push Rust](https://cnb.cool/wu2305/metadata-checker/-/build/logs/cnb-btm-1k81ktg46#001)、
   [PR offscreen](https://cnb.cool/wu2305/metadata-checker/-/build/logs/cnb-0jh-1k81kucvb#002)。
   这一片 source-gold 测试在 CI 已通过；origin_file / ownership、跨页局部模型隔离、
-  M59-PATH、完整事实矩阵仍阻塞 S1，S2–S4 也未通过。
+  完整事实矩阵仍阻塞 S1，S2–S4 也未通过。**M59-PATH 已作废（`voided`，2026-12-08
+  用户拍板）**：随 `src/path.rs` 按 Graph-first 路线冻结待退役，不再修复，也不再是
+  S1 的阻塞项；图本身正确性由解析逻辑 + 独立 source-gold + ownership-on-grafeo 守门，
+  `path.rs` 旧输出/快照不得当作 GQL 对等基准。
 
 F3/F5/F6、Graph-first L1–L5 和 Script 摄入仍分别按承接账本 deferred / draft 跟踪，
 不得把未覆盖解释成无事实。M59-REPLAY 仍为 queued；D1 必须包含真实全量重建和图产物
@@ -144,9 +149,11 @@ F3 目前只做到“不支持则部分完成”，完整语言与 F5/F6、REPLA
 ## 后续队列与交接
 
 实施包 M59-1 至 M59-5 的写入边界、前置条件、接手者和失败处理见 plan。
-M58 转来的 M59-F3、M59-FACTS、M59-REPLAY、M59-BASELINE，以及快照复核保留的
-M59-PATH（same_page/物理字段识别，交 M59-4 修复）同样由该 plan 维护，
-均不得随换库自动关闭。原 Dashboard/Report 格式支持保留为待排期事项，撤销旧 M59
+M58 转来的 M59-F3、M59-FACTS、M59-REPLAY、M59-BASELINE 同样由该 plan 维护，
+均不得随换库自动关闭。快照复核保留的 M59-PATH 已于 2026-12-08 由用户拍板**作废
+（`voided`）**：随 `src/path.rs` 按 Graph-first 路线冻结待退役，不再修复；图本身
+正确性改由解析逻辑 + 独立 source-gold + ownership-on-grafeo 守门，`path.rs` 的旧
+输出/快照不得当作 GQL 对等基准。原 Dashboard/Report 格式支持保留为待排期事项，撤销旧 M59
 编号占位，今后排期时另行登记。
 
 ## 收口条件
@@ -761,8 +768,10 @@ scoped id                    → Exact                                  ⇒ 零�
   全程走直写 API（`create_node_with_props` / `create_edge_with_props` /
   `set_node_property` / `get_neighbors_*` / `delete_node` / `delete_edge` /
   `iter_nodes` / `iter_edges`），**不经任何查询语言**。
-- feature `grafeo-store` 为单列 feature、**不并入 `default`**（评审后调整：C1 尚无
+- feature `grafeo-store` 为单列 feature、C1 阶段**不并入 `default`**（评审后调整：C1 尚无
   生产调用点，默认构建不为未接线引擎付编译代价；C2 接线时再并入）。
+  → **C2 起已并入 `default`**：现值为 `default = ["cli-local", "grafeo-store"]`，
+  以 `Cargo.toml:8`（`[features]` 段）为唯一事实源，本节与下文不再各自复述。
   `cargo test --features cli-local` 即「不带 grafeo」的对照口径，
   `--features cli-local,grafeo-store` 才跑 grafeo 实现。
 - `AGENTS.md`：按 spec §0 解除 10MB 硬闸门，改为「每次影响依赖/feature 的 PR
@@ -815,7 +824,8 @@ scoped id                    → Exact                                  ⇒ 零�
 - redb 仍是默认实现，**本轮不退役**。退役是 D2，前置为 C2/C3/C4/C5 + D1 真实语料
   验收；且 `GraphDB` 目前是 native 路径上唯一的 `IndexStateStore`，C2 之前删掉
   就没有索引提交路径。
-- 不宣称查询等价、不宣称性能改善：C3（22 个 `EdgeType` 查询动词）、
+- 不宣称查询等价、不宣称性能改善：C3（22 个 `EdgeType` 查询动词——当时枚举确为 22 种，
+  后续 PR #12 新增 `Script` 边（`ExecutesScript` / `LinksScript`）后为 24 种）、
   C4（只读表投影 / WHERE / LIMIT / TSV / JSON）、D1（真实语料正确性与性能）均未动。
 
 ## 2026-10-01 C1 评审修复（PR #47，NPC CodeBuddy `changes_requested`）
@@ -910,7 +920,6 @@ C1 的 +8.6KB 是「链接器整体丢包」的假读数；+621KB 才是 `edge +
 - 只做 `--build-graph` 导入链路：C3（查询动词）、C4（投影）、C5（wasm）、
   ownership 图扫描、D1/D2 均未动。
 - `.grafeo` 库运行期会产生同侧 `.grafeo.wal/` 目录（已入 `.gitignore`）。
-||||||| ae75fbd
 
 ## 2026-10-01 C2 对抗性自审（对照 NPC C1 评审同口径）
 

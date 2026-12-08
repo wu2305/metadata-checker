@@ -127,9 +127,22 @@ metadata-checker --project-dir /path/to/project --relations 'page:app/销售.app
 - `--relations <TARGET>`：`page:` 给页面入口/动作/读写/跳转/可见性，`model:` 给模型
   读写关系和 DataFlow 子图，`page:A,page:B` 给跨页关系。
 
+除三个查询动词外，还有四个**非隐藏**的一等参数（出现在 `--help`，可以直接教给模型）：
+
+| 参数 | 作用 | 需要图库 |
+|---|---|---|
+| `--gql <QUERY>` | 对 `.grafeo` 图库跑只读 GQL；redb 上返回 `GQL_BACKEND_UNSUPPORTED` | 需要，且必须是 `.grafeo` |
+| `--gql-max-rows <N>` | `--gql` 行数上限，默认 200；超限时结果带 `truncated=true` | 同上 |
+| `--graph-schema` | 打印图 Schema 契约（JSON；`--human` 为 Markdown），列出 id 写法、`meta` 键、边端点、「边缺席不代表关系不存在」与 GQL 方言差异 | 不需要 |
+| `--resolve-model` | 把页面局部模型名解析到真实 id；两种写法：`--resolve-model 'PAGE_ID MODEL'` 或配 `--resolve-model-page` | 需要 |
+
+`--resolve-model-page` 本身不是隐藏参数（出现在 `--help`），但单列没有意义——它只作为
+`--resolve-model` 的单参数写法的作用域，见上表。
+
 旧动词（`--explain-condition`、`--context`、`--query-model`、`--query-page`、
 `--query-cross`、`--query-dataflow`、`--query-page-logic`、`--find-page`、
-`--find-model`、`--find-component`）仍然可用，但已从 `--help` 隐藏，新集成不要再用。
+`--find-model`、`--find-component`、`--advise-query`）仍然可用，但已从 `--help` 隐藏，
+新集成不要再用。
 
 ## Session 差量刷新路径
 
@@ -155,7 +168,8 @@ metadata-checker --session-dir ~/.metadata-checker/sessions \
 {"request_id":"refresh-1","command":"diff_refresh"}
 ```
 
-`diff_refresh` 是一次刷新操作，不是普通查询；成功结果中的 `persist_report` 来自实际 graph persist，`checkpoint` 表示本轮消费水位。one-shot 和 stdio 均输出单行 JSON，并带 `schema_version="1.0"`、`kind="DiffRefresh"`。不要读取 `timing` 作为业务证据。
+`diff_refresh` 是一次刷新操作，不是普通查询；成功结果中的 `persist_report` 来自实际 graph persist，`checkpoint` 表示本轮消费水位。`DiffRefreshReport` 自身带 `schema_version="1.0"`、`kind="DiffRefresh"`——**stdio 下它在 `result` 里，不在 `StdioResponse` 顶层**（stdio 外层既无 `schema_version` 也无 `kind`）。不要读取 `timing` 作为业务证据。
+**`--gql` 不在 stdio / MCP 工具契约里**：`StdioRequest` 没有 GQL 字段，`ToolCommand` 没有 `gql` 变体；给 stdio 发 `{"command":"gql"}` 只会落到未知命令。GQL 只通过 CLI 使用。
 
 凭证边界：密码不写入 session manifest；401/403 返回稳定错误码和脱敏后的服务端 message，不默认静默重登。遇到鉴权失败，重新以用户名/密码绑定 session；不要把密码、token、cookie、cipherPassport 或 Set-Cookie 复制进回答。
 
@@ -250,7 +264,7 @@ intent 到 fact block 映射（`--explain` 下全部位于 `details.condition_fa
 ```json
 {
   "schema_version": "1.0",
-  "kind": "SuperPage | Table | PageQuery | ModelQuery | CrossPageQuery | DataFlowQuery | ComponentQuery | PriorityQuery | Explain | Context | PageLogic",
+  "kind": "SuperPage | Table | PageQuery | ModelQuery | CrossPageQuery | DataFlowQuery | ComponentQuery | PriorityQuery | Explain | Context | PageLogic | DataFlow | GraphDbCheck | QueryAdvice",
   "query_target": "...",
   "summary": {},
   "details": {},
@@ -259,6 +273,18 @@ intent 到 fact block 映射（`--explain` 下全部位于 `details.condition_fa
   "next_queries": []
 }
 ```
+
+`kind` 取值来自 `OutputKind` 枚举（14 个变体，PascalCase），**`DiffRefresh` 是第 15 个值但不是
+`OutputKind` 变体**——它来自 `DiffRefreshReport`（`src/diff_refresh/orchestrator.rs:51`），
+只在 diff_refresh 的响应里出现。把 `DiffRefresh` 当普通查询 kind 去匹配是错的。
+
+一层信封（只有 one-shot JSON 和 diff_refresh 有）：
+- **`schema_version` 只属于 one-shot JSON 信封**（`AiOutput`，固定 `"1.0"`）与
+  diff_refresh 的报告（`DiffRefreshReport`，同样带 `schema_version: "1.0"` + `kind: "DiffRefresh"`）。
+- **stdio 的 `StdioResponse` 不含 `schema_version`**：它的字段只有
+  `request_id / ok / result / error / diagnostics / timing`；业务信封在 `result` 里，
+  `result.schema_version` 是那一层的字段，不是 stdio 响应自身有。stdio 也没有顶层 `kind`。
+- 读「契约版本」时必须分清是哪一层：stdio 外层没有版本号，不代表业务结果也没有。
 
 summary-first 规则：
 - 先读 `summary.what_is_it`、`summary.page_role` / `importance`、`summary.key_findings`、`summary.evidence_summary`。
@@ -316,6 +342,12 @@ AI 引用 CLI 输出时必须区分证据可信度。
 | `LINEAGE_SOURCE_MISSING` | 血缘来源缺失 | 字段来源不完整 | 查 lineage / DataFlow |
 | `LINEAGE_EXPR_UNPARSED` | 表达式无法解析 | 不能确定字段转换来源 | 说明表达式解析限制 |
 | `UNKNOWN_ACTION_TYPE` | 动作类型未知 | 不强行解释动作为写入/跳转 | 查原始 evidence 或 next_queries |
+| `GRAPH_BACKEND_UNSUPPORTED` | 该操作在当前后端上没有实现（`.grafeo` 上的 ownership 扫描/绑定、diff-refresh `prepare` 与持久化、runtime `reload()`；或本构建未启用 `grafeo-store`） | 明确说「该能力在此后端上不可用」，**不要把它当成「图里没有数据」** | redb 上做这类操作，或等该后端接线 |
+| `GQL_BACKEND_UNSUPPORTED` | `--gql` 打到了非 `.grafeo` 图库（redb） | 说「GQL 只支持 `.grafeo`」，**不要回答「图里没有这条关系」** | `--build-graph` 时把 `--graph-db-path` 指到 `.grafeo` |
+| `GQL_READ_ONLY` | GQL 语句被只读闸拒绝（写语句、DDL、会话命令，或任意含 `LOAD` 一词） | 不是语法错误，是策略拒绝；换成纯读查询 | 去掉写入子句；查询里不要出现 `load` 一词 |
+| `GQL_QUERY_INVALID` | GQL 语法/语义有误，或超过 16 KiB 文本上限 | 按报错位置改写查询 | 检查起始关键字只能是 `MATCH` / `OPTIONAL` / `UNWIND` / `FOR` / `RETURN` |
+| `GQL_QUERY_TIMEOUT` | 引擎 30 秒超时（行数上限只在返回后截断，不限制引擎内部物化） | 说明查询过重、结果不完整 | 收窄 `MATCH` 条件，不要指望 `--gql-max-rows` 救重查询 |
+| `GQL_QUERY_FAILED` | 其他 GQL 执行失败 | 保守表达，不要编造结果 | 读 `error.message`，改写或换动词 |
 | `severity=error` | 查询或解析失败 | “输出包含错误诊断，无法确定” | 修复后重试 |
 | `severity=warning` | 结论可能不完整 | “存在警告诊断，结论可能不完整” | 补查证据 |
 | `severity=info` | 提示信息 | 可继续使用主结论 | 仅在相关时说明 |
@@ -356,7 +388,7 @@ metadata-checker table.tbl --budget compact
 关键字段：
 - `summary.what_is_it`：页面一句话摘要。
 - `summary.page_role`：`form_submit_page` / `readonly_dashboard` / `navigation_page` / `data_maintenance_page` / `mixed_interaction_page` / `unknown`。
-- `summary.page_jump_count`：真实页面跳转数量（只统计指向页面节点的 `OpensPage` / `ActionNavigates` 边）。`page_role` 与结论中的「跳转」以此为准。
+- `summary.page_jump_count`：真实页面跳转数量。判据是 `OpensPage` **或** `ActionNavigates` 指向 `page:` 节点；**但 `OpensPage` 当前 `emitted=false`（扫描器从不写），所以实际只由 `ActionNavigates` 产出**。`page_role` 与结论中的「跳转」以此为准；**不要把 `OpensPage` 当作可查询的边**。
 - `summary.page_embed_count`：嵌入页面数量（只统计 `EmbedsPage` 边），表示页面组合关系，不是用户跳转。
 - `summary.navigation_count`：导航相关边总数，含页面嵌入、组件控制与传参边；不要与 `page_jump_count` 混用。
 - `details.entrypoints`：用户可触发入口，不含普通 input。
@@ -473,3 +505,13 @@ metadata-checker --project-dir /path/to/project --relations 'page:app/合同管�
 - 禁止将 `Computed` 误判为 `UserInput`。
 - 禁止在目标 ID 不确定时猜测；必须先 `--find-*` 或 `--resolve-model`。
 - 禁止把 CLI 单引号带进 stdio JSON 或 function calling payload。
+- **禁止把 redb 上的 `GQL_BACKEND_UNSUPPORTED` 当成「图里没有数据」。** 它说明当前图库是
+  redb、GQL 用不上；换个动词查，或把 `--graph-db-path` 指到 `.grafeo` 重建后再查。
+  同理，`GRAPH_BACKEND_UNSUPPORTED` 说明该能力在当前后端未接线，不是「没有结果」。
+- **禁止在 GQL 里用 `LOAD`（`LOAD CSV` / `LOAD DATA`）读本地文件。** 它会被形态闸整条拒绝
+  （`GQL_READ_ONLY`）；即便没被拒，读本地文件也越出了图查询的边界。含 `load` 一词的合法
+  查询也一并被拒——改个变量名或属性名即可，不要试图绕过闸门。
+- **禁止把 `Script` 节点缺失当成「项目没有脚本」或「脚本副作用已分析」。** `Script` 类型
+  已登记 schema，但扫描器当前不产出它（`discover_files` 只收 `.spg` / `.tbl`），
+  `ExecutesScript` / `LinksScript` 两条边也仍是 `emitted=false`。查不到脚本节点只说明
+  摄入未落地，不能推出「没有脚本」或「脚本没有副作用」。

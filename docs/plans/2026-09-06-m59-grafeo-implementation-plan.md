@@ -25,7 +25,7 @@ Grafeo 选型与本次迁移的 10 MB 体积预算豁免沿用已批准 spec，�
 | M59-1：A1/A1b/A2 身份与路径 | PR14 合入后可做 | graph/scanner/superpage/dependency 与 target 解析：统一项目、源文件、局部 id 身份；保留原始引用 token；共用路径归一化 | 同名跨页隔离；旧 target 显式解析，歧义诊断；中文、分隔符、点段、越界、引用 token 精确回归。身份编码与下包 A4 的版本切换共同发布，交接 M59-2 | 若新身份无法与旧持久化安全隔离，先保留旧默认路径，将身份编码放在未启用的新路径；不得读写混合 schema |
 | M59-2：A3/A4 归属与版本切换 | 依赖 M59-1；A1 新编码在本包启用 | indexer/scanner/graph/store/persistence：节点和边的 origin_file、共享目标归属处理、版本键、拒绝不兼容库、强制重建 | 删除/修改被引用文件、删除唯一引用者、重启、修复后，全量和增量节点/边/全部属性及重复次数相等；B3 坏 TBL 保留旧图；B1 双后端契约通过。交接 M59-3 | 保持旧库可恢复，诊断说明重建原因；归属差分未过不得进入 C |
 | M59-3：C1/C2 Grafeo store 与导入 | A 完成，按新 schema 复验 B1–B5 | GrafeoGraphStore、Cargo 特性、导入与持久化接线：原生 bulk/store API、自持 NodeId、索引 | 同一 B1 套件覆盖 memory/redb/Grafeo；重复写入、重启、删除、导入结果及错误语义一致；不把逐条 Cypher 导入当正式路径。交接 M59-4 | 保留 redb 默认实现；C1 受阻时按 spec 评估 with_read_store 退路，并记录差异，不静默替换方案 |
-| M59-4：C3/C4/C5 查询、投影与 WASM | 依赖 M59-3 | query/runtime/output/visualization 与 browser glue：21 类链路边、只读 GQL 直查（C4，2026-10-01 取代手写表投影；输出 TSV/JSON）、WASM 接线 | 每类边有精确投影测试；修复 M59-PATH；query 不绑定 redb；保留原始文件读取与证据定位；浏览器 WASM 构建和接入回归。新用户契约超出 spec 时先补批准设计。交接 M59-5 | 不支持的能力给稳定诊断；不宣称功能等价，不提前退役 redb |
+| M59-4：C3/C4/C5 查询、投影与 WASM | 依赖 M59-3 | query/runtime/output/visualization 与 browser glue：21 类链路边、只读 GQL 直查（C4，2026-10-01 取代手写表投影；输出 TSV/JSON）、WASM 接线 | 每类边有精确投影测试；query 不绑定 redb（M59-PATH 已 voided，见承接账本）；保留原始文件读取与证据定位；浏览器 WASM 构建和接入回归。新用户契约超出 spec 时先补批准设计。交接 M59-5 | 不支持的能力给稳定诊断；不宣称功能等价，不提前退役 redb |
 | M59-5：D1/D2 真实验收与退役 | 依赖 C 全部完成 | 真实语料测量、baseline、redb/v2 shadow 退役与 docs | 固定源码/语料/hash，比较全量及增量产物、重启与查询；测冷启动至首查询、RSS/峰值和产物大小；通过后删除 redb 并重跑影响面测试。交接 M59 journal 收口 | 正确性或兼容性未过保留旧后端；性能未达目标按测量定位，不能仅凭合成图速度宣布成功 |
 
 身份与 schema 的发布约束：M59-1 可独立合入未启用的编码/helper，但不得在旧 schema
@@ -53,7 +53,7 @@ fact 版本门槛当成 A3/A4 或 B5 已完成。Grafeo 仍按 M59-3 排序。
 | PR6 / M59-REPLAY：全量重建与 13-case 重放 | M59-5 执行者与独立验收者 | queued | pin 语料与工具版本，全量重建后逐 case 保存命令、输出、断言与 gold 差异；若受 F3/FACTS 阻塞，逐 case 记原因，不放宽 gold，未完成部分继续留账 |
 | PR6 / M59-BASELINE：11-case 首轮基线 | M59-5 后评测执行包；主线程负责排期 | deferred | 走 api_trigger_kimi_harness_smoke，同 pipeline generate/judge，归档 run/records/judge/transcripts、fixture hash/kimi 版本与三个率。可记录失败基线，不要求模型全答对，不把旧 6-case 分数代用 |
 | PR6：断言变迁台账 | 本次 PR14 收口独立复核；未来变更由各包验收者复核 | 当前条目复核见链接；持续义务 | [快照台账](../ai-eval-runs/2026-08-26-m58-3-snapshot-change-ledger.md)逐项源证据与决定；新断言变化随 PR 登记，不以测试绿代替语义判定 |
-| 路径特征 / M59-PATH | M59-4 query 执行者 | queued，迁移查询验收前修复 | 整条路径的 same_page 与真实物理字段来源判定正确；同页、跨页、跨 SPG/TBL 及普通 name 字段精确回归，独立复核快照 |
+| 路径特征 / M59-PATH | M59-4 query 执行者 | **voided（作废）**，2026-12-08 用户拍板 | 随 `src/path.rs` 按 Graph-first 路线冻结待退役，不再修复；图本身正确性由解析逻辑 + 独立 `source-gold` + `ownership-on-grafeo` 守门，且不得把 `path.rs` 旧输出/快照当作 GQL 对等基准（依据 [图优先重设计](../specs/2026-10-02-graph-first-redesign-design.md) §3.2 与 §7 Q5） |
 | 建图 wall +41% 未归因 | M59-5 性能执行者 | observation | 记录同 pin、独占环境下建图/加载测量，区分环境差异与代码影响；不能声称迁移必然消除此差异 |
 
 M59 的后端迁移可以在上述 F3/FACTS/BASELINE 仍 deferred 时按范围验收，但必须在 journal
@@ -105,8 +105,12 @@ session 仍使用已发布扫描栈，不启用准备格式。重新接线必须
   全量/增量相等是辅助一致性门槛，不能代替 source gold；任何正例失败不得降低断言或
   更新快照掩盖差异。
 - 未解析引用必须能与真正无关系区分；未支持的来源或解析形态必须显式标注为未知/
-  不支持，不能把无边解释为无关系。M59-PATH 的 same_page 与物理字段来源必须按
-  源事实 gold 通过，不以旧输出替代。
+  不支持，不能把无边解释为无关系。
+- **M59-PATH 状态：`voided`（作废，2026-12-08 用户拍板）**。随 `src/path.rs` 按
+  Graph-first 路线冻结待退役，不再修复；图本身正确性由解析逻辑 + 独立 `source-gold`
+  + `ownership-on-grafeo` 守门。`path.rs` 的 `same_page` 与物理字段识别**不再作为
+  S1 的门禁项**，其旧输出/快照**不得当作 GQL 对等基准**——旧配方与新配方各自与
+  源事实 gold 相比，不做「与旧输出逐项相等」。
 - 第一包只建立静态夹具与 Grafeo 全量/重开/no-op/目标页修改的事实验收基础。旧兼容
   scanner 写入的 origin_file=None 不作为正确 gold；路径和 JSON 证据可先独立核验，
   origin_file 与完整 ownership 仍为未通过门槛。S1 只有完整事实矩阵及来源门槛全过
@@ -144,4 +148,6 @@ M59-BASELINE 状态为 deferred，单独排期且不能替代 D1 正确性验收
 事实能力属于目标图完整性范围，须显式提升为相应阶段的 gate；否则标为未支持/未知。
 
 当前状态：S1 source-gold 首片已交付并有 PR #51 CI 证据；完整来源矩阵、origin_file /
-ownership、跨页局部模型隔离及 M59-PATH 尚未通过。S2–S4 均未开始/未通过。
+ownership 与跨页局部模型隔离尚未通过。M59-PATH 已于 2026-12-08 作废（`voided`：
+随 `src/path.rs` 冻结待退役，不再修复，也不再是 S1 门禁项；`path.rs` 旧输出不作
+GQL 对等基准）。S2–S4 均未开始/未通过。
