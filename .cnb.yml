@@ -1678,9 +1678,6 @@ main:
   # 建议与 api_trigger 一并挂在 $ 兜底分支下（M58 等既有 api_trigger 同此位置）。
   web_trigger_github_sync_from:
     - *github_sync_from_ci
-  # 临时定向验收入口（用完即删）
-  api_trigger_p2_targeted_gate:
-    - *targeted_p2_gate_ci
 
 "**":
   push:
@@ -1716,3 +1713,7 @@ main:
         cargo test --features cli-local,grafeo-store --test scanner_missing_page_target_tests
         cargo test --features cli-local,grafeo-store --test m59_grafeo_source_facts_tests
         cargo test --features cli-local,grafeo-store --test graph_store_tests
+
+"$":
+  api_trigger_p2_targeted_gate:
+    - *targeted_p2_gate_ci
