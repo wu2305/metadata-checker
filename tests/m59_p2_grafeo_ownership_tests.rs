@@ -180,7 +180,7 @@ fn plain_entry_reports_ownership_disabled() {
         .close()
         .expect("close");
 
-    let plain = GrafeoGraphStore::open(&path).expect("plain open");
+    let mut plain = GrafeoGraphStore::open(&path).expect("plain open");
     assert_eq!(plain.ownership_enabled(), false);
     assert_eq!(plain.ownership_ledgers(), None, "未启用时账本必须是 None");
     assert_eq!(plain.project_binding(), None);
