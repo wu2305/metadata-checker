@@ -198,19 +198,23 @@ fn plain_entry_reports_ownership_disabled() {
 /// 未被修补**（marker 仍是改坏后的值），钉住「只校验、绝不补写覆盖」。
 #[test]
 fn every_marker_is_checked_and_never_repaired() {
-    let cases: &[(&str, &str, Option<&str>)] = &[
-        // (用例名, marker key, 写入的坏值；None 表示删掉这条 marker)
-        ("ownership-schema-old", "ownership_schema_version", Some("1")),
-        ("ownership-schema-unknown", "ownership_schema_version", Some("999")),
-        ("ownership-schema-missing", "ownership_schema_version", None),
-        ("ledger-version-unknown", "ownership_ledger_version", Some("999")),
-        ("ledger-version-missing", "ownership_ledger_version", None),
-        ("binding-schema-unknown", "project_binding_schema_version", Some("999")),
-        ("binding-schema-missing", "project_binding_schema_version", None),
-        ("binding-missing", "project_binding", None),
+    // (用例名, marker key, 写入的坏值；None 表示删掉这条 marker, 期望的错误码)
+    //
+    // 期望错误码逐个列出而不是一律 STALE：缺 `project_binding` 是「用绑定入口
+    // 打开一个没有绑定的库」，语义上与 redb 一致地报 `GRAPH_PROJECT_BINDING_REQUIRED`
+    // （这不是库坏了，是打开方式不对）；其余 marker 缺失/版本不符都是 STALE。
+    let cases: &[(&str, &str, Option<&str>, &str)] = &[
+        ("ownership-schema-old", "ownership_schema_version", Some("1"), "GRAPH_OWNERSHIP_SCHEMA_STALE"),
+        ("ownership-schema-unknown", "ownership_schema_version", Some("999"), "GRAPH_OWNERSHIP_SCHEMA_STALE"),
+        ("ownership-schema-missing", "ownership_schema_version", None, "GRAPH_OWNERSHIP_SCHEMA_STALE"),
+        ("ledger-version-unknown", "ownership_ledger_version", Some("999"), "GRAPH_OWNERSHIP_SCHEMA_STALE"),
+        ("ledger-version-missing", "ownership_ledger_version", None, "GRAPH_OWNERSHIP_SCHEMA_STALE"),
+        ("binding-schema-unknown", "project_binding_schema_version", Some("999"), "GRAPH_OWNERSHIP_SCHEMA_STALE"),
+        ("binding-schema-missing", "project_binding_schema_version", None, "GRAPH_OWNERSHIP_SCHEMA_STALE"),
+        ("binding-missing", "project_binding", None, "GRAPH_PROJECT_BINDING_REQUIRED"),
     ];
 
-    for (label, key, bad_value) in cases {
+    for (label, key, bad_value, expected_code) in cases {
         let path = unique_db_path(label);
         let binding = binding_of("project-a");
         GrafeoGraphStore::open_with_ownership(&path, &binding)
@@ -224,23 +228,23 @@ fn every_marker_is_checked_and_never_repaired() {
         // 写入入口：拒载，且因为 marker 残缺，绝不能「顺手补齐」成健康库。
         let error = match GrafeoGraphStore::open_with_ownership(&path, &binding) {
             Ok(_) => panic!("{label}: 坏 marker 必须拒载"),
-            Err(error) => format!("{error}"),
+            Err(error) => error,
         };
         assert_eq!(
-            error.contains("GRAPH_OWNERSHIP_SCHEMA_STALE"),
+            error.has_code(expected_code),
             true,
-            "{label}: 期望 STALE 拒载，实际：{error}"
+            "{label}: 期望 {expected_code} 拒载，实际：{error}"
         );
 
         // 只读入口：同样拒载（不能因为是只读就放行）。
         let ro_error = match GrafeoGraphStore::open_read_only_with_ownership(&path, &binding) {
             Ok(_) => panic!("{label}: 只读入口也必须拒载坏 marker"),
-            Err(error) => format!("{error}"),
+            Err(error) => error,
         };
         assert_eq!(
-            ro_error.contains("GRAPH_OWNERSHIP_SCHEMA_STALE"),
+            ro_error.has_code(expected_code),
             true,
-            "{label}: 只读入口期望 STALE，实际：{ro_error}"
+            "{label}: 只读入口期望 {expected_code}，实际：{ro_error}"
         );
 
         // 红线断言：库内容保持原样，坏值没被洗成好值。
@@ -493,8 +497,13 @@ fn unknown_state_key_still_reports_corrupted() {
         Ok(_) => panic!("未知索引状态 key 必须判 Corrupted"),
         Err(error) => format!("{error}"),
     };
-    assert_eq!(error.contains("GRAPH_DB_CORRUPTED"), true, "{error}");
+    // `Display` 只输出 reason，不带变体名——用稳定错误码判定，别去搜 "CORRUPTED"
+    // 之外的实现细节。
     assert_eq!(error.contains("未知索引状态 key"), true, "{error}");
+    match GrafeoGraphStore::open(&path) {
+        Ok(_) => panic!("未知索引状态 key 必须判 Corrupted"),
+        Err(err) => assert_eq!(err.code(), "GRAPH_DB_CORRUPTED"),
+    }
 }
 
 /// 账本记录的 payload 与 key 分叉时判 Corrupted（不静默择一）。
@@ -515,9 +524,9 @@ fn ledger_record_key_payload_divergence_reports_corrupted() {
 
     let error = match GrafeoGraphStore::open_with_ownership(&path, &binding) {
         Ok(_) => panic!("key 与 payload 分叉必须判损坏"),
-        Err(error) => format!("{error}"),
+        Err(error) => error,
     };
-    assert_eq!(error.contains("GRAPH_DB_CORRUPTED"), true, "{error}");
+    assert_eq!(error.code(), "GRAPH_DB_CORRUPTED", "{error}");
 }
 
 /// `G_`：无事务下 marker 与账本的写入顺序是「账本先、marker 后」。

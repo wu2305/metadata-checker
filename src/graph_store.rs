@@ -107,6 +107,19 @@ impl fmt::Display for GraphStoreError {
 
 impl std::error::Error for GraphStoreError {}
 
+impl GraphStoreError {
+    /// 错误文本是否含 `code` 这个稳定错误码。
+    ///
+    /// 为什么需要它：`code()` 只按变体取码，而 ownership 的三类拒载
+    /// （`GRAPH_OWNERSHIP_SCHEMA_STALE` / `GRAPH_PROJECT_BINDING_REQUIRED` /
+    /// `GRAPH_PROJECT_BINDING_MISMATCH`）写在 `reason` 文本里——它们共用一个
+    /// 变体（`OpenFailed`），变体名区分不出来。调用方（集成测试、诊断层）按文本
+    /// 前缀判定，与 redb 侧 `anyhow::bail!("GRAPH_...")` 的证据形态保持同一套。
+    pub fn has_code(&self, code: &str) -> bool {
+        self.to_string().contains(code)
+    }
+}
+
 /// `.grafeo` 扩展名是图后端选择器。
 ///
 /// grafeo 对新路径按扩展名选存储格式，单文件格式只认 `.grafeo`
