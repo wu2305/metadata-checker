@@ -343,7 +343,27 @@ impl GrafeoGraphStore {
     /// **路径须以 `.grafeo` 结尾**：grafeo 对新路径按扩展名选存储格式，
     /// 只有单文件格式支持 `open_read_only`（共享读），目录格式是 legacy WAL 布局。
     pub fn open(path: impl AsRef<Path>) -> GraphStoreResult<Self> {
-        let path = path.as_ref();
+        let store = Self::open_persistent_unchecked(path.as_ref())?;
+        store.reject_unbound_open_of_owned_database()?;
+        Ok(store)
+    }
+
+    /// 以只读方式打开已有库（多进程共享读，不回放 WAL、不允许写）
+    ///
+    /// 与 `open` 共用同一道未绑定拒载闸：只读入口同样不许读绑定库，否则
+    /// 「换个入口就能看别人的库」这条越权读永远绕得过去。
+    pub fn open_read_only(path: impl AsRef<Path>) -> GraphStoreResult<Self> {
+        let store = Self::open_read_only_unchecked(path.as_ref())?;
+        store.reject_unbound_open_of_owned_database()?;
+        Ok(store)
+    }
+
+    /// 打开持久化库并重建查找表，**不**做未绑定拒载判定。
+    ///
+    /// 两个调用方：`open()` 在它之后补上那道闸；带绑定入口
+    /// （`open_with_ownership`）以及测试用的 raw 入口直接用它——闸门的语义是
+    /// 「未绑定入口不许碰绑定库」，不是「谁也不许碰」。
+    fn open_persistent_unchecked(path: &Path) -> GraphStoreResult<Self> {
         let db = GrafeoDB::with_config(Config::persistent(path)).map_err(|err| {
             GraphStoreError::OpenFailed {
                 path: path.display().to_string(),
@@ -355,9 +375,8 @@ impl GrafeoGraphStore {
         Ok(store)
     }
 
-    /// 以只读方式打开已有库（多进程共享读，不回放 WAL、不允许写）
-    pub fn open_read_only(path: impl AsRef<Path>) -> GraphStoreResult<Self> {
-        let path = path.as_ref();
+    /// 只读打开并重建查找表，**不**做未绑定拒载判定（理由同上）。
+    fn open_read_only_unchecked(path: &Path) -> GraphStoreResult<Self> {
         let db = GrafeoDB::open_read_only(path).map_err(|err| GraphStoreError::OpenFailed {
             path: path.display().to_string(),
             reason: err.to_string(),
@@ -398,7 +417,9 @@ impl GrafeoGraphStore {
         binding: &ProjectBinding,
     ) -> GraphStoreResult<Self> {
         let path = path.as_ref();
-        let mut store = Self::open(path)?;
+        // 不走 `open()`：那正是这道闸要求调用方换掉的未绑定入口，从它进来会被
+        // 自己的闸拒掉。带绑定入口本来就该能打开绑定库，所以直接用未校验底层打开。
+        let mut store = Self::open_persistent_unchecked(path)?;
         store.initialize_ownership(binding)?;
         // 初始化/校验走完之后再复核一次 marker：初始化写下的 marker 要能被
         // 同一套严格校验承认，否则就成了「写进去、自己却读不回来」的自证错误。
@@ -418,7 +439,8 @@ impl GrafeoGraphStore {
         binding: &ProjectBinding,
     ) -> GraphStoreResult<Self> {
         let path = path.as_ref();
-        let mut store = Self::open_read_only(path)?;
+        // 同上：只读侧也直接走未校验底层打开。
+        let mut store = Self::open_read_only_unchecked(path)?;
         store.validate_ownership_markers(binding)?;
         store.project_binding = Some(binding.clone());
         store.ownership_enabled = true;
@@ -464,6 +486,55 @@ impl GrafeoGraphStore {
     /// 当前句柄是否已启用来源账本（ownership）路径。
     pub fn ownership_enabled(&self) -> bool {
         self.ownership_enabled
+    }
+
+    /// 未绑定入口的拒载闸：磁盘上存在任一 ownership marker 即拒绝打开。
+    ///
+    /// 为什么需要这道闸：`open` / `open_read_only` 是普通扫描（`scanner::indexer`）、
+    /// runtime 读侧与所有未带项目绑定的调用方会走的入口，它们不知道绑定、也不校验
+    /// 绑定。若放行，两条真实的坏后果是：
+    /// 1. **写污染**：普通 `--build-graph` 会往一个已绑定库写节点、`file_state:`、
+    ///    `scanner_entry:`，而账本（`origin_file:` 记录）说的是「这些文件贡献了哪些
+    ///    事实」——图被改、账本没动，绑定方下次打开读到的是「账本与图对不上」却
+    ///    被判成健康的库。
+    /// 2. **越权读**：不给绑定就能把别人项目的库当普通图读出来，项目绑定形同虚设。
+    ///
+    /// 判据取「任一 marker 存在」（含残缺 marker）而不是「4 个 marker 齐」：残缺
+    /// marker 正说明这个库处在 ownership 状态机里，交给普通路径去「顺手修一下」
+    /// 只会把可诊断的坏库洗成看不出来的坏库。同理不放过
+    /// `project_binding_schema_version` 单独存在的准备态库——它已经声明了绑定意图，
+    /// 不属于未绑定入口的处理范围。
+    ///
+    /// 错误码用 `GRAPH_PROJECT_BINDING_REQUIRED` 而不是 STALE：库没坏，是打开方式
+    /// 不对，换成带绑定的入口（`open_with_ownership` / `open_read_only_with_ownership`）
+    /// 就能读。这是 spec `2026-09-21-project-binding-gate-design.md` 第 3 条
+    /// 「未绑定 open / readonly / scanner 不能访问绑定库」的落地位置。
+    fn reject_unbound_open_of_owned_database(&self) -> GraphStoreResult<()> {
+        if self.disk_ownership_markers().iter().any(Option::is_some) {
+            return Err(ownership_stale(
+                "GRAPH_PROJECT_BINDING_REQUIRED: this graph declares project ownership; open it with its project binding (open_with_ownership / open_read_only_with_ownership)",
+            ));
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // 测试专用：绕过未绑定拒载闸的底层打开入口。
+    // ------------------------------------------------------------------
+
+    /// 底层原始入口：**不设未绑定拒载闸**，只开库并重建查找表。
+    ///
+    /// 只给测试用，所以 `#[doc(hidden)]`：集成测试（`tests/`）在当前 crate 结构
+    /// 下拿不到 `pub(crate)`，而「坏库 / 半写库」这类现场必须绕过生产入口才造得
+    /// 出来、才读得回原值：
+    /// - 造坏 marker、事后核对磁盘值有没有被补写（`test_*` 三件套的前置）；
+    /// - 断言未绑定入口拒载之后库内容一个字节没动。
+    ///
+    /// 生产代码不得调用：它存在的意义恰恰是**能**打开绑定库，而这正是
+    /// `open()` / `open_read_only()` 要挡的事。
+    #[doc(hidden)]
+    pub fn test_open_raw(path: impl AsRef<Path>) -> GraphStoreResult<Self> {
+        Self::open_persistent_unchecked(path.as_ref())
     }
 
     // ------------------------------------------------------------------
