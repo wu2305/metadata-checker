@@ -207,7 +207,10 @@ fn unbound_entries_reject_bound_database() {
     store.close().expect("close");
 
     // 拒载前的磁盘快照（marker + 账本记录）。
-    let before: Vec<Option<String>> = MARKER_KEYS.iter().map(|key| raw_state_value(&path, key)).collect();
+    let before: Vec<Option<String>> = MARKER_KEYS
+        .iter()
+        .map(|key| raw_state_value(&path, key))
+        .collect();
     let ledger_before = raw_state_value(&path, "origin_file:app/a.spg");
 
     // 写入入口：拒载。
@@ -238,7 +241,10 @@ fn unbound_entries_reject_bound_database() {
     );
 
     // 磁盘未被改动。
-    let after: Vec<Option<String>> = MARKER_KEYS.iter().map(|key| raw_state_value(&path, key)).collect();
+    let after: Vec<Option<String>> = MARKER_KEYS
+        .iter()
+        .map(|key| raw_state_value(&path, key))
+        .collect();
     assert_eq!(after, before, "拒载不得改写 marker");
     assert_eq!(
         raw_state_value(&path, "origin_file:app/a.spg"),
@@ -286,11 +292,7 @@ fn unbound_entries_still_open_plain_database() {
 #[test]
 fn unbound_entries_reject_even_partial_markers() {
     for (label, key, remaining) in [
-        (
-            "only-ownership-schema",
-            "ownership_schema_version",
-            "2",
-        ),
+        ("only-ownership-schema", "ownership_schema_version", "2"),
         (
             "only-project-binding-schema",
             "project_binding_schema_version",
@@ -298,7 +300,10 @@ fn unbound_entries_reject_even_partial_markers() {
         ),
     ] {
         let path = unique_db_path(label);
-        GrafeoGraphStore::open(&path).expect("create empty").close().expect("close");
+        GrafeoGraphStore::open(&path)
+            .expect("create empty")
+            .close()
+            .expect("close");
         force_marker_value(&path, key, Some(remaining));
 
         let error = match GrafeoGraphStore::open(&path) {
