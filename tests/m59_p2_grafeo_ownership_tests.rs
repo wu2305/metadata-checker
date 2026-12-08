@@ -20,8 +20,7 @@ use metadata_checker::graph_store::{
     GraphReadStore, GraphWriteStore, IndexCommit, IndexStateStore,
 };
 use metadata_checker::ownership::{
-    ContributionKind, EdgeContribution, EntityContribution, FileContributionLedger,
-    ProjectBinding,
+    ContributionKind, EdgeContribution, EntityContribution, FileContributionLedger, ProjectBinding,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -134,7 +133,11 @@ fn empty_store_initializes_ownership_markers_and_reopens() {
     let binding = binding_of("project-a");
 
     let store = GrafeoGraphStore::open_with_ownership(&path, &binding).expect("initialize");
-    assert_eq!(store.ownership_enabled(), true, "初始化后句柄应自称已启用账本");
+    assert_eq!(
+        store.ownership_enabled(),
+        true,
+        "初始化后句柄应自称已启用账本"
+    );
     assert_eq!(store.project_binding(), Some(&binding));
     assert_eq!(
         store.ownership_ledgers(),
@@ -185,7 +188,9 @@ fn plain_entry_reports_ownership_disabled() {
     assert_eq!(plain.ownership_ledgers(), None, "未启用时账本必须是 None");
     assert_eq!(plain.project_binding(), None);
     assert_eq!(
-        plain.replace_ownership_ledgers(ledgers_of(&["a.spg"], "r1")).is_err(),
+        plain
+            .replace_ownership_ledgers(ledgers_of(&["a.spg"], "r1"))
+            .is_err(),
         true,
         "未启用 ownership 的句柄不得接受账本替换"
     );
@@ -204,14 +209,54 @@ fn every_marker_is_checked_and_never_repaired() {
     // 打开一个没有绑定的库」，语义上与 redb 一致地报 `GRAPH_PROJECT_BINDING_REQUIRED`
     // （这不是库坏了，是打开方式不对）；其余 marker 缺失/版本不符都是 STALE。
     let cases: &[(&str, &str, Option<&str>, &str)] = &[
-        ("ownership-schema-old", "ownership_schema_version", Some("1"), "GRAPH_OWNERSHIP_SCHEMA_STALE"),
-        ("ownership-schema-unknown", "ownership_schema_version", Some("999"), "GRAPH_OWNERSHIP_SCHEMA_STALE"),
-        ("ownership-schema-missing", "ownership_schema_version", None, "GRAPH_OWNERSHIP_SCHEMA_STALE"),
-        ("ledger-version-unknown", "ownership_ledger_version", Some("999"), "GRAPH_OWNERSHIP_SCHEMA_STALE"),
-        ("ledger-version-missing", "ownership_ledger_version", None, "GRAPH_OWNERSHIP_SCHEMA_STALE"),
-        ("binding-schema-unknown", "project_binding_schema_version", Some("999"), "GRAPH_OWNERSHIP_SCHEMA_STALE"),
-        ("binding-schema-missing", "project_binding_schema_version", None, "GRAPH_OWNERSHIP_SCHEMA_STALE"),
-        ("binding-missing", "project_binding", None, "GRAPH_PROJECT_BINDING_REQUIRED"),
+        (
+            "ownership-schema-old",
+            "ownership_schema_version",
+            Some("1"),
+            "GRAPH_OWNERSHIP_SCHEMA_STALE",
+        ),
+        (
+            "ownership-schema-unknown",
+            "ownership_schema_version",
+            Some("999"),
+            "GRAPH_OWNERSHIP_SCHEMA_STALE",
+        ),
+        (
+            "ownership-schema-missing",
+            "ownership_schema_version",
+            None,
+            "GRAPH_OWNERSHIP_SCHEMA_STALE",
+        ),
+        (
+            "ledger-version-unknown",
+            "ownership_ledger_version",
+            Some("999"),
+            "GRAPH_OWNERSHIP_SCHEMA_STALE",
+        ),
+        (
+            "ledger-version-missing",
+            "ownership_ledger_version",
+            None,
+            "GRAPH_OWNERSHIP_SCHEMA_STALE",
+        ),
+        (
+            "binding-schema-unknown",
+            "project_binding_schema_version",
+            Some("999"),
+            "GRAPH_OWNERSHIP_SCHEMA_STALE",
+        ),
+        (
+            "binding-schema-missing",
+            "project_binding_schema_version",
+            None,
+            "GRAPH_OWNERSHIP_SCHEMA_STALE",
+        ),
+        (
+            "binding-missing",
+            "project_binding",
+            None,
+            "GRAPH_PROJECT_BINDING_REQUIRED",
+        ),
     ];
 
     for (label, key, bad_value, expected_code) in cases {
@@ -276,8 +321,7 @@ fn populated_store_without_markers_is_rejected() {
         Err(error) => format!("{error}"),
     };
     assert_eq!(
-        error.contains("GRAPH_OWNERSHIP_SCHEMA_STALE")
-            && error.contains("has no source ledger"),
+        error.contains("GRAPH_OWNERSHIP_SCHEMA_STALE") && error.contains("has no source ledger"),
         true,
         "期望「非空旧库无账本」拒载，实际：{error}"
     );
@@ -319,7 +363,11 @@ fn side_state_only_store_counts_as_populated() {
         Ok(_) => panic!("只写侧状态的库也不是空库"),
         Err(error) => format!("{error}"),
     };
-    assert_eq!(error.contains("GRAPH_OWNERSHIP_SCHEMA_STALE"), true, "{error}");
+    assert_eq!(
+        error.contains("GRAPH_OWNERSHIP_SCHEMA_STALE"),
+        true,
+        "{error}"
+    );
 }
 
 /// 跨项目绑定拒载：用另一个绑定打开别人的库报 MISMATCH。
@@ -376,7 +424,11 @@ fn ledger_write_update_delete_survives_reopen() {
     store.close().expect("close");
 
     let mut store = reopen(&path, &binding);
-    assert_eq!(store.ownership_ledgers(), Some(&written), "重开后账本应逐字还原");
+    assert_eq!(
+        store.ownership_ledgers(),
+        Some(&written),
+        "重开后账本应逐字还原"
+    );
 
     // 阶段 2：更新 a、删除 b。
     let updated = ledgers_of(&["app/a.spg"], "r2");
@@ -474,7 +526,11 @@ fn graph_and_ledger_changes_land_together() {
 
     let store = reopen(&path, &binding);
     assert_eq!(store.node_count().expect("count"), 1, "图应随提交落盘");
-    assert_eq!(store.ownership_ledgers(), Some(&ledgers), "账本应随同一次提交落盘");
+    assert_eq!(
+        store.ownership_ledgers(),
+        Some(&ledgers),
+        "账本应随同一次提交落盘"
+    );
     store.close().expect("close");
 
     // 只读入口也读得到同一份账本（读侧契约与写侧一致）。

@@ -441,11 +441,11 @@ impl GrafeoGraphStore {
             project_binding: binding.as_str().to_string(),
             files: ledgers.clone(),
         };
-        snapshot.validate(binding).map_err(|err| {
-            GraphStoreError::InvalidArgument {
+        snapshot
+            .validate(binding)
+            .map_err(|err| GraphStoreError::InvalidArgument {
                 message: format!("来源账本校验失败：{err:#}"),
-            }
-        })?;
+            })?;
         self.ownership_ledgers = ledgers;
         self.ownership_dirty = true;
         Ok(())
@@ -511,10 +511,10 @@ impl GrafeoGraphStore {
         self.project_binding
             .as_ref()
             .ok_or(GraphStoreError::InvalidArgument {
-                message:
-                    "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership ledger requires an ownership-bound graph"
-                        .to_string(),
-            })
+            message:
+                "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership ledger requires an ownership-bound graph"
+                    .to_string(),
+        })
     }
 
     /// 初始化或严格校验 ownership marker。
@@ -676,11 +676,10 @@ impl GrafeoGraphStore {
         origin_file: &str,
         ledger: &FileContributionLedger,
     ) -> GraphStoreResult<()> {
-        let text = serde_json::to_string(ledger).map_err(|err| {
-            GraphStoreError::SerializeFailed {
+        let text =
+            serde_json::to_string(ledger).map_err(|err| GraphStoreError::SerializeFailed {
                 reason: format!("序列化来源账本 {origin_file} 失败：{err}"),
-            }
-        })?;
+            })?;
         self.put_state(&ownership_ledger_key(origin_file), &text)
     }
 
