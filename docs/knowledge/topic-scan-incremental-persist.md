@@ -1,111 +1,151 @@
-# 主题二：扫描 — 增量索引 — 持久化生命周期
+# 主题二：扫描 — 增量索引 — 持久化双后端生命周期
 
-> 状态分层：**当前实现** + **已知缺陷**（缺陷是已确认未修的事实，不是计划）
-> 分析 SHA：`31d020417d1ecbea440b0c7e92dffa2bd4b42d4b`（PR33 head；squash-merge 进 `main` 后内容一致）
-> 行号核验：本文所有 `src/xxx.rs:NNN` 均按上述 SHA 逐条核对；PR33 在 `graph_redb.rs` 新增 2 行注释后，
-> `open_inner_v1` 由 288 → 290、`hydrate_diagnostics` 由 383 → 385、`persist_commit` 由 977 → 979，
-> `acquire_graph_db_lock` 调用点由 1001 → 1003、`write_txn.commit()` 由 1200 → 1203
-> 适用版本：`main` @ 上述 SHA；本主题是 M59-2 的重点改造区，A3 落地后 1.4 / 3.1 / 3.2 会变
-> 维护责任：改 `scanner/` / `graph_redb.rs` / `graph_redb_v2.rs` / `graph_store.rs` 后必须更新本文件
-
-## 2026-09-21 当前实现补充（优先于下方历史行号）
-
-分析提交 `e88a980`（语义完整性分支）：`src/graph_store.rs:334` 的事实键包含 metadata，
-相同端点/类型/字段但来源证据不同的边分别保留；完全重复事实仍幂等。
-`src/graph_redb.rs:36` 引入 `fact_schema_version=2`，新键用既有关系排序前缀 + NUL + 完整 JSON 数组编码；
-非空旧库缺版本或版本不匹配拒绝加载，并要求从源文件在新的 `--graph-db-path` 重建，旧库保留。
-不能从旧图恢复已经丢掉的证据，不能仅改版本号绕过重建。
-`graph_redb::validate_fact_schema` 也覆盖 `read_v2_layout`，CLI 状态检查报告 stale。
-缺 marker 且存在任意 v2_ 表也拒载，只有 shadow 的旧库不能被自动初始化为版本 2。
-全局 model/field 的保留分隔符校验已进入 scanner；TBL 在首次写入前校验全部身份来源。
-
-这不是 M59-2 完成：页面局部身份 helper 仍未启用，来源撤销和共享节点生命周期未修，
-下文 B5 跨文件边丢失/占位残留仍属已知缺陷。
-
-## 2026-09-21 M59-2 分支准备状态（尚未合入 main）
-
-源码核对 `ba011b1`：`GraphDB::open_for_project` 写入项目准备版本
-`project_binding_schema_version=1`，不写 ownership marker。句柄保留绑定，persist 重验；
-普通 open/readonly/scanner/shadow 入口拒绝已绑定库，marker 缺一半不会补写。
-session 未启用这个准备格式，仍沿用 PR41 的图格式。不能把这些准备 API 当作来源账本、
-共享实体生命周期、页面局部身份或 B5 已完成。
+> 状态分层：**当前实现** + **已批准计划** + **已知缺陷** + **历史状态**
+> 分析 SHA：`d873edfa10d278c8dc6e392bf812128f3525b1ac`（`main` HEAD，PR #52 合入后）
+> 行号核验：本文所有 `src/xxx.rs:NNN` 均按上述 SHA 逐条现场核对。行号会漂移，与当前源码
+> 冲突时以源码为准并更新本文；旧版本中按 `31d0204` / `e88a980` 记录的迁移期行号已作废。
+> 适用版本：`main` @ 上述 SHA；扫描编排与 redb 持久化是 M59-2 的改造区，后端选择在
+> `cli-local` / `grafeo-store` 两个 feature 上有差异，见 §1.0。
+> 维护责任：改 `scanner/`、`graph_redb.rs`、`graph_grafeo.rs`、`graph_store.rs`、
+> `ownership.rs` 后必须更新本文件。
 
 ## 0. 检索速查（自包含，放文首以保证落在首个分块内）
 
-> **问：`--build-graph` 的入口和六个阶段是什么？**
-> **答**：入口 `scanner::scan_project_with_report`（`src/scanner/mod.rs:34`）→
-> `ProjectIndexer::scan_with_diagnostics`（`src/scanner/indexer.rs:607`）；六阶段全部在
-> `src/scanner/indexer.rs`：`discover_files`(325) → `diff_file_states`(351) →
-> `parse_dirty_files_with_failures`(417) → `apply_incremental_changes`(535，4+5 合并) →
-> `persist_index`(572)。判脏用 **xxhash64 内容 hash**，不用 mtime。
+> **问：`--build-graph` 的入口和阶段是什么？**
+> **答**：`cli` 的 `--build-graph` → `scanner::scan_project_with_report`（`src/scanner/mod.rs:34`；
+> 带项目绑定时走 `scan_project_with_report_for_project`，`src/scanner/mod.rs:39`）→
+> `ProjectIndexer::scan_with_diagnostics`（`src/scanner/indexer.rs:1239`）/
+> `scan_with_diagnostics_for_project`（`src/scanner/indexer.rs:1247`）→ 共享编排体
+> `scan_store_body`（`src/scanner/indexer.rs:1301`）。编排体里的阶段函数：
+> `discover_files`（`src/scanner/indexer.rs:799`）→ `diff_file_states`（`:830`）→
+> `parse_dirty_files_with_failures`（`:894`）→ `apply_incremental_changes_in_catalog`
+> （`:1025`，4+5 合并）→ `persist_index`（`:1168`）。判脏用 **xxhash64 内容 hash**，不用 mtime。
+
+> **问：增量更新会不会丢跨文件边、会不会残留占位页节点？**
+> **答：都不会。** 两条都已在 PR42 / PR #13 修掉，B5 测试已改名为
+> `cross_file_edge_survives_incremental_update` 与
+> `placeholder_page_node_is_reclaimed_after_its_only_referrer_is_deleted`，并改为**正向断言**
+> （全量 == 增量 + 独立预期）。见 §3.1 / §3.2。历史 2026-09-21 补充段里的「不会，会永久泄漏」
+> 已被 PR42 取代。
+
+> **问：Grafeo 接入到什么程度了？**
+> **答**：C1–C4 已落地且 `grafeo-store` 已并入 `Cargo.toml` 默认 feature。默认后端仍是 redb
+> （默认路径 `.metadata-checker.graphdb`）。`.grafeo` 上 `ownership`、`diff-refresh` 持久化与
+> `reload()` 仍 fail-closed。见 §3.4。
 
 ## 1. 当前实现
+
+### 1.0 双后端选择（`.grafeo` = Grafeo，其余 = redb）
+
+后端由**图库路径扩展名**分流：`graph_store::is_grafeo_db_path`（`src/graph_store.rs:116`）
+对 `.grafeo` 返回真，其余一律走 redb。redb 的 `.graphdb` 只是惯例名，没有格式约束。
+
+| 入口 | redb | `.grafeo`（Grafeo） |
+|------|------|---------------------|
+| `--build-graph`（无项目绑定） | ✔ | ✔（`scan_store_body` 走 `ScanBackend::Grafeo`，`src/scanner/indexer.rs:1268` 起） |
+| `--build-graph`（带 `--project-ref`，ownership） | ✔ | ✘ fail-closed：`GRAPH_BACKEND_UNSUPPORTED`（`src/scanner/indexer.rs:1268`） |
+| `prepare`（diff-refresh 候选） | ✔ | ✘ fail-closed：`GRAPH_BACKEND_UNSUPPORTED`（`src/scanner/indexer.rs:1591`） |
+| runtime 读侧查询 | ✔ | ✔（`RuntimeGraphBackend::Grafeo`，`src/runtime.rs:162`） |
+| `--gql` 只读直查 | ✘ `GQL_BACKEND_UNSUPPORTED`（`src/runtime.rs:245`） | ✔ |
+| runtime `reload()` | ✔ | ✘ `GRAPH_BACKEND_UNSUPPORTED`（`src/runtime.rs:1715`） |
+| diff-refresh 持久化（`graph_db_mut`） | ✔ | ✘ `GRAPH_BACKEND_UNSUPPORTED`（`src/runtime.rs:261`） |
+
+**问：`.grafeo` 是默认后端吗？答：不是。** 默认仍是 redb，`.grafeo` 是 opt-in，
+`grafeo-store` 虽已进 `Cargo.toml` 的 `default`，但后端选择仍以扩展名为准。
+**问：`.grafeo` 上能跑 ownership 扫描吗？答：不能，显式 fail-closed**，不静默降级。
 
 ### 1.1 入口
 
 ```
 --build-graph / --session-refresh
-  → scanner::scan_project_with_report      src/scanner/mod.rs:34
-      → ProjectIndexer::scan_with_diagnostics   src/scanner/indexer.rs:607
-      → GraphDB::open(db_path) + hydrate_diagnostics   src/graph_redb.rs:167 / :385
+  → scanner::scan_project_with_report            src/scanner/mod.rs:34
+      → ProjectIndexer::scan_with_diagnostics    src/scanner/indexer.rs:1239（带绑定走 :1247）
+      → scan_store_body                          src/scanner/indexer.rs:1301
+  → GraphDB::open / open_with_ownership + hydrate_diagnostics   src/graph_redb.rs:286 / :303 / :890
   → ScanReport { indexed, unchanged, dirty, deleted, node_count, edge_count, diagnostics }
 ```
 
-`ScanReport` 的 `indexed/dirty/deleted/unchanged` 是**文件口径**（在 `scan_with_diagnostics`
-里用 `plan` 覆盖 store 的返回值，`src/scanner/indexer.rs:733-736`），`node_count/edge_count`
-来自 `GraphDB::graph`。
+`ScanReport` 的 `indexed/dirty/deleted/unchanged` 是**文件口径**（在 `scan_store_body` 出口用
+`plan` 覆盖 store 的返回值，`src/scanner/indexer.rs:1517-1521`；no-op 分支 `:1549` 同口径），
+`node_count/edge_count` 来自后端 store。
 
-### 1.2 六个阶段（`src/scanner/indexer.rs`）
+### 1.2 阶段函数（`src/scanner/indexer.rs`）
 
 | 阶段 | 函数 | 行 | 做什么 |
 |------|------|----|--------|
-| 1 发现 | `discover_files` | 325 | 递归收集 `.spg` / `.tbl`，不读内容 |
-| 2 差分 | `diff_file_states` | 351 | 按 **xxhash64 内容 hash** 比 `prev_states`；产出 `dirty` / `deleted` |
-| 3 解析 | `parse_dirty_files_with_failures` | 417 | 解析脏文件，返回 `ParseFailure` |
-| 4+5 应用 | `apply_incremental_changes` | 535 | 合并 `previous_node_ids` + deleted，一次批删后重建（写内存图） |
-| 6 持久化 | `persist_index` | 572 | → `IndexStateStore::persist_index` → `GraphDB::persist_commit`（写 redb） |
+| 1 发现 | `discover_files` | 799 | 递归收集 `.spg` / `.tbl`，按路径排序，不读内容 |
+| 2 差分 | `diff_file_states` | 830 | 按 **xxhash64 内容 hash** 比 `prev_states`；产出 `dirty` / `deleted` |
+| 3 解析 | `parse_dirty_files_with_failures` | 894 | 解析脏文件，返回 `ParseFailure` |
+| 4+5 应用 | `apply_incremental_changes` / `_in_catalog` | 1013 / 1025 | 合并 `previous_node_ids` + deleted，一次批删后重建（写内存图） |
+| 6 持久化 | `persist_index` | 1168 | → `IndexStateStore::persist_index`（`src/graph_store.rs:383`）→ redb 走 `GraphDB::persist_commit`（`src/graph_redb.rs:1643`），Grafeo 走 `GrafeoGraphStore::persist_index`（`src/graph_grafeo.rs:753`） |
 
-（表格压缩为四列以保证六个阶段落在同一检索分块内；「读/写什么」并入「做什么」列。）
+编排体还有两个不属于「六阶段」但与增量正确性绑定的步骤：
+
+- `extend_dirty_with_page_referrers`（`src/scanner/indexer.rs:535`）：目标页面出现/消失/被改写时，
+  把未改动的引用者补进待解析列表；
+- `stale_scanner_diagnostic_paths`（`src/scanner/indexer.rs:492`）：与当前文件集对账，找出
+  孤儿 entry 与已复原的陈旧失败标记（见 §1.4）。
 
 关键点：**阶段 3 的失败文件不进 `updates`**，因此既不删它的旧节点、也不写新 `FileState`
-——旧图保留、文件保持脏、下轮重试（`src/scanner/indexer.rs:417` 上方注释）。
-SPG 解析失败仍然整轮报错（响亮失败）；**只有 TBL** 走 `ParseFailure` 静默分支
-（UTF-8 非法 / JSON 非法，`src/scanner/indexer.rs:463-490`）。
+——旧图保留、文件保持脏、下轮重试（`src/scanner/indexer.rs:891-893` 注释）。
+SPG 解析失败仍然整轮报错（响亮失败）；**只有 TBL** 走 `ParseFailure` 静默分支。
 
 ### 1.3 写入与事务
 
 ```
 IndexCommit { file_states, dirty_nodes, deleted_nodes, checkpoint, delta, scanner_entries, scanner_deleted_paths }
-   src/graph_store.rs:165
-  → GraphDB::persist_commit      src/graph_redb.rs:979
-  → persist_internal             src/graph_redb.rs:992
-     ├─ acquire_graph_db_lock（全程持锁，覆盖预读→写入→提交）  src/graph_redb.rs:1003
-     ├─ 空提交短路：!is_dirty && 无 checkpoint && 无 scanner 载荷 → 不写盘
+   src/graph_store.rs:284
+  → GraphDB::persist_commit      src/graph_redb.rs:1643
+  → persist_internal             src/graph_redb.rs:1656
+     ├─ acquire_graph_db_lock（全程持锁，覆盖预读→写入→提交）
+     ├─ validate_project_path（项目绑定重验）
+     ├─ 空提交短路：!is_dirty && !ownership_dirty && 无 checkpoint && 无 scanner 载荷 → 不写盘
      ├─ delta = None  → 全量路径：重建 v2 layout 并置 Current
      └─ delta = Some  → 增量路径：只改受影响 keys，v2 置 Stale
-  → 单次 write_txn.commit()      src/graph_redb.rs:1203
+  → 单次 write_txn.commit()      src/graph_redb.rs:1931
 ```
 
-- **锁**：`acquire_graph_lock`（`src/graph_redb.rs:92`）用 `<db>.graphdb.lock` 文件实现进程间串行
-  （redb 单文件不支持多进程并发打开）。超时由 `--graph-lock-timeout-ms` 控制，默认 10000ms
-  （`src/cli.rs:91`），失败码 `GRAPH_DB_LOCK_TIMEOUT`（`src/graph_store.rs:53`）。
-- **`delta` 的选择**（`src/scanner/indexer.rs:883`）：`prev_states.is_empty()` 时 `delta = None`
-  ——即**首次全量构建走 full rebuild，重建 v2 并置 `Current`**；后续增量提交走
-  delta，通常将 v2 置为 `Stale`。当累计受影响节点数达到下述 1024 阈值时，
-  同一增量事务会重建 v2 并回到 `Current`，因此不能断言所有增量提交结束时都是 `Stale`。
+- **锁**：`acquire_graph_db_lock`（`src/graph_redb.rs:250`）用 `<db>.graphdb.lock` 文件实现进程间
+  串行（redb 单文件不支持多进程并发打开）。超时由 `--graph-lock-timeout-ms` 控制，默认
+  10000ms（`src/cli.rs:98`），失败码 `GRAPH_DB_LOCK_TIMEOUT`（`src/graph_store.rs:56`）。
+- **`delta` 的选择**（`src/scanner/indexer.rs:1488`）：条件为
+  `prev_states.is_empty() || ownership_enabled || !wants_delta` → `None`，否则 `Some`。
+  也就是说以下三种情形**不带 delta**、走全量重写路径（v2 置 `Current`）：
+  1. `prev_states.is_empty()`——首次全量构建；
+  2. `ownership_enabled`——ownership 路径按账本整图重建，没有影子层叙事；
+  3. `!wants_delta`——直写后端（Grafeo，`src/scanner/indexer.rs:766` 的
+     `wants_index_delta()` 返回 false）不消费 M56 delta。
+  后续真正的增量提交走 delta，通常把 v2 置为 `Stale`；累计受影响节点数达到
+  1024 阈值时，同一增量事务会重建 v2 并回到 `Current`，因此不能断言所有增量提交
+  结束时都是 `Stale`。
+- **`prepare` 的 delta 条件更窄**（`src/scanner/indexer.rs:1761`）：只有
+  `prev_states.is_empty() || ownership_enabled`；`prepare` 只在 redb 上跑（`!wants_delta`
+  那条由入口的 `.grafeo` bail 覆盖）。
 - **Stale → Current 有两条持久化路径**：有图变更的 `delta = Some` 提交累计受影响
-  节点数达到1024时同事务重建（`src/graph_redb.rs:1169`）；已有 Stale 库执行有效的
-  `delta = None` 全量持久化时也写入 v2 并置 `Current`（`src/graph_redb.rs:1191-1199`），
-  后者不要求达到阈值。`persist_with_checkpoint` 本身传入 `delta = None`（`:971`）。
+  节点数达到 1024 时同事务重建（`src/graph_redb.rs:1899`）；已有 Stale 库执行有效的
+  `delta = None` 全量持久化时也写入 v2 并置 `Current`（`src/graph_redb.rs:1922`），
+  后者不要求达到阈值。`persist_with_checkpoint`（`src/graph_redb.rs:1628`）本身传入
+  `delta = None`。
   **全量路径不等于首次构建**：新库首次全量写入是初始化；旧库的全量持久化可以是状态迁移。
-  “有效提交”指未被 `persist_internal` 的空提交分支提前返回（`:1007-1023`）：图脏、
+  「有效提交」指未被 `persist_internal` 的空提交分支提前返回：图脏、ownership 脏、
   checkpoint 或 scanner 诊断载荷之一使它进入写入。完全无变更的 `persist` 不触发重建。
-  **checkpoint-only 也须区分 delta**：`Some` 且 `was_dirty == false` 沿用旧状态（`:1188`）；
-  `None` 携带 checkpoint 则进入全量写入，可以将 Stale 置为 Current。
-- **v2 shadow**：`V2ShadowState::{Current, Stale}`（`src/graph_store.rs:205`）。
-  `Stale` 时 `GraphDB::open` 直接走 v1 hydrate（`src/graph_redb.rs:209`）；
-  增量提交累计受影响节点数 ≥ `V2_STALE_REBUILD_THRESHOLD_NODES = 1024`（`src/graph_redb.rs:87`）
-  时本轮同事务重建 v2 并回 `Current`（`src/graph_redb.rs:1169`）。
+  **checkpoint-only 也须区分 delta**：`Some` 且 `was_dirty == false` 沿用旧状态；`None`
+  携带 checkpoint 则进入全量写入，可以将 Stale 置为 Current。
+- **v2 shadow**：`V2ShadowState::{Current, Stale}`（`src/graph_store.rs:324`）。
+  `Stale` 时 `GraphDB::open` 直接走 v1 hydrate（`src/graph_redb.rs:697`）；
+  增量提交累计受影响节点数 ≥ `V2_STALE_REBUILD_THRESHOLD_NODES = 1024`
+  （`src/graph_redb.rs:198`）时本轮同事务重建 v2 并回 `Current`（`src/graph_redb.rs:1899`）。
+- **facts schema 版本**：`FACT_SCHEMA_VERSION_KEY = "fact_schema_version"`
+  （`src/graph_redb.rs:42`），当前值 `2`（`src/graph_redb.rs:43`）。
+  `validate_fact_schema`（`src/graph_redb.rs:63`）在只读入口校验；打开期校验在
+  `src/graph_redb.rs:769` 附近并要求「版本匹配，或版本缺失且库为空/只有 v2 shadow」；
+  写入事务内再核一遍（`src/graph_redb.rs:1743`）。非空旧库缺版本或版本不匹配一律
+  `GRAPH_SCHEMA_STALE` 拒载，要求从源文件在新的 `--graph-db-path` 重建，旧库保留。
+  **不能从旧图恢复已经丢掉的证据，也不能仅改版本号绕过重建。**
+- **Grafeo 的持久化不是事务**：grafeo `edge + storage` 没有 KV 与事务，`IndexStateStore`
+  的 file states / scanner 诊断 / checkpoint 被写成同库的 `IndexState` 标签节点
+  （`src/graph_grafeo.rs:65`），先写诊断 entry 再写 file_state
+  （`src/graph_grafeo.rs:771-773` 注释），靠「entry 已写、state 未写」的顺序自愈。
 
 ### 1.4 诊断（SCANNER_*）的生命周期
 
@@ -118,41 +158,44 @@ IndexCommit { file_states, dirty_nodes, deleted_nodes, checkpoint, delta, scanne
 | `SCANNER_DIAGNOSTICS_LOAD_FAILED` | runtime 加载期读诊断失败 |
 | `SCANNER_DIAGNOSTICS_REFRESH_FAILED` | diff-refresh 侧刷新失败 |
 
-- per-file 计数序列化为 bytes，随 `IndexCommit.scanner_entries` **与图同事务落库**（`src/scanner/indexer.rs:134`）。
-- **逐次记录（`ScanOccurrence`，本条以 `e9030a2` 为准（实现该行为的提交），行号未逐条核验）**：除计数和每类首个样例外，per-file entry
-  还带 `occurrences`——每处出现一条 `{code, location{source_file,node_id,json_path}, detail}`。
-  由 `ScanDiagnostics::record_unrecognized` / `record_duplicate` 与计数同步维护，解析失败走 `ScanDiagnostics::parse_failure`。
-  读取走 `ProjectIndexer::merge_scanner_occurrence_entries`（路径字典序、文件内出现顺序）。
-  **聚合信封不读它**：`ScanDiagnostics::merge` 不合并记录，全库聚合内存不随出现次数增长；
-  只构造组件上下文的遍历（`collect_component_contexts`）关闭记录构造，不白分配。
-  **旧库 entry 没有 `occurrences`**（`#[serde(default)]`）：聚合照常，逐次接口把这些文件列入 `legacy_files`，
-  不当作「无诊断」；该文件重新解析后补齐。损坏 entry 报错并带路径。
-  覆盖测试：`tests/scanner_occurrence_tests.rs`。
-- **跨页引用解析（本条以本次提交为准，行号未逐条核验）**：`resolve_reference_target`（`src/scanner/utils.rs`）按前缀展开：`$TAPP:` = 当前应用目录（`app/<x>.app/`），
-  `$APP:` = `app/`，`$ANA:` / `$DATA:` = 项目根同级目录，无前缀 = 相对当前文件并归一 `..`；绝对路径、未知前缀、越出根、目标非 `.spg`、下标越界一律 `ReferenceUnresolved`。`$APP:` / `$ANA:` / `$DATA:` 以项目根为锚（根取 `app/<x>.app` 之前的段，不在应用下时取第一个 `ana`/`data` 目录段之前的段，都没有才 `NoAppRoot`）；`$TAPP:` 必须有当前应用。link(app) 没有 `path`、embedsuperpage 没有 `resPath`（缺失或 null）记 `MissingIndex`，autocrm 里有 27 处这样的未配置完成的 link。
-  建边与诊断共用 `page_reference_sites`，诊断由 `scan_page_reference_failures` 在 per-file entry 里采集。仍可能留下指向磁盘上不存在文件的 Page 节点（解析正确但目标缺失），
-  需要文件集合才能判定，尚未处理。
-  **升级遗留**：文件指纹带 `SCANNER_SEMANTICS_VERSION`（`s2-` 前缀，`src/scanner/indexer.rs`），升级后每个文件首次扫描判脏并按新规则重建；
-  但被引用而生成的目标 Page 桩节点不在该文件的 `node_ids` 里（既有行为），增量删除只清 `FileState.node_ids`，所以**旧解析器留下的畸形 Page 桩不会被清掉**。
-  要得到干净的图，升级后用新的 `--graph-db-path` 重建。通用的「无文件、无入边的 Page 桩」回收尚未实现。
-- **未落表数据流**：`dbTableName` 为空串是合法形态（即时取数、无物理输出表），模型节点 meta 带 `landed: false`，不建 `OutputsTo` 边，不产生诊断；缺省该键的表不做此断言。覆盖测试：`tests/scanner_reference_resolution_tests.rs`。
-- 删除文件与「对账出的陈旧路径」经 `scanner_deleted_paths` 同事务移除（`src/scanner/indexer.rs:221`、`src/scanner/indexer.rs:250`）。
-- **陈旧对账是当前已实现的修复机制，不是未修复缺陷**。
-  `stale_scanner_diagnostic_paths`（`src/scanner/indexer.rs:221`）处理两个场景：
+- per-file 计数序列化为 bytes，随 `IndexCommit.scanner_entries` **与图同事务落库**
+  （`src/scanner/indexer.rs:400` 的 `per_file_scan_diagnostic_entry`）。
+- **逐次记录（`ScanOccurrence`）**：除计数和每类首个样例外，per-file entry 还带
+  `occurrences`——每处出现一条 `{code, location{source_file,node_id,json_path}, detail}`。
+  读取走 `ProjectIndexer::merge_scanner_occurrence_entries`（`src/scanner/indexer.rs:1220`）。
+  **聚合信封不读它**：`ScanDiagnostics::merge` 不合并记录，全库聚合内存不随出现次数增长。
+  **旧库 entry 没有 `occurrences`**（`#[serde(default)]`）：聚合照常，逐次接口把这些文件
+  列入 `legacy_files`，不当作「无诊断」。
+- **跨页引用解析**：`resolve_reference_target`（`src/scanner/utils.rs`）按前缀展开：
+  `$TAPP:` = 当前应用目录，`$APP:` = `app/`，`$ANA:` / `$DATA:` = 项目根同级目录，
+  无前缀 = 相对当前文件并归一 `..`；绝对路径、未知前缀、越出根、目标非 `.spg`、
+  下标越界一律 `ReferenceUnresolved`。建边与诊断共用 `page_reference_sites`，
+  诊断由 `scan_page_reference_failures` 在 per-file entry 里采集。
+- **未落表数据流**：`dbTableName` 为空串是合法形态（即时取数、无物理输出表），模型节点
+  meta 带 `landed: false`，不建 `OutputsTo` 边，不产生诊断。
+- 删除文件与「对账出的陈旧路径」经 `scanner_deleted_paths` 同事务移除
+  （`src/scanner/indexer.rs:1479` 的 `merge_scanner_deleted_paths`，定义在 `:676`）。
+- **陈旧对账是当前已实现的修复机制，不是未修复缺陷。**
+  `stale_scanner_diagnostic_paths`（`src/scanner/indexer.rs:492`）处理两个场景：
   孤儿 entry（文件消失但从未写过 `FileState`）、内容改回上次成功字节（hash 相同⇒不脏⇒不覆盖）。
   解码不出来的 entry **一律不碰**（保留损坏证据，不静默抹平）。
-- 报告出口用全库口径：`persist` 后重新 `load` 合并全部 entry（`src/scanner/indexer.rs:730`）。
-  no-op 构建也从库里 load，诊断不会因无变更而消失（`src/scanner/indexer.rs:744`）。
-- runtime 加载期把全库合并结果并入 `load_diagnostics`（`src/runtime.rs:403` 附近），
-  因此 `--status` 与查询响应能透出 `SCANNER_*`。
+- 报告出口用全库口径：`persist` 后重新 `load` 合并全部 entry
+  （`src/scanner/indexer.rs:1505` 的 `merge_scanner_diagnostic_entries`，定义在 `:1199`）；
+  no-op 构建也从库里 load（`src/scanner/indexer.rs:1529`），诊断不会因无变更而消失。
+- runtime 加载期把全库合并结果并入 `load_diagnostics`（`src/runtime.rs:767` 起，
+  `GraphRuntime.load_diagnostics` 定义在 `src/runtime.rs:368`），因此 `--status` 与
+  查询响应能透出 `SCANNER_*`。
 
 ### 1.5 `prepare` 路径（diff-refresh 用）
 
-`ProjectIndexer::prepare`（`src/scanner/indexer.rs:770`）与 `scan` 复用同一套阶段函数，
-**但不调用 `persist_index`**——graphdb 文件在 prepare 前后不变。
-它的 `commit.scanner_entries` / `scanner_deleted_paths` **被置空**（`src/scanner/indexer.rs:895-896`），
-诊断载荷经 `PreparedIndexUpdate` 透传给 diff-refresh 编排器，由调用方合并 pending 后随
-最终 commit 落库。**调用方若忘记挂载，诊断就丢了**（注释明确此责任）。
+`ProjectIndexer::prepare`（`src/scanner/indexer.rs:1568`）/
+`prepare_for_project`（`:1573`）→ `prepare_internal`（`:1581`）与 `scan` 复用同一套阶段
+函数，**但不调用 `persist_index`**——graphdb 文件在 prepare 前后不变。
+它的 `commit.scanner_entries` / `scanner_deleted_paths` **被置空**
+（`src/scanner/indexer.rs:1773-1774`），诊断载荷经 `PreparedIndexUpdate`（`:1795`）透传给
+diff-refresh 编排器，由调用方合并 pending 后随最终 commit 落库。
+**调用方若忘记挂载，诊断就丢了**（注释明确此责任）。
+`PreparedIndexUpdate.parse_failures` 非空即「部分失败轮」，调用方不得推进 checkpoint。
 
 ### 1.6 失败后怎样
 
@@ -162,9 +205,11 @@ IndexCommit { file_states, dirty_nodes, deleted_nodes, checkpoint, delta, scanne
 | TBL 坏字节 / 非法 JSON | 记 `ParseFailure` → `SCANNER_FILE_PARSE_FAILED`，旧图保留，下轮重试（真实 bootstrap 下的重试判据见 1.6.1） |
 | SPG JSON 解析失败 | **整轮索引失败**（`?` 向上抛）——刻意保持响亮 |
 | 拿不到图锁 | `GRAPH_DB_LOCK_TIMEOUT`，超时可配 |
-| v2 hydrate 失败 | 回落 `open_inner_v1`（`src/graph_redb.rs:242`），记 `v2_hydrate_warning` 并入 `HydrateDiagnostics`；转诊断时复用 `GRAPH_DB_V2_LAYOUT_UNREADABLE` 码（`src/diagnostics.rs:254-262`，仅当 `v2_layout_unreadable == 0` 才另发一条）。**注意**：回落的是 v1 表，不等于 hydrate 结果完整——见 3.5 |
+| v2 hydrate 失败 | 回落 `open_inner_v1`（`src/graph_redb.rs:796`），记 `v2_hydrate_warning` 并入 `HydrateDiagnostics`；转诊断时复用 `GRAPH_DB_V2_LAYOUT_UNREADABLE` 码。**注意**：回落的是 v1 表，不等于 hydrate 结果完整——见 3.5 |
 | 诊断 entry 解码失败 | 记 `SCANNER_DIAGNOSTICS_LOAD_FAILED`，**不阻塞加载** |
-| 无变更但有陈旧诊断要清 | 仍进写入分支（`src/scanner/indexer.rs:634` 的条件含 `stale`） |
+| 无变更但有陈旧诊断要清 | 仍进写入分支（`src/scanner/indexer.rs:1352` 的条件含 `stale`、`legacy_ghost_stubs`） |
+| `.grafeo` 上做 ownership 扫描 / prepare / runtime reload / diff-refresh 持久化 | `GRAPH_BACKEND_UNSUPPORTED`，fail-closed，不静默降级（见 §1.0） |
+| 写入校验违规（`SchemaGuard` 干跑） | 图与 FileState 原样不动，文件保持脏；空图首次扫描失败则清空回滚（`Preflight`/`rollback_fresh_graph`，`src/scanner/indexer.rs:1106` / `:1155`） |
 
 上表的坏 TBL / 坏 SPG 两行**只描述扫描/索引层**（`src/scanner/indexer.rs` 的阶段 3）。
 **问：坏 TBL / 坏 SPG 在 CLI 或 stdio 层会怎样？答：本文未记录，未知。**
@@ -204,10 +249,10 @@ checkpoint，失败文件从未入图。
     延迟 `persist_pending`、空 ChangeSet 轮的 pending 落库。
 
   **为什么必须等落库**：prepare 只把内容放进**内存候选图**。若在 prepare 后就写
-  `indexed_hash`，则持久化失败（Synchronous/one-shot，`main.rs:1622` 的生产模式）
-  或未落盘即重启（Deferred）都会让 manifest 声称「已索引」而 durable 图里没有——
-  下一轮 bootstrap 判 unchanged ⇒ 空 ChangeSet ⇒ 推水位 ⇒ 文件永久丢失。这与
-  本节开头描述的原始缺陷是**同一个**失败形态，只是判据又前进了一步。
+  `indexed_hash`，则持久化失败或未落盘即重启（Deferred）都会让 manifest 声称
+  「已索引」而 durable 图里没有——下一轮 bootstrap 判 unchanged ⇒ 空 ChangeSet ⇒
+  推水位 ⇒ 文件永久丢失。这与本节开头描述的原始缺陷是**同一个**失败形态，只是判据
+  又前进了一步。
 - 空 ChangeSet 分支写 bootstrap 水位的前提是可证的：空 Changeset 要求全部 active
   文件被判 unchanged，而 `needs_index_retry()` 为真的文件必被判 changed，因此该
   水位不可能越过未入图文件；
@@ -221,7 +266,55 @@ checkpoint，失败文件从未入图。
 `revision` 比较——revision 只描述镜像侧，不描述图侧；推进 `indexed_hash` 只能挂在
 durable 落库成功之后，不得挂在 prepare 之后。
 
-### 1.7 改动时跑哪些测试
+### 1.7 `--project-ref` 项目绑定（ownership 门禁）
+
+`--project-ref <PROJECT>`（`src/cli.rs:83`）给图库一个**稳定项目身份**，是启用
+ownership 来源账本的前提。它不写 `project_ref` 就不启用 ownership 扫描。
+
+- CLI 侧：`src/main.rs:2036` 把 `--project-ref` 转成 `ProjectBinding`，
+  随后分发到四条路径——graphdb-only 生命周期命令（`src/main.rs:2047`）、
+  `--build-graph`（`src/main.rs:2122` 的 `scan_project_with_report_for_project`）、
+  runtime 加载（`src/main.rs:2152`）、`--check-graph`（`src/main.rs:2194` 的
+  `GraphDB::check_graph_db_for_project`）。
+- stdio 侧：`src/stdio_server.rs:193` 起把显式绑定或 session manifest 推导出的绑定
+  交给 `run_stdio_server`（`src/stdio_server.rs:187`），加载走
+  `load_with_project_dir_and_mode_for_project`（`src/runtime.rs:683`）。
+- 门禁语义：未绑定读取完整 ownership 库报 `GRAPH_PROJECT_BINDING_REQUIRED`；
+  残缺/未知/旧实验 marker 一律 `GRAPH_OWNERSHIP_SCHEMA_STALE` 拒载，**绝不补写覆盖**。
+  `project_binding_schema_version=1`（`src/ownership.rs:17`）只表示绑定已初始化，
+  **不等于 ownership 完成**。
+- **`.grafeo` 侧尚未接线**：绑定只服务 ownership 语义，grafeo 侧没有对应物，
+  runtime 与扫描入口都 fail-closed，报 `GRAPH_BACKEND_UNSUPPORTED`
+  （`src/runtime.rs:736`、`src/scanner/indexer.rs:1268`）。
+
+### 1.8 `ownership_ledgers` 来源账本表
+
+ownership 路径的持久化单元是**每个源文件一份账本**，不是派生图本身。
+
+| 项 | 位置 |
+|----|------|
+| 账本表定义 `OWNERSHIP_LEDGER_TABLE` | `src/graph_redb.rs:58`（key = logical path，value = JSON） |
+| 版本 marker `OWNERSHIP_SCHEMA_VERSION = 2` | `src/ownership.rs:21` |
+| 账本版本 `OWNERSHIP_LEDGER_VERSION = 1` | `src/ownership.rs:23` |
+| 数据结构 `FileContributionLedger` / `EntityContribution` / `EdgeContribution` | `src/ownership.rs:97` / `:79` / `:87` |
+| 快照 `OwnershipLedgerSnapshot` | `src/ownership.rs:130` |
+| 从账本确定性重建派生图 | `src/ownership.rs:219`（`rebuild_graph_from_ledgers`） |
+| 定义冲突报告 | `src/ownership.rs:180`（`ledger_definition_conflicts`）→ 报告诊断 `src/scanner/indexer.rs:256` |
+| 加载账本 | `src/graph_redb.rs:555`（`load_ownership_ledgers_from_path`） |
+| 句柄替换账本 | `src/graph_redb.rs:1578`（`replace_ownership_ledgers`） |
+| 句柄读账本 | `src/graph_redb.rs:1602`（`ownership_ledgers`） |
+| 与图同事务落盘 | `src/graph_redb.rs:1872` 起（`ledger_table.retain` → 逐文件 insert → marker） |
+| 扫描应用层 | `src/scanner/indexer.rs:215`（`apply_ownership_changes`） |
+
+语义要点：
+
+- 每个源文件独立记账（Definition / Reference / Edge 贡献），替换文件时只撤销该文件的记录，
+  **不能按端点删掉其它来源的关系**；整图由全部账本确定性重建。
+- 节点/边的 `origin_file` 纳入完整事实键，v2 shadow 恢复也包含来源。
+- **`.grafeo` 侧尚未接线**：`.grafeo` 上没有账本表，ownership 扫描与绑定读取全部
+  fail-closed（`GRAPH_BACKEND_UNSUPPORTED`），见 §1.0。
+
+### 1.9 改动时跑哪些测试
 
 ```bash
 cargo test --features cli-local --test project_indexer_tests
@@ -232,60 +325,100 @@ cargo test --features cli-local --test m56_incremental_persist_tests
 cargo test --features cli-local --test m56_v2_stale_rebuild_tests
 cargo test --features cli-local --test scanner_tests --test graph_store_tests
 cargo test --features cli-local --test m59_2_bootstrap_retry_tests
+cargo test --features cli-local --test m59_ownership_schema_tests
 ```
+
+改 `.grafeo` 存取路径另跑：`m59_c1_grafeo_store_tests`、`m59_c2_grafeo_import_tests`、
+`m59_c3_grafeo_query_tests`、`m59_grafeo_source_facts_tests`。
 
 ## 2. 已批准计划（尚未实现）
 
 - **M59-2（A3/A4）**：节点与边的 `origin_file`、共享目标归属、schema 版本键、
   拒绝不兼容库、强制重建。`docs/plans/2026-09-06-m59-grafeo-implementation-plan.md` 要求：
   删除/修改被引用文件、删除唯一引用者、重启、修复后，**全量与增量的节点/边/全部属性及重复次数完全相等**。
-- **M59-3**：Grafeo store 与导入；保留 redb 为默认实现，不提前退役。
-- **M59-5**：真实语料测量 + redb/v2 shadow 退役。
+  （A3/A4 的代码已随 PR42 落地，但完整验收矩阵仍未全部关闭，故本节保留。）
+- **M59-5**：真实语料测量 + redb/v2 shadow 退役（D2）。
+- **M59-PATH 已作废（`voided`，2026-12-08 用户拍板）**：随 `src/path.rs` 按 Graph-first
+  路线冻结待退役，不再修复；图本身正确性由解析逻辑 + 独立 source-gold +
+  ownership-on-grafeo 守门，`path.rs` 旧输出/快照不得当作 GQL 对等基准。见 plan 承接账本。
 
 ## 3. 已知缺陷（已确认，未修）
 
-### 3.1 增量更新丢失跨文件边
+### 3.1 跨文件边丢失 —— **已在 PR42 / PR #13 修复**
 
-`tests/m59_b5_full_vs_incremental_diff_tests.rs:340` 的
-`cross_file_edge_is_lost_by_incremental_update` 钉住：A 内嵌 B 时，增量更新会丢掉跨文件边。
-根因：删除某文件的 `previous_node_ids` 时，会连带删掉**其它文件指向这些节点的边**，
-而这些边属于别的文件，不会被重建。
+> **问：增量更新还会丢跨文件边吗？答：不会。** 已修复，不再是缺陷。
+> 回归测试 `cross_file_edge_survives_incremental_update`
+> （`tests/m59_b5_full_vs_incremental_diff_tests.rs:331`）是**正向断言**。
 
-### 3.2 占位页节点在唯一引用者删除后泄漏
+修复方式：节点与边的归属进入 `FileContributionLedger`（`src/ownership.rs:97`），
+替换某文件的贡献时只撤销该文件自己的记录，其它来源指向同一节点的边保留；
+ownership 路径按账本整图确定性重建（`src/ownership.rs:219`）。
+`cross_file_edge_survives_incremental_update` 除了全量==增量逐属性比对，还独立断言
+「恰有一条 `EmbedsPage` 边」「被嵌目标页的 `origin_file` 属于它自己的文件」。
 
-> **问：占位页节点在引用者删除后会被清理吗？答：不会，会永久泄漏。**
-> 缺陷已确认未修，A3 的 `origin_file` 落地后才有清理依据。
+历史：修复前该测试名为 `cross_file_edge_is_lost_by_incremental_update`，是钉住分歧的
+**负例**；PR42 把它改成正向断言时一并改名。本文旧版「已知缺陷」描述已不成立。
 
-`tests/m59_b5_full_vs_incremental_diff_tests.rs:441` 的
-`placeholder_page_node_leaks_after_its_only_referrer_is_deleted` 钉住：
-`src/scanner/spg.rs:1069-1076` 为内嵌目标 `add_node`，但**不做 `node_ids.insert`**——
-对照同文件 `:584` / `:606` / `:757` 等处都做了 insert。
-于是占位节点 `page:<ghost>` 不属于任何文件：A 被删后没有文件声明它，
-`remove_nodes_by_ids` 永远碰不到，图中留下悬空页节点。
-与 3.1 是**同一根因的两面**（节点归属未记账），A3 的 `origin_file` 必须同时覆盖节点与边。
+### 3.2 占位页节点泄漏 —— **已在 PR42 / PR #13 修复**
 
-### 3.3 B5 测试通过 ≠ 增量正确
+> **问：占位页节点在引用者删除后会被清理吗？答：会。** 已修复，不再是缺陷。
+> 该问题原有的「不会，会永久泄漏」结论**作废**。
 
-`tests/m59_b5_full_vs_incremental_diff_tests.rs` 的两条缺陷测试是**如实钉住当前分歧**，
-不是认可。文件头部注释写明：A3 落地后这两条会变红，届时把期望改成「两侧完全一致」。
-**因此「B5 全绿」不能作为增量索引正确性的证据，也不能作为 Grafeo 迁移正确性的证据。**
+回归测试 `placeholder_page_node_is_reclaimed_after_its_only_referrer_is_deleted`
+（`tests/m59_b5_full_vs_incremental_diff_tests.rs:470`）现在是**正向断言**：
+删除唯一引用者后，全量与增量节点/边完全一致，且显式断言图里不再有 `ghost` 占位节点、
+`a.spg` 的实体贡献全部撤销。
 
-### 3.4 Grafeo 尚未接入
+修复方式与 3.1 同源：占位节点作为**引用贡献**（Reference）进账本，唯一引用者被删时
+其贡献随文件账本一起撤销，整图重建后占位节点自然消失。另有一条兜底路径：
+非 ownership 路径上，旧语义版本遗留的无文件 Page / 无入边 `param:` 桩由
+`legacy_ghost_stub_ids`（`src/scanner/indexer.rs:623`）在升级后首轮清掉。
 
-当前默认后端仍是 **redb**（`src/graph_redb.rs`）加 v2 shadow（`src/graph_redb_v2.rs`）。
-Grafeo 只在已批准设计与计划里，**没有任何实现代码**。
-M59 journal 记录的真实语料测量（pin `c3c0528`、501 SPG / 828 TBL、旧后端
-89,178 节点 / 200,028 边、驻留约 3.72 GiB）是**迁移前测量**，**不是 Grafeo 验收**。
-该测量不能验收 Grafeo 的原因是**实际测量对象为迁移前的旧后端**，与报告所在目录无关。
-报告 `docs/ai-eval-runs/2026-09-06-m59-real-corpus-measurements.md` 可作为上述旧后端测量的记录；
-它不入知识库索引是语料管理规则，不否定其作为迁移前基线的用途。
-`docs/knowledge-acceptance/` 仅用于本仓库知识库问答评测，不是 Grafeo 验收证据的必需目录。
-移动报告不会改变测量对象；判断新的 Grafeo 证据须核对实际执行后端、版本与运行条件，
-仅凭目录名或是否入索引无法判断其有效性。
+### 3.3 B5 全绿现在意味着什么
+
+`tests/m59_b5_full_vs_incremental_diff_tests.rs` 的两条历史缺陷测试已改为正向断言
+（见 3.1 / 3.2），**它们变绿是正确性证据的一部分，但仍不是全部证据**：
+全量==增量只证明两条路径一致，不证明一致的那张图符合源事实。
+图本身的正确性由独立 `source-gold`
+（`tests/m59_grafeo_source_facts_tests.rs`）与 `ownership-on-grafeo` 门禁守门。
+**问：B5 全绿能当 Grafeo 迁移验收吗？答：不能。** B5 是 redb ownership 路径的差分回归。
+
+### 3.4 Grafeo 已接入（不是「没有实现代码」）
+
+> **问：Grafeo 有实现代码吗？答：有。** C1–C4 均已落地。
+
+现状：
+
+- **默认后端仍是 redb**，默认图库路径 `.metadata-checker.graphdb`；`.grafeo` 是 opt-in，
+  由扩展名选择（`src/graph_store.rs:116`）。
+- `grafeo-store` 已并入 `Cargo.toml` 的 `default`（`Cargo.toml` 的 `[features]`
+  `default = ["cli-local", "grafeo-store"]`）；`--no-default-features --features cli-local`
+  仍是不带 grafeo 的对照构建。
+- 已落地四块：
+  - **C1 存储**：`GrafeoGraphStore` 实现 `GraphReadStore` + `GraphWriteStore`，全程直写 API，
+    不经任何查询语言（`src/graph_grafeo.rs:301` 之前的存取路径）；
+  - **C2 直写导入**：`.grafeo` 的 `--build-graph` 与 `IndexState` 边状态落图
+    （`src/graph_grafeo.rs:739` 起的 `IndexStateStore` 实现，`:753` 的 `persist_index`）；
+  - **C3 查询运行时**：`RuntimeGraphBackend::Grafeo`（`src/runtime.rs:162`）；
+  - **C4 只读 GQL**：CLI `--gql`（`src/cli.rs:197`）→
+    `GrafeoGraphStore::query_gql_read_only`（`src/graph_grafeo.rs:301`）。
+- **仍 fail-closed 的面**（`.grafeo` 上）：
+  - `ownership` 扫描与绑定读取（`src/scanner/indexer.rs:1268`、`src/runtime.rs:736`）；
+  - diff-refresh 候选 `prepare`（`src/scanner/indexer.rs:1591`）与持久化
+    `graph_db_mut`（`src/runtime.rs:261`）；
+  - runtime `reload()`（`src/runtime.rs:1715`，独占文件锁下新句柄无法与旧句柄共存）。
+  这些正是 M59 S1/S2 门禁未通过的部分。
+- M59 journal 记录的真实语料测量（pin `c3c0528`、501 SPG / 828 TBL、旧后端
+  89,178 节点 / 200,028 边、驻留约 3.72 GiB）是**迁移前测量**，**不是 Grafeo 验收**。
+  该测量不能验收 Grafeo 的原因是**实际测量对象为迁移前的旧后端**，与报告所在目录无关。
+  报告 `docs/ai-eval-runs/2026-09-06-m59-real-corpus-measurements.md` 可作为上述旧后端
+  测量的记录；它不入知识库索引是语料管理规则，不否定其作为迁移前基线的用途。
+  判断新的 Grafeo 证据须核对实际执行后端、版本与运行条件，仅凭目录名或是否入索引
+  无法判断其有效性。
 
 ### 3.5 v1 hydrate 也可能得到**部分缺失**的图
 
-`GraphDB::open_inner_v1`（`src/graph_redb.rs:290`）逐行解码 v1 节点/边表时，
+`GraphDB::open_inner_v1`（`src/graph_redb.rs:796`）逐行解码 v1 节点/边表时，
 对三类坏数据**计数并跳过**，不报错、不中断：
 
 | 情况 | 处理 | 诊断码 |
@@ -294,16 +427,16 @@ M59 journal 记录的真实语料测量（pin `c3c0528`、501 SPG / 828 TBL、�
 | 边 value 反序列化失败 | 跳过该边，`edge_decode_failed += 1` | `GRAPH_DB_EDGE_DECODE_FAILED` |
 | 边端点节点不存在 | 跳过该边，`dangling_edge += 1` | `GRAPH_DB_EDGE_DANGLING_ENDPOINT` |
 
-三者任一非零 → `HydrateDiagnostics::has_partial_loss()` 为真（`src/diagnostics.rs:182`）→
-再汇总一条 `GRAPH_DB_PARTIAL_HYDRATE`（`src/diagnostics.rs:195` 起）。
-这三类码的 `impact` 都是 `partial`（`src/diagnostics.rs:64-66`），即**当前图只覆盖部分数据，
-查询结论可能是错的**；对照 `GRAPH_DB_V2_LAYOUT_UNREADABLE` 的 `impact` 是 `none`
-（`src/diagnostics.rs:67`）——丢 v2 shadow 不影响正确性，丢 v1 行会。
+三者任一非零 → `HydrateDiagnostics::has_partial_loss()` 为真
+（`src/diagnostics.rs:213`）→ 再汇总一条 `GRAPH_DB_PARTIAL_HYDRATE`（`src/diagnostics.rs:231`）。
+这三类码的 `impact` 都是 `partial`（`src/diagnostics.rs:81-83`），即**当前图只覆盖
+部分数据，查询结论可能是错的**；对照 `GRAPH_DB_V2_LAYOUT_UNREADABLE` 的 `impact` 是
+`none`（`src/diagnostics.rs:84`）——丢 v2 shadow 不影响正确性，丢 v1 行会。
 
 因此「v1 是权威布局、v2 只是 shadow」成立，但「fallback v1 得到的图一定完整」**不成立**。
 旧的仓库注释与文档曾写「fallback v1（始终正确）」，其本意只是「v2 损坏时应当回落到 v1
-布局」，不是保证 hydrate 结果无缺失（`src/graph_redb.rs:239-241` 注释已随之修正措辞）。
-调用方应读 `GraphDB::hydrate_diagnostics()`（`src/graph_redb.rs:385`）并上报，
+布局」，不是保证 hydrate 结果无缺失（`src/graph_redb.rs:726-727` 注释已随之修正措辞）。
+调用方应读 `GraphDB::hydrate_diagnostics()`（`src/graph_redb.rs:890`）并上报，
 不要假设 `GraphDB::open` 成功即图完整。
 
 ## 4. 历史状态
@@ -313,11 +446,24 @@ M59 journal 记录的真实语料测量（pin `c3c0528`、501 SPG / 828 TBL、�
 - M58.3 PR1 refix（F2）把 per-file scanner 诊断从「随报告消失」改为「随 commit 同事务落库」，
   并改为全库口径合并。
 - M59-B3 修掉 TBL 静默成功：坏 TBL 不再「删旧图 + 写空图 + 照常记 hash」。
+- **2026-09-21 语义完整性补充（已被 PR42 取代的部分）**：当时记录「页面局部身份 helper
+  仍未启用，来源撤销和共享节点生命周期未修」，「B5 跨文件边丢失/占位残留仍属已知缺陷」。
+  PR42 / PR #13 已把这两条改成正向断言（§3.1 / §3.2），该段结论不再适用，
+  仅保留作演进记录：事实键含 metadata、`fact_schema_version=2` 拒载旧库、全局
+  model/field 分隔符校验进 scanner，这些**仍然成立**。
+- M59-M59-2 来源账本闭环（PR42）：ownership schema v2 + `ownership_ledgers` 表、
+  `origin_file` 进事实键、页面局部 ID 在 SPG 内嵌 Dataflow 上启用、Definition/Reference
+  分类修正、`--project-ref` 接入、B5 改为严格验收。
+- 2026-09-22 三个根因级缺陷修复：身份塌陷（`PageScope` 在建节点前定身份）、
+  checkpoint 原子性（失败轮保持旧值）、来源冲突透出（scan/prepare 双入口）。
 
 ## 5. 边界与限制
 
-- 本文只覆盖**本地目录扫描 + redb 持久化**。远程 BI 会话同步（`src/session/`）、
-  diff-refresh 编排（`src/diff_refresh/`）、browser/WASM 持久化（`src/persistence/indexeddb.rs`）
-  **均不在范围**。
+- 本文覆盖**本地目录扫描 + 双后端持久化（redb 默认 / `.grafeo` opt-in）**。远程 BI 会话
+  内容拉取（`src/session/`）、diff-refresh 编排（`src/diff_refresh/`）与 browser/WASM
+  持久化（`src/persistence/indexeddb.rs`）**均不在范围**；`.grafeo` 上这些通路全部
+  fail-closed，见 §1.0。
 - `docs/ai-eval-runs/2026-09-05-grafeo-spike-measurements.md` 与
   `2026-09-06-m59-real-corpus-measurements.md` 属评测产物，被排除出知识库索引。
+- **问：本文能回答 CLI / stdio 层对坏 SPG 的错误码吗？答：不能，未知。**
+  跨层行为见 [topic-cli-stdio-to-query.md](topic-cli-stdio-to-query.md)，两篇不得互相外推。
