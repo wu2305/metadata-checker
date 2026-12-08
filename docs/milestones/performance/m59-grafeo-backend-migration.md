@@ -768,9 +768,10 @@ scoped id                    → Exact                                  ⇒ 零�
   全程走直写 API（`create_node_with_props` / `create_edge_with_props` /
   `set_node_property` / `get_neighbors_*` / `delete_node` / `delete_edge` /
   `iter_nodes` / `iter_edges`），**不经任何查询语言**。
-- feature `grafeo-store` 为单列 feature、**不并入 `default`**（评审后调整：C1 尚无
-  生产调用点，默认构建不为未接线引擎付编译代价；C2 接线时再并入）
-  → **C2 起已并入 `default`，见下方 C2 小节**。
+- feature `grafeo-store` 为单列 feature、C1 阶段**不并入 `default`**（评审后调整：C1 尚无
+  生产调用点，默认构建不为未接线引擎付编译代价；C2 接线时再并入）。
+  → **C2 起已并入 `default`**：现值为 `default = ["cli-local", "grafeo-store"]`，
+  以 `Cargo.toml:8`（`[features]` 段）为唯一事实源，本节与下文不再各自复述。
   `cargo test --features cli-local` 即「不带 grafeo」的对照口径，
   `--features cli-local,grafeo-store` 才跑 grafeo 实现。
 - `AGENTS.md`：按 spec §0 解除 10MB 硬闸门，改为「每次影响依赖/feature 的 PR

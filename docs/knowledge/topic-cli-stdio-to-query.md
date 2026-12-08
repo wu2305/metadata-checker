@@ -95,7 +95,7 @@ main()                                  src/main.rs:1545
 普通查询携带 `check_reload: true` 时，stdio 先调用 `reload_if_changed()`，失败只记诊断，
 仍继续 `runtime.query(req)`；这个布尔选项不是短路命令。
 构造 `req` 时保留 `command: invocation.command`，并设 `check_reload: false`
-（`src/stdio_server.rs:451-459`）。因此普通查询仍执行原命令，不会因布尔选项变成
+（`src/stdio_server.rs:466-476`，`check_reload: false` 在 `:475`）。因此普通查询仍执行原命令，不会因布尔选项变成
 `ToolCommand::CheckReload`；runtime 的 CheckReload 分支要求命令本身就是 CheckReload（`src/runtime.rs:1350`）。
 
 ```
@@ -150,6 +150,16 @@ run_stdio_server                        src/stdio_server.rs:187
 | human 不被支持 | `HUMAN_MODE_NOT_SUPPORTED`，降级为 non-human 而非报错。**两处产生点**：stdio handler `src/stdio_server.rs:459`（spec `supports_human=false` 时降级）、runtime `src/runtime.rs:1546`（命令不是 `ExplainCondition` 时记诊断） |
 | 裸 `model:` / `field:` target 匹配多个节点 | `AMBIGUOUS_TARGET` + `candidate_targets` + 可直接执行的 `next_queries`；不静默挑一个（见 1.8） |
 | `check_reload` 失败 | 只记 diagnostic，不中断本次查询 |
+
+> 上表「human 不被支持」一行的 runtime 产生点（`src/runtime.rs:1546`）是把字符串
+> `HUMAN_MODE_NOT_SUPPORTED` **push 进 `diagnostics: Vec<String>`**，不是构造结构化的诊断对象
+> （`HydrateDiagnostics` 那类带 `code`/`impact`/`message` 的形态）：`diagnostics` 在
+> `GraphRuntime::query`（`src/runtime.rs:1296`）里就是 `let mut diagnostics = Vec::new()`，
+> 随 `ResponseProcessor::runtime_response(...)`（`src/response_processor.rs:63`）原样搬进
+> `RuntimeQueryResponse::diagnostics`（`src/response_processor.rs:30-34`），stdio 侧再
+> `diagnostics.extend(response.diagnostics)` 汇进 `StdioResponse::diagnostics`
+> （`src/stdio_server.rs:65-75`）。所以读响应拿到的是**字符串数组**，不是带字段的诊断结构；
+> 同一数组里也混着耗时、reload 结果等纯文本进度信息。
 
 ### 1.7 改动时跑哪些测试
 
@@ -221,7 +231,7 @@ cargo test --features cli-local --test core_feature_tests
 ## 2. 已批准计划（尚未实现）
 
 - **M59-4**（plan `docs/plans/2026-09-06-m59-grafeo-implementation-plan.md`）：查询与投影改造，
-  要求 `query` 不绑定 redb、21 类链路边各有精确投影测试。**M59-PATH 已作废（`voided`，2026-12-08 用户拍板）**：随 `src/path.rs` 按 Graph-first 路线冻结待退役，不再修复，`same_page` 与物理字段识别的旧输出不得当作 GQL 对等基准。
+  要求 `query` 不绑定 redb、各类链路边各有精确投影测试（页内链路边共有多少种，本文不写死数字，见 §5）。**M59-PATH 已作废（`voided`，2026-12-08 用户拍板）**：随 `src/path.rs` 按 Graph-first 路线冻结待退役，不再修复，`same_page` 与物理字段识别的旧输出不得当作 GQL 对等基准。
   本链路的**入口不变**，target 解析与投影输出会变。
 - **M59-1**：页面局部身份、原始引用 token、统一路径。会改动 `route.rs` 的 target 归一化与 `normalize_prefixed_target`（`src/route.rs:356`）。M59-2 起旧 target 的裸名解析已在 `src/query/model.rs` + `src/explain.rs` 生产接线（见 1.8）。
 - **M28 / M29 / M30**（INDEX 中仍为 `planned`）：stdio 请求/响应契约收敛、FC 工具层优化、性能与容量治理。

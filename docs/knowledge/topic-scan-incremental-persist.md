@@ -22,7 +22,8 @@
 > （`:1025`，4+5 合并）→ `persist_index`（`:1168`）。判脏用 **xxhash64 内容 hash**，不用 mtime。
 
 > **问：增量更新会不会丢跨文件边、会不会残留占位页节点？**
-> **答：都不会。** 两条都已在 PR42 / PR #13 修掉，B5 测试已改名为
+> **答：都不会。** 两条都已在 **CNB PR #42**（跨文件边）与 **GitHub PR #13**（经 CNB PR #50 汇入）
+> 修掉，B5 测试已改名为
 > `cross_file_edge_survives_incremental_update` 与
 > `placeholder_page_node_is_reclaimed_after_its_only_referrer_is_deleted`，并改为**正向断言**
 > （全量 == 增量 + 独立预期）。见 §3.1 / §3.2。历史 2026-09-21 补充段里的「不会，会永久泄漏」
@@ -344,7 +345,7 @@ cargo test --features cli-local --test m59_ownership_schema_tests
 
 ## 3. 已知缺陷（已确认，未修）
 
-### 3.1 跨文件边丢失 —— **已在 PR42 / PR #13 修复**
+### 3.1 跨文件边丢失 —— **已在 CNB PR #42（跨文件边）/ GitHub PR #13（经 CNB PR #50 汇入）修复**
 
 > **问：增量更新还会丢跨文件边吗？答：不会。** 已修复，不再是缺陷。
 > 回归测试 `cross_file_edge_survives_incremental_update`
@@ -359,7 +360,7 @@ ownership 路径按账本整图确定性重建（`src/ownership.rs:219`）。
 历史：修复前该测试名为 `cross_file_edge_is_lost_by_incremental_update`，是钉住分歧的
 **负例**；PR42 把它改成正向断言时一并改名。本文旧版「已知缺陷」描述已不成立。
 
-### 3.2 占位页节点泄漏 —— **已在 PR42 / PR #13 修复**
+### 3.2 占位页节点泄漏 —— **已在 CNB PR #42（跨文件边）/ GitHub PR #13（经 CNB PR #50 汇入，占位页回收）修复**
 
 > **问：占位页节点在引用者删除后会被清理吗？答：会。** 已修复，不再是缺陷。
 > 该问题原有的「不会，会永久泄漏」结论**作废**。
@@ -373,6 +374,9 @@ ownership 路径按账本整图确定性重建（`src/ownership.rs:219`）。
 其贡献随文件账本一起撤销，整图重建后占位节点自然消失。另有一条兜底路径：
 非 ownership 路径上，旧语义版本遗留的无文件 Page / 无入边 `param:` 桩由
 `legacy_ghost_stub_ids`（`src/scanner/indexer.rs:623`）在升级后首轮清掉。
+这条兜底路径的来源属 **GitHub PR #13 线**（`0701e23` 系；该线经 CNB PR #50 汇入 `main`），
+不是 CNB PR #42 的产物：PR #42 给的是账本侧撤销，兜底清桩是另一条独立来路，
+两者不要互相归因。
 
 ### 3.3 B5 全绿现在意味着什么
 
@@ -385,7 +389,12 @@ ownership 路径按账本整图确定性重建（`src/ownership.rs:219`）。
 
 ### 3.4 Grafeo 已接入（不是「没有实现代码」）
 
-> **问：Grafeo 有实现代码吗？答：有。** C1–C4 均已落地。
+> **问：Grafeo 有实现代码吗？答：有。** C1–C4 均已落地（见本节下文）。
+> **问：本节能回答「Grafeo 上哪些面还不能用」吗？答：能，但只到「列出 fail-closed 的面」为止。**
+> 这些面是否已经通过验收，本文不作结论：门禁状态看 M59 journal 的 S1/S2
+> （[m59-grafeo-backend-migration.md](../../milestones/performance/m59-grafeo-backend-migration.md)
+> 「切换前四阶段事实验收门禁」一节），本节的 fail-closed 清单只是「当前实现」事实，
+> 不等于门禁结论；清单本身见本节末「仍 fail-closed 的面」。
 
 现状：
 
@@ -448,7 +457,8 @@ ownership 路径按账本整图确定性重建（`src/ownership.rs:219`）。
 - M59-B3 修掉 TBL 静默成功：坏 TBL 不再「删旧图 + 写空图 + 照常记 hash」。
 - **2026-09-21 语义完整性补充（已被 PR42 取代的部分）**：当时记录「页面局部身份 helper
   仍未启用，来源撤销和共享节点生命周期未修」，「B5 跨文件边丢失/占位残留仍属已知缺陷」。
-  PR42 / PR #13 已把这两条改成正向断言（§3.1 / §3.2），该段结论不再适用，
+  CNB PR #42（跨文件边）与 GitHub PR #13（经 CNB PR #50 汇入，占位页回收）
+  已把这两条改成正向断言（§3.1 / §3.2），该段结论不再适用，
   仅保留作演进记录：事实键含 metadata、`fact_schema_version=2` 拒载旧库、全局
   model/field 分隔符校验进 scanner，这些**仍然成立**。
 - M59-M59-2 来源账本闭环（PR42）：ownership schema v2 + `ownership_ledgers` 表、
