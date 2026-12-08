@@ -1,5 +1,5 @@
 //! 预期事实由静态源夹具人工推导，并通过 Grafeo / GraphReadStore 验收。
-//! 本 slice 检查 source path 与 JSON path，不把 origin_file=None 当作 ownership 通过。
+//! 本 slice 检查 source path 与 JSON path；不读取 origin_file，故不构成 ownership 证据。
 #![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
 
 use anyhow::{Result, anyhow};
@@ -286,7 +286,27 @@ fn assert_source_gold(store: &GrafeoGraphStore, updated: bool) -> Result<()> {
     } else {
         expected_edges()
     };
-    assert_eq!(observed_edges(store)?, edges);
+    let observed = observed_edges(store)?;
+    assert_eq!(observed, edges);
+    assert_eq!(store.edge_count()?, edges.len());
+    assert_eq!(
+        observed.contains(&(
+            "comp:app/b.spg|canvas".into(),
+            "comp:app/b.spg|label_b".into(),
+            "Contains".into(),
+            None,
+        )),
+        !updated
+    );
+    assert_eq!(
+        observed.contains(&(
+            "page:app/b.spg".into(),
+            "comp:app/b.spg|label_b".into(),
+            "Contains".into(),
+            None,
+        )),
+        !updated
+    );
 
     let embed = node_meta(store, "comp:app/a.spg|embed_b")?;
     assert_eq!(embed["component_type"], "embedsuperpage");

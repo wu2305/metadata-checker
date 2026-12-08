@@ -4,7 +4,7 @@
 > Spec：[迁移设计](../../specs/2026-09-05-grafeo-backend-migration-design.md)（approved）
 > Plan：[实施与交接计划](../../plans/2026-09-06-m59-grafeo-implementation-plan.md)（approved）
 
-## 2026-11-22 切换前四阶段事实验收门禁（S1 启动中）
+## 2026-11-22 切换前四阶段事实验收门禁
 
 本节按用户在[本会话](https://app.devin.ai/sessions/49da50eb73f74cb694eba7ae7136af82)的授权补充切换前验收状态；详细 stage acceptance 见
 [M59 实施计划的 2026-11-22 门禁](../../plans/2026-09-06-m59-grafeo-implementation-plan.md#2026-11-22-切换前四阶段事实验收门禁)。
