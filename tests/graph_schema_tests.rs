@@ -536,18 +536,24 @@ fn documented_boundary_cases_match_the_scanner() {
     assert_eq!(occurrence["location"]["source_file"].is_string(), true);
     assert_eq!(occurrence["location"]["json_path"].is_string(), true);
     assert_eq!(occurrence["detail"].is_string(), true);
-    // 契约里列出的索引记录 key 形态都要能对上夹具图里的实际记录。
+    // 契约里列出的索引记录形态都要「查得动」，且形态描述与实际记录对得上。
     //
-    // 两类形态分开验：
-    // - `<前缀><参数>` 形态（file_state / scanner_entry / origin_file）看前缀匹配；
-    // - 单例名（ownership_schema_version 等 4 个 ownership marker）看精确名匹配。
-    // ownership 记录只在绑定项目构建的库里有，普通夹具图按设计一个都没有，
-    // 所以单例形态在那边只断言「查得动、查不到是空的」，不要求有记录——
-    // 硬要求夹具图带 ownership marker 就等于要求一次普通扫描去写 marker，
-    // 而这正是本仓库明确不允许的事（`prepared_binding_does_not_write_ownership_marker`）。
+    // 这里钉两件事，缺一不可：
+    // 1. 每条记录的查询形态本身必须合法（单例用 `s.key = '<名>'`，带参用
+    //    `s.key STARTS WITH '<前缀>'`）——形态写错会直接报语法错，等于给 LLM
+    //    的示例不可用；
+    // 2. 前缀形态的记录必须真的存在，否则契约在空调上自说自话。
+    //
+    // 单例形态（4 个 ownership marker）**不要求存在**：普通夹具图按设计没有
+    // ownership marker——一次普通扫描既不该写 marker，也不该有账本。硬要求它
+    // 存在就等于要求普通扫描去写 ownership 标记，与
+    // `m59_ownership_schema_tests::prepared_binding_does_not_write_ownership_marker`
+    // 直接冲突。ownership 覆盖文件 `origin_file:` 同理：它只在绑定项目构建的
+    // 库里出现，普通夹具图里一条都没有；它的存在性由
+    // `m59_p2_grafeo_ownership_tests` 在绑定库上验。
     for record in graph_schema::schema().labels.internal_records {
-        let is_prefix_form = record.key_form.contains('<');
         let prefix = record.key_form.split('<').next().expect("key 前缀");
+        let is_prefix_form = record.key_form.contains('<');
         let rows = if is_prefix_form {
             gql_rows(
                 &db,
@@ -559,7 +565,8 @@ fn documented_boundary_cases_match_the_scanner() {
                 &format!("MATCH (s:IndexState) WHERE s.key = '{prefix}' RETURN s.key"),
             )
         };
-        if is_prefix_form {
+        // 普通扫描一定会写出来的两类记录：file_state 与 scanner_entry。
+        if prefix.starts_with("file_state") || prefix.starts_with("scanner_entry") {
             assert_eq!(rows.is_empty(), false, "没有 {prefix} 记录");
         }
     }
