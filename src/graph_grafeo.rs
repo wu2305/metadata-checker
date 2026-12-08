@@ -466,6 +466,46 @@ impl GrafeoGraphStore {
         self.ownership_enabled
     }
 
+    // ------------------------------------------------------------------
+    // 测试专用：构造「正常流程不会写出」的库状态，供打开入口的拒载用例使用。
+    //
+    // 这些方法 `#[doc(hidden)]` 且带 `test_` 前缀，是**有意**存在的公开面：
+    // 拒载逻辑只能靠「磁盘上有一个坏库」来验证，而坏库必须绕过正常写入流程
+    // 才能造出来。集成测试（`tests/m59_p2_grafeo_ownership_tests.rs`）在当前
+    // crate 结构下拿不到 `pub(crate)` 可见性，所以这里选择显式暴露而不另建
+    // 一套 feature 或给生产路径加后门开关。
+    // ------------------------------------------------------------------
+
+    /// 直接覆盖/新建一条 `IndexState` 记录（绕过一切校验）。
+    #[doc(hidden)]
+    pub fn test_force_state_record(&mut self, key: &str, value: &str) -> GraphStoreResult<()> {
+        // 定位表里没有这条 key 时 `put_state` 会新建节点并登记；已失效的记录
+        // （节点已被删但 key 还在表里）先摘掉，避免写到已删节点上。
+        if let Some(node_id) = self.meta_nodes.get(key).copied() {
+            if self.db.session().get_node(node_id).is_none() {
+                self.meta_nodes.remove(key);
+            }
+        }
+        self.put_state(key, value)
+    }
+
+    /// 直接删除一条 `IndexState` 记录（不存在即 no-op）。
+    #[doc(hidden)]
+    pub fn test_drop_state_record(&mut self, key: &str) -> GraphStoreResult<()> {
+        self.delete_state(key)
+    }
+
+    /// 读取一条 `IndexState` 记录的 value 原文；不存在为 `None`。
+    ///
+    /// 读磁盘节点而非缓存：验收「拒载后库内容有没有被补写覆盖」时，必须看到
+    /// 磁盘上的真实字节。
+    #[doc(hidden)]
+    pub fn test_state_record_value(&self, key: &str) -> Option<String> {
+        let node_id = *self.meta_nodes.get(key)?;
+        let node = self.db.session().get_node(node_id)?;
+        read_text(|prop| node.get_property(prop).cloned(), PROP_STATE_VALUE)
+    }
+
     /// 取当前绑定，缺失时按「ownership 库缺绑定」报错。
     fn require_ownership_binding(&self) -> GraphStoreResult<&ProjectBinding> {
         self.project_binding
