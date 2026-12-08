@@ -240,8 +240,8 @@ fn unbound_entries_reject_bound_database() {
         "未绑定只读入口应报 GRAPH_PROJECT_BINDING_REQUIRED，实际：{ro_error}"
     );
 
-    // 磁盘未被改动。
-    let before: Vec<Option<String>> = MARKER_KEYS
+    // 磁盘未被改动：拒载后重新读一遍 marker，与拒载前的快照逐字比对。
+    let after: Vec<Option<String>> = MARKER_KEYS
         .iter()
         .map(|key| raw_state_value(&path, key))
         .collect();
