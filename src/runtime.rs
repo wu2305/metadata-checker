@@ -441,6 +441,12 @@ pub struct GraphRuntime {
     pub graph_db_path: PathBuf,
     /// 已绑定项目身份；legacy runtime 为 None。
     pub project_binding: Option<ProjectBinding>,
+    /// 当前图后端句柄**实际**用哪份绑定打开的（M59 S2 P2-3 复核 P0-1）。
+    ///
+    /// 与 `project_binding` 分开的理由只有一条：`project_binding` 是可变字段，
+    /// 而恢复动作（[`Self::reopen_graph_backend`]）必须用「当初打开成功的那个
+    /// 绑定」重开，不能用一份可能已经被改坏的。两者在正常运行时恒等。
+    pub backend_binding: Option<ProjectBinding>,
     /// 项目目录路径（从 graph_db_path 推导）
     pub project_dir: Option<PathBuf>,
     /// 加载时间戳
@@ -965,6 +971,7 @@ impl GraphRuntime {
             graph,
             graph_db_path: path,
             project_binding: project_binding.cloned(),
+            backend_binding: project_binding.cloned(),
             project_dir,
             loaded_at: SystemTime::now(),
             graph_file_mtime,
@@ -1008,6 +1015,7 @@ impl GraphRuntime {
             graph: RuntimeGraphBackend::Closed,
             graph_db_path: graph_db_path.to_path_buf(),
             project_binding: None,
+            backend_binding: None,
             project_dir: graph_db_path.parent().map(|parent| parent.to_path_buf()),
             loaded_at: SystemTime::now(),
             graph_file_mtime: None,
@@ -1332,6 +1340,8 @@ impl GraphRuntime {
         // 新句柄接手同一路径之前完成。redb 的 close 是 no-op（无常驻锁）。
         self.close_current_graph_backend();
         self.graph = candidate.into_runtime_backend();
+        // 新句柄是候选图移交过来的，它按当前绑定打开成功 ⇒ 这才是重开时的依据。
+        self.backend_binding = self.project_binding.clone();
         self.loaded_at = SystemTime::now();
         let (graph_file_mtime, graph_file_size) = std::fs::metadata(&self.graph_db_path)
             .map(|m| (m.modified().ok(), m.len()))
@@ -1405,6 +1415,13 @@ impl GraphRuntime {
     /// `GraphDB::open_*`），不是「随手 `open` 一下」：错绑定、未绑定、marker 残缺
     /// 的库在这里仍然被拒载。
     ///
+    /// 绑定取的是 **`backend_binding`**（这个句柄当初打开时用的那个），不是
+    /// `project_binding`：后者是可变字段，可能在本轮中途被改坏（比如 diff-refresh
+    /// 拿到一份错绑定的 runtime，`prepare` 因此失败）。恢复动作若跟着那份坏绑定
+    /// 走，就会「因为绑定不对而重开失败」，把一次可恢复的失败变成永久不可用——
+    /// 而这恰恰是恢复逻辑最该避免的事。没有 `backend_binding` 时（从未成功打开
+    /// 过的句柄）才回落到 `project_binding`。
+    ///
     /// 重开失败时 runtime 依然停在 `Closed`（没有更好的状态可选），错误原样上抛
     /// ——静默降级成某个默认后端才是真正会把「库读不到」伪装成「库是空的」。
     ///
@@ -1417,10 +1434,14 @@ impl GraphRuntime {
         if !matches!(self.graph, RuntimeGraphBackend::Closed) {
             return Ok(false);
         }
+        let binding = self
+            .backend_binding
+            .as_ref()
+            .or(self.project_binding.as_ref());
         let reopened = if crate::graph_store::is_grafeo_db_path(&self.graph_db_path) {
-            Self::open_grafeo_graph_backend(&self.graph_db_path, self.project_binding.as_ref())?
+            Self::open_grafeo_graph_backend(&self.graph_db_path, binding)?
         } else {
-            RuntimeGraphBackend::Redb(match self.project_binding.as_ref() {
+            RuntimeGraphBackend::Redb(match binding {
                 Some(binding) => {
                     GraphDB::open_readonly_with_ownership(&self.graph_db_path, binding).map_err(
                         |error| anyhow::anyhow!("GraphDB bound reopen failed: {error:#}"),
@@ -2081,6 +2102,7 @@ impl GraphRuntime {
                 self.graph_file_mtime = new_runtime.graph_file_mtime;
                 self.graph_file_size = new_runtime.graph_file_size;
                 self.project_binding = new_runtime.project_binding;
+                self.backend_binding = new_runtime.backend_binding;
                 self.load_count = new_runtime.load_count;
                 self.graph_load_ms = new_runtime.graph_load_ms;
                 self.graph_fingerprint = new_runtime.graph_fingerprint;

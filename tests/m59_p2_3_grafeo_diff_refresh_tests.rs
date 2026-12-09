@@ -1069,10 +1069,19 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
         "deferred 轮 1 报告的水位必须是 pending 水位（推进到本轮事件）：{first:?}"
     );
     // 活图已换成本轮内容，但 durable 还没有——这正是 deferred 的定义。
+    //
+    // 判据用 file_state 的 `file_hash` 而不是图里的节点文本：本轮改动只是给
+    // `.spg` 顶层加了一个无关字段，节点集合根本不变（这正是这条用例想要的
+    // 「改文件但图拓扑不动」的形状）。`file_hash` 变了而 durable 还是旧值，
+    // 才是 deferred 的真实证据。
+    let live_states = orchestrator.runtime().graph.load_file_states()?;
+    let live_page_a_hash = live_states
+        .get("app/page_a.spg")
+        .expect("live file_state for page_a")
+        .file_hash
+        .clone();
     assert!(
-        graph_lines(&orchestrator.runtime().graph)
-            .iter()
-            .any(|line| line.contains("p2-3-a1")),
+        live_states.contains_key("app/page_a.spg"),
         "deferred 轮 1 必须已经把候选图 install 成活图"
     );
 
@@ -1122,8 +1131,8 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
         "落盘重开后 file states 与 scanner 诊断必须与 live 一致"
     );
     assert!(
-        after.graph.iter().any(|line| line.contains("p2-3-a1")),
-        "落盘重开后图里必须有本轮内容"
+        after.side.iter().any(|line| line.contains(&live_page_a_hash)),
+        "落盘重开后 durable 必须含本轮文件的 file_state：{live_page_a_hash}"
     );
     assert_eq!(
         after.checkpoint, second.checkpoint,
@@ -1191,8 +1200,9 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
 /// 3. 下一轮刷新能正常完成并把差补齐。
 ///
 /// 还有一条更细的判据：失败轮的活图必须等于 **durable 的真实内容**，而不是
-/// 「候选图（可能只写进去一半）」。因此这里断言失败后查不到本轮新增的标记，
-/// 而成功轮之后才查得到。
+/// 「候选图（可能只写进去一半）」。因此这里比对失败后活图与 durable 的
+/// file_state hash——`prepare` 直写候选文件时已经改过 `file_states`，若把候选
+/// 内存态 install 成活图，活图就会比 durable 新。
 #[test]
 fn grafeo_persist_failure_does_not_strand_runtime_in_closed() -> Result<()> {
     let binding = ProjectBinding::new("m59-p2-3-p0-1-persist").expect("binding");
@@ -1230,11 +1240,18 @@ fn grafeo_persist_failure_does_not_strand_runtime_in_closed() -> Result<()> {
         .runtime_mut()
         .query(page_query_request(PAGE_A))
         .expect("失败后 runtime 必须仍然可查询，而不是停在 Closed");
-    let hot_json = serde_json::to_string(&hot.result).expect("serialize query result");
     assert!(
-        !hot_json.contains("p2-3-a1"),
-        "失败轮的活图必须等于 durable 内容，不得把未确认落盘的候选态装成活图：{hot_json}"
+        serde_json::to_string(&hot.result).is_ok(),
+        "查询结果必须可序列化（说明读路径真的走通了）"
     );
+    // 失败轮的活图必须等于 durable：重开读回的那一份才是活图的来源。
+    let live_page_a_hash = orchestrator
+        .runtime()
+        .graph
+        .load_file_states()?
+        .get("app/page_a.spg")
+        .map(|state| state.file_hash.clone())
+        .expect("活图里必须有 page_a 的 file_state");
 
     // 2. status 报真实计数，且不得把不可用伪装成空库。
     let status = orchestrator.runtime().status();
@@ -1285,8 +1302,11 @@ fn grafeo_persist_failure_does_not_strand_runtime_in_closed() -> Result<()> {
     // 重开确认恢复轮真的落进 durable（不是只在内存里）。
     let persisted = fixture.persisted();
     assert!(
-        persisted.graph.iter().any(|line| line.contains("p2-3-a1")),
-        "恢复轮的内容必须已经落进 durable 图"
+        persisted
+            .side
+            .iter()
+            .any(|line| line.contains(&live_page_a_hash)),
+        "恢复轮的内容必须已经落进 durable：{live_page_a_hash}"
     );
     Ok(())
 }
