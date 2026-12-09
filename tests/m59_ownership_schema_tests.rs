@@ -404,7 +404,7 @@ fn binding_deserialization_and_diagnostic_contract() {
 fn persist_stable_code_survives_store_and_tool_error_exit() {
     use metadata_checker::graph_store::{GraphStoreError, IndexCommit, PersistCommitStore};
     use metadata_checker::tool_contract::ToolErrorCode;
-    use redb::{ReadableDatabase, ReadableTable};
+    use redb::ReadableDatabase;
 
     const META_TABLE: redb::TableDefinition<&str, Vec<u8>> = redb::TableDefinition::new("meta");
     const PROJECT_BINDING_KEY: &str = "project_binding";
@@ -423,9 +423,10 @@ fn persist_stable_code_survives_store_and_tool_error_exit() {
         scanner_entries: Vec::new(),
         scanner_deleted_paths: Vec::new(),
     };
-    graph
-        .persist_commit(commit())
-        .expect("initial ownership commit");
+    // 走 `PersistCommitStore` 契约而不是 redb 固有方法：本用例断言的是
+    // `GraphStoreError::code()` 与 `ToolError` 映射，固有方法返回的是
+    // `anyhow::Error`，两条出口都够不到。
+    PersistCommitStore::persist_commit(&mut graph, commit()).expect("initial ownership commit");
 
     // 把库里的绑定改成另一个项目：句柄仍声称自己是 project-a，落库时就会撞上
     // `validate_project_markers` 的 MISMATCH 分支。
@@ -440,8 +441,7 @@ fn persist_stable_code_survives_store_and_tool_error_exit() {
         write_txn.commit().expect("commit binding rewrite");
     }
 
-    let error = graph
-        .persist_commit(commit())
+    let error = PersistCommitStore::persist_commit(&mut graph, commit())
         .expect_err("绑定被改写后落库必须失败");
 
     assert_eq!(
