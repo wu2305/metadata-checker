@@ -19,8 +19,10 @@
 //!   **绝不**允许返回 Err 时 runtime 还停在 `RuntimeGraphBackend::Closed`——
 //!   那会让之后每一轮 refresh 与每一次查询都只报 `GRAPH_BACKEND_CLOSED`。
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
@@ -159,7 +161,7 @@ type PersistFn = Box<dyn FnMut(&mut dyn PersistCommitStore, &IndexCommit) -> Res
 /// 还要继续可变借用 runtime（`prepare_replacement` 是 `&self`，但 `persist_pending`
 /// 要 `&mut`）。用 `RefCell` 在窗口内借出、在 `Drop` 里再借一次，借用期不重叠。
 struct GraphLockReleaseGuard {
-    runtime: std::rc::Rc<std::cell::RefCell<GraphRuntime>>,
+    runtime: Rc<RefCell<GraphRuntime>>,
 }
 
 impl GraphLockReleaseGuard {
@@ -169,7 +171,7 @@ impl GraphLockReleaseGuard {
     /// 而 `refresh_once` 在同一作用域内还要把真 runtime 换回 `self.runtime`
     /// （那同样要可变借用）。用共享所有权把借用期解耦开——`Drop` 时用
     /// `try_borrow_mut`，冲突就留诊断，而不是在借用检查上过不去。
-    fn acquire(runtime: std::rc::Rc<std::cell::RefCell<GraphRuntime>>) -> Self {
+    fn acquire(runtime: Rc<RefCell<GraphRuntime>>) -> Self {
         runtime.borrow_mut().release_graph_lock();
         Self { runtime }
     }
@@ -415,11 +417,10 @@ impl DiffRefreshOrchestrator {
                     // 空 ChangeSet 分支不在「释放窗口」里：runtime 就是 self 持有的
                     // 那一个，临时裹一层 `RefCell` 以满足 `persist_pending` 的签名，
                     // 用完立即换回。窗口内那条路径传的是 guard 持有的 cell。
-                    let runtime_cell =
-                        std::rc::Rc::new(std::cell::RefCell::new(std::mem::replace(
-                            &mut self.runtime,
-                            GraphRuntime::placeholder_for_release_window(&self.graph_db_path),
-                        )));
+                    let runtime_cell = Rc::new(RefCell::new(std::mem::replace(
+                        &mut self.runtime,
+                        GraphRuntime::placeholder_for_release_window(&self.graph_db_path),
+                    )));
                     let persisted_pending = self.persist_pending(&runtime_cell);
                     // 真 runtime 直接装回 `self.runtime`。这个分支不持有
                     // `GraphLockReleaseGuard`（那是第 4 步释放窗口才有），
@@ -561,11 +562,11 @@ impl DiffRefreshOrchestrator {
         // 异常 `Drop`）用 `std::mem::replace` 把真 runtime 换回 `self.runtime`，
         // `Drop` 之后再访问 `self.runtime` 才是安全的。因此下面每一处
         // `self.runtime` 的用法都必须在窗口关闭之后。
-        let runtime_cell = std::rc::Rc::new(std::cell::RefCell::new(
+        let runtime_cell = Rc::new(RefCell::new(
             GraphRuntime::placeholder_for_release_window(&self.graph_db_path),
         ));
         std::mem::swap(&mut self.runtime, &mut runtime_cell.borrow_mut());
-        let lock_guard = GraphLockReleaseGuard::acquire(std::rc::Rc::clone(&runtime_cell));
+        let lock_guard = GraphLockReleaseGuard::acquire(Rc::clone(&runtime_cell));
         // 窗口体的每一处 `?` 都在这里被接住：先让 guard 的 `Drop` 把句柄装回去，
         // 再把真 runtime 换回 `self.runtime`，最后才向上传播错误。
         //
@@ -926,7 +927,7 @@ impl DiffRefreshOrchestrator {
     /// 在 `self` 之外/之内分不开，只能按需借。
     fn persist_pending(
         &mut self,
-        runtime: &std::rc::Rc<std::cell::RefCell<GraphRuntime>>,
+        runtime: &Rc<RefCell<GraphRuntime>>,
     ) -> Result<PersistReport> {
         let commit = self
             .pending_commit
@@ -1027,7 +1028,7 @@ impl DiffRefreshOrchestrator {
     /// 在整轮里是空的：这正是「窗口内读 `self.runtime`」那类静默 bug。
     fn refresh_live_scanner_diagnostics(
         &mut self,
-        runtime: &std::rc::Rc<std::cell::RefCell<GraphRuntime>>,
+        runtime: &Rc<RefCell<GraphRuntime>>,
     ) {
         let result = (|| -> Result<Vec<crate::output::Diagnostic>> {
             let mut entries = runtime
