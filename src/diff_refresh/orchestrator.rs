@@ -158,19 +158,24 @@ type PersistFn = Box<dyn FnMut(&mut dyn PersistCommitStore, &IndexCommit) -> Res
 /// `RefCell` 而不是 `&mut`：`Drop` 拿不到 `&mut self`，而 `refresh_once` 在窗口内
 /// 还要继续可变借用 runtime（`prepare_replacement` 是 `&self`，但 `persist_pending`
 /// 要 `&mut`）。用 `RefCell` 在窗口内借出、在 `Drop` 里再借一次，借用期不重叠。
-struct GraphLockReleaseGuard<'a> {
-    runtime: &'a std::cell::RefCell<GraphRuntime>,
+struct GraphLockReleaseGuard {
+    runtime: std::rc::Rc<std::cell::RefCell<GraphRuntime>>,
 }
 
-impl<'a> GraphLockReleaseGuard<'a> {
+impl GraphLockReleaseGuard {
     /// 释放独占文件锁并接管「确保装回句柄」的责任。
-    fn acquire(runtime: &'a std::cell::RefCell<GraphRuntime>) -> Self {
+    ///
+    /// 入参是 `Rc` 而不是 `&RefCell`：guard 要在 `Drop` 里可变借用 runtime，
+    /// 而 `refresh_once` 在同一作用域内还要把真 runtime 换回 `self.runtime`
+    /// （那同样要可变借用）。用共享所有权把借用期解耦开——`Drop` 时用
+    /// `try_borrow_mut`，冲突就留诊断，而不是在借用检查上过不去。
+    fn acquire(runtime: std::rc::Rc<std::cell::RefCell<GraphRuntime>>) -> Self {
         runtime.borrow_mut().release_graph_lock();
         Self { runtime }
     }
 }
 
-impl Drop for GraphLockReleaseGuard<'_> {
+impl Drop for GraphLockReleaseGuard {
     fn drop(&mut self) {
         // 借用冲突只可能来自「guard 在借用期内被 drop」——本模块的顺序保证不会
         // 发生；真发生时 `try_borrow_mut` 失败也不能 panic（那会盖掉真正的错误），
@@ -535,11 +540,11 @@ impl DiffRefreshOrchestrator {
         // 异常 `Drop`）用 `std::mem::replace` 把真 runtime 换回 `self.runtime`，
         // `Drop` 之后再访问 `self.runtime` 才是安全的。因此下面每一处
         // `self.runtime` 的用法都必须在窗口关闭之后。
-        let runtime_cell = std::cell::RefCell::new(GraphRuntime::placeholder_for_release_window(
-            &self.graph_db_path,
+        let runtime_cell = std::rc::Rc::new(std::cell::RefCell::new(
+            GraphRuntime::placeholder_for_release_window(&self.graph_db_path),
         ));
-        std::mem::swap(&mut self.runtime, runtime_cell.get_mut());
-        let lock_guard = GraphLockReleaseGuard::acquire(&runtime_cell);
+        std::mem::swap(&mut self.runtime, &mut runtime_cell.borrow_mut());
+        let lock_guard = GraphLockReleaseGuard::acquire(std::rc::Rc::clone(&runtime_cell));
         let stage = Instant::now();
         let prepared = {
             let runtime = runtime_cell.borrow();
@@ -754,8 +759,8 @@ impl DiffRefreshOrchestrator {
         // `std::mem::swap` 之后 guard 的 `Drop` 看到的是 runtime 里的真实句柄，
         // 正常路径（两种 persist 模式都已 install）下它是 no-op；异常提前返回时
         // （`Drop` 先于下一行执行）它负责从磁盘重开。
-        std::mem::swap(&mut self.runtime, runtime_cell.get_mut());
         drop(lock_guard);
+        std::mem::swap(&mut self.runtime, &mut runtime_cell.borrow_mut());
 
         // 7. best-effort batch warm：失败只记 warm_failures，不影响已推进的 checkpoint
         let stage = Instant::now();
