@@ -21,7 +21,7 @@ use metadata_checker::graph::{Edge, Node};
 use metadata_checker::graph_grafeo::GrafeoGraphStore;
 use metadata_checker::graph_redb::GraphDB;
 use metadata_checker::graph_store::{
-    GraphReadStore, GraphWriteStore, IndexStateStore, OwnershipStore,
+    GraphReadStore, GraphWriteStore, IndexStateStore, IndexedGraph, OwnershipStore,
 };
 use metadata_checker::ownership::{FileContributionLedger, ProjectBinding};
 use metadata_checker::scanner::IndexReportWithDiagnostics;
@@ -137,7 +137,7 @@ struct StoreFacts {
 ///
 /// 边只从「节点视角」收集：`collect` 与 `facts_of_plain` 用的是同一份逻辑，
 /// 写两遍早晚会漂。
-fn graph_lines(store: &impl GraphReadStore) -> (Vec<String>, Vec<String>) {
+fn graph_lines(store: &dyn GraphReadStore) -> (Vec<String>, Vec<String>) {
     let mut nodes: Vec<Node> = store.iter_nodes().expect("iter_nodes").collect();
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
     let mut node_lines = Vec::new();
@@ -781,14 +781,84 @@ fn scan_entry_rejects_non_empty_plain_grafeo_library() {
     }
 }
 
-/// `prepare` 在 `.grafeo` 上仍 fail-closed（P2-3 的范围，本包不碰）。
+/// `prepare_for_project` 在带绑定的 `.grafeo` 上真实生效（M59 S2 P2-3 反转的用例）。
+///
+/// 原用例断言「`.grafeo` 候选 prepare 必须报 `GRAPH_BACKEND_UNSUPPORTED`」。
+/// P2-3 接线后判据换成：候选图是 grafeo 后端、账本随候选图透出、提交后 reopen
+/// 时账本与图都还在，且 P2-1/P2-2 的两道绑定闸**仍然**在 prepare 入口生效
+/// ——「通路打通」不能顺手把拒载闸也拆了。
 #[test]
-fn prepare_still_fails_closed_on_grafeo() {
+fn prepare_for_project_on_grafeo_runs_and_persists_ledgers() {
     let pair = Pair::new("prepare");
     seed_corpus(&pair.project);
-    let error = match ProjectIndexer::prepare(&pair.project, &pair.grafeo_path) {
-        Ok(_) => panic!("候选 prepare 必须在 .grafeo 上失败"),
-        Err(error) => error,
-    };
-    assert!(format!("{error:#}").contains("GRAPH_BACKEND_UNSUPPORTED"));
+
+    let mut prepared =
+        ProjectIndexer::prepare_for_project(&pair.project, &pair.grafeo_path, &pair.binding)
+            .expect("grafeo ownership candidate");
+    assert!(
+        matches!(prepared.graph, IndexedGraph::Grafeo(_)),
+        "候选图必须是 grafeo 后端"
+    );
+    // 候选图里每个节点都带 `origin_file`（ownership 路径的核心属性），
+    // 与 redb 候选图逐属性一致。
+    let redb_prepared =
+        ProjectIndexer::prepare_for_project(&pair.project, &pair.redb_path, &pair.binding)
+            .expect("redb ownership candidate");
+    let grafeo_nodes: Vec<Node> = prepared
+        .graph
+        .as_read_store()
+        .iter_nodes()
+        .expect("iter nodes")
+        .collect();
+    assert!(
+        grafeo_nodes.iter().all(|node| node.origin_file.is_some()),
+        "候选图节点必须带来源文件"
+    );
+    assert_eq!(
+        graph_lines(prepared.graph.as_read_store()),
+        graph_lines(redb_prepared.graph.as_read_store()),
+        "两后端的 ownership 候选图必须一致（含 origin_file）"
+    );
+
+    // 提交候选图 → 重开（带绑定）后图与账本都用各自入口读回来。
+    //
+    // 注意 grafeo 的候选 `prepare` 是**直写**而非内存候选（没有 `GraphDB` 那种
+    // 内存形态），所以这里不校验「候选没落盘」——那条前提在 grafeo 上不成立，
+    // 详见 `m59_c2_grafeo_import_tests::prepare_on_grafeo_path_builds_candidate_and_persists`
+    // 的说明。本次提交真正要验的是「落盘内容 = 账本 + 图」，与上面已比过的
+    // 候选快照一致。
+    prepared
+        .graph
+        .persist_commit(&prepared.commit)
+        .expect("persist grafeo ownership candidate");
+    let expected_snapshot = graph_lines(prepared.graph.as_read_store());
+    prepared.graph.close().expect("close candidate after persist");
+
+    let reopened = GrafeoGraphStore::open_with_ownership(&pair.grafeo_path, &pair.binding)
+        .expect("reopen ownership store");
+    assert_eq!(graph_lines(&reopened), expected_snapshot, "落盘后图必须不变");
+    let ledgers = OwnershipStore::ownership_ledgers(&reopened).expect("ledgers after reopen");
+    assert!(
+        !ledgers.is_empty(),
+        "ownership 库重开后必须能读回来源账本"
+    );
+    reopened.close().expect("close reopened");
+
+    // P2-1 闸门在 prepare 入口同样生效：错绑定 / 未绑定都必须被拒。
+    let intruder = binding("prepare-intruder");
+    let mismatch =
+        ProjectIndexer::prepare_for_project(&pair.project, &pair.grafeo_path, &intruder)
+            .err()
+            .expect("错绑定不得打开 ownership 候选图");
+    assert!(
+        format!("{mismatch:#}").contains("GRAPH_PROJECT_BINDING_MISMATCH"),
+        "期望绑定不匹配，实际：{mismatch:#}"
+    );
+    let unbound = ProjectIndexer::prepare(&pair.project, &pair.grafeo_path)
+        .err()
+        .expect("未绑定入口不得打开 ownership 候选图");
+    assert!(
+        format!("{unbound:#}").contains("GRAPH_PROJECT_BINDING_REQUIRED"),
+        "期望未绑定拒载，实际：{unbound:#}"
+    );
 }

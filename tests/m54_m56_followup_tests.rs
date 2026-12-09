@@ -353,7 +353,11 @@ fn followup_empty_persist_full_rewrite_false() {
         "empty persist must not be marked full_rewrite"
     );
     assert_eq!(report.dirty_nodes, 0);
-    assert_eq!(report.bytes_written, 0);
+    // M59 S2 P2-3：字节数挪进 `backend_facts`（redb 专属口径）
+    assert_eq!(
+        report.backend_facts.as_ref().map(|facts| facts.bytes_written),
+        Some(0)
+    );
 
     let _ = std::fs::remove_dir_all(root);
 }
@@ -458,8 +462,8 @@ fn followup_v2_threshold_exact_1024_triggers_rebuild() {
     let report = graph.persist_commit(&commit).expect("delta persist");
 
     assert_eq!(
-        report.v2_shadow_state,
-        V2ShadowState::Current,
+        report.backend_facts.as_ref().map(|facts| &facts.v2_shadow_state),
+        Some(&V2ShadowState::Current),
         "exactly 1024 affected nodes must trigger v2 rebuild (>= semantics)"
     );
 
@@ -552,8 +556,8 @@ fn followup_v2_threshold_below_1024_stays_stale() {
     let report = graph.persist_commit(&commit).expect("delta persist");
 
     assert_eq!(
-        report.v2_shadow_state,
-        V2ShadowState::Stale,
+        report.backend_facts.as_ref().map(|facts| &facts.v2_shadow_state),
+        Some(&V2ShadowState::Stale),
         "1023 affected nodes must stay Stale (below threshold)"
     );
 

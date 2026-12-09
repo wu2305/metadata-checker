@@ -11,15 +11,16 @@
 //! - grafeo 与 redb 对同一语料的导入快照必须逐节点/逐边一致（B5 口径）；
 //! - ownership 扫描在 `.grafeo` 上真实生效（M59 S2 P2-2 接线，原 fail-closed
 //!   用例反转为正面验收）；
-//! - diff-refresh 候选 prepare 在 `.grafeo` 路径上仍必须显式拒绝
-//!   （`PreparedIndexUpdate` 内嵌 `GraphDB`，属 P2-3 范围）。
+//! - diff-refresh 候选 prepare 在 `.grafeo` 路径上真实生效（M59 S2 P2-3 接线，
+//!   原 fail-closed 用例反转为正面验收：候选图落成 `IndexedGraph::Grafeo`，
+//!   提交经 `PersistCommitStore`）。
 
 #![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
 
 use metadata_checker::graph::{Edge, Node};
 use metadata_checker::graph_grafeo::GrafeoGraphStore;
 use metadata_checker::graph_redb::GraphDB;
-use metadata_checker::graph_store::{GraphReadStore, IndexStateStore};
+use metadata_checker::graph_store::{GraphReadStore, IndexStateStore, IndexedGraph};
 use metadata_checker::scanner::indexer::ProjectIndexer;
 use metadata_checker::scanner::scan_project_with_report;
 use std::path::{Path, PathBuf};
@@ -463,18 +464,81 @@ fn ownership_scan_on_grafeo_path_runs_and_persists_ledgers() {
     );
 }
 
+/// 候选 prepare 在 `.grafeo` 路径上真实生效（M59 S2 P2-3 反转的用例）。
+///
+/// 原用例断言「必须报 `GRAPH_BACKEND_UNSUPPORTED`」。现在接线完成，判据换成
+/// 三件事，缺一条都说明接线只是「不再报错」，并没有真的跑通：
+/// 1. 候选图确实是 `IndexedGraph::Grafeo`（不是被悄悄降级成 redb 候选图）；
+/// 2. 候选图里的节点/边与 redb 候选图逐属性一致（同一份语料、同一条编排）；
+/// 3. 候选提交经 `PersistCommitStore` 落盘后，reopen 能读到同一份图与 file states。
 #[test]
-fn prepare_on_grafeo_path_fails_closed() {
+fn prepare_on_grafeo_path_builds_candidate_and_persists() {
     let dir = unique_dir("prepare");
     let project = dir.join("proj");
     std::fs::create_dir_all(&project).expect("create project");
     seed_corpus(&project);
-    let db = grafeo_path(&dir);
+    let grafeo_db = grafeo_path(&dir);
+    let redb_db = redb_path(&dir);
 
-    let err = match ProjectIndexer::prepare(&project, &db) {
-        // PreparedIndexUpdate 不实现 Debug（内嵌 GraphDB），不用 expect_err。
-        Ok(_) => panic!("候选 prepare 必须在 .grafeo 上失败"),
-        Err(err) => err,
-    };
-    assert!(format!("{err:#}").contains("GRAPH_BACKEND_UNSUPPORTED"));
+    let mut prepared = ProjectIndexer::prepare(&project, &grafeo_db).expect("grafeo candidate");
+    assert!(
+        matches!(prepared.graph, IndexedGraph::Grafeo(_)),
+        "候选图必须是 grafeo 后端，而不是被降级成 redb"
+    );
+    // 与 redb 候选图逐属性一致（同语料、同一条 apply 编排）。
+    let redb_prepared = ProjectIndexer::prepare(&project, &redb_db).expect("redb candidate");
+    assert_eq!(
+        snapshot(prepared.graph.as_read_store()),
+        snapshot(redb_prepared.graph.as_read_store()),
+        "两后端的候选图必须一致"
+    );
+    assert_eq!(
+        prepared.commit.file_states, redb_prepared.commit.file_states,
+        "候选 commit 的 file states 必须一致"
+    );
+    let expected_snapshot = snapshot(prepared.graph.as_read_store());
+
+    // **`prepare` 在 grafeo 上不是内存候选，而是直写候选库。**
+    //
+    // redb 的候选图是纯内存 `GraphDB`，「prepare 不落盘」成立；grafeo 没有内存
+    // 候选形态——`upsert_node` 直接进 WAL 与容器，`prepare` 结束时节点已经落
+    // 在候选文件里。所以这里断言的是 grafeo 的**真实语义**（候选已写盘且与
+    // redb 候选图逐属性一致），而不是硬套一条它不满足的前提。
+    //
+    // 这条差异的后果与兜底见 `diff_refresh` 编排器注释：synchronous 路径在
+    // `persist` 失败时，grafeo 的候选文件里已经有一份未带 checkpoint 的图；
+    // 崩溃恢复 / 孤儿清理是 P2-4 的范围，本包不假装有原子性，也不在测试里
+    // 用「文件为空」这类假判据掩盖它。
+    let candidate_is_grafeo = matches!(prepared.graph, IndexedGraph::Grafeo(_));
+    assert!(candidate_is_grafeo);
+    // grafeo 独占用文件锁：先关候选句柄，才能用另一个句柄把文件读回来。
+    prepared
+        .graph
+        .close()
+        .expect("close candidate before inspecting on-disk state");
+    let on_disk = GrafeoGraphStore::open(&grafeo_db).expect("open candidate path");
+    assert_eq!(
+        snapshot(&on_disk),
+        expected_snapshot,
+        "grafeo 候选 prepare 是直写：关句柄后文件里应已是同一张图"
+    );
+    on_disk.close().expect("close inspected candidate");
+    // 重新 prepare 一份候选图（上一份已关），继续验证提交后的持久结果。
+    let mut prepared = ProjectIndexer::prepare(&project, &grafeo_db).expect("grafeo candidate again");
+    let expected_snapshot = snapshot(prepared.graph.as_read_store());
+    let expected_states = prepared.commit.file_states.clone();
+    prepared
+        .graph
+        .persist_commit(&prepared.commit)
+        .expect("persist grafeo candidate");
+    prepared.graph.close().expect("close candidate after persist");
+
+    let reopened = GrafeoGraphStore::open(&grafeo_db).expect("reopen grafeo");
+    assert_eq!(snapshot(&reopened), expected_snapshot, "落盘后图必须不变");
+    assert_eq!(
+        IndexStateStore::load_file_states(&reopened).expect("file states after reopen"),
+        expected_states,
+        "落盘后 file states 必须复原"
+    );
+    reopened.close().expect("close reopened");
 }

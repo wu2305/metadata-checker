@@ -5,7 +5,7 @@
 //! 必须同时出现在 one-shot/stdio 可消费结果中的边界。
 
 use metadata_checker::diff_refresh::{DiffRefreshReport, DiffRefreshTiming};
-use metadata_checker::graph_store::{PersistReport, V2ShadowState};
+use metadata_checker::graph_store::{BackendPersistFacts, PersistReport, V2ShadowState};
 use metadata_checker::query::PageDependencyIndexCoverage;
 use metadata_checker::session::RefreshScope;
 
@@ -30,10 +30,12 @@ fn m57_diff_refresh_report_has_machine_contract_fields() {
             dirty_nodes: 1,
             dirty_edges: 2,
             changed_file_states: 1,
-            bytes_written: 128,
             commit_ms: 3,
             full_rewrite: false,
-            v2_shadow_state: V2ShadowState::Stale,
+            backend_facts: Some(BackendPersistFacts {
+                bytes_written: 128,
+                v2_shadow_state: V2ShadowState::Stale,
+            }),
         }),
         timing: DiffRefreshTiming::default(),
     };

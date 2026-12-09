@@ -416,8 +416,17 @@ pub enum V2ShadowState {
 
 /// M56：一次 persist 提交的成本报告。
 ///
-/// 由 `GraphDB::persist_commit` 返回；`IndexStateStore::persist_index`
-/// 的 `IndexReport` 保持高层摘要不变。
+/// 由 `GraphDB::persist_commit`（redb）与 `GrafeoGraphStore::persist_index`
+/// 返回；`IndexStateStore::persist_index` 的 `IndexReport` 保持高层摘要不变。
+///
+/// 前三个计数是**两个后端同口径**的提交成本（受影响的 keys 数），照旧。
+/// 后三个字段是**后端专属**的：`bytes_written` 与 `v2_shadow_state` 描述的是
+/// redb 的写字节数与 v2 影子层状态，grafeo 直写既没有字节计数也没有影子层。
+/// 早先它们是无条件的 `u64` / `V2ShadowState`，grafeo 接线时只能二选一：填 0
+/// 与 `Current`（等于宣称「写了 0 字节、影子层最新」），或让它继续 fail-closed。
+/// 两个都是误导，所以这里显式收进 [`BackendPersistFacts`]——取值是 **`None`**
+/// 而不是零值，语义是「本后端不提供该口径」，读报告的人不会把一个
+/// 「没有这个概念」读成「这项是 0」。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PersistReport {
     /// 受影响的节点 keys 数（removed + dirty）
@@ -426,15 +435,77 @@ pub struct PersistReport {
     pub dirty_edges: usize,
     /// 受影响的 file-state keys 数（delta 路径为 changed+removed；全量路径为全量 states）
     pub changed_file_states: usize,
-    /// 本轮实际写入 redb 的字节数（insert 的 key+value 合计；remove 不计）
-    pub bytes_written: u64,
     /// persist 提交耗时（毫秒）
     pub commit_ms: u128,
     /// 是否走了全量 durable rewrite（delta=None 的显式 full rebuild 路径）。
     /// 空提交（无 dirty 且无 checkpoint）标记 false，因为没有实际写入。
     pub full_rewrite: bool,
-    /// 提交后的 v2 shadow 状态
+    /// 后端专属的提交事实；`None` 表示当前后端不提供这一口径。
+    pub backend_facts: Option<BackendPersistFacts>,
+}
+
+/// 后端专属的 persist 事实（M59 S2 P2-3）。
+///
+/// 为什么单独一个类型而不是把两个 `Option` 平铺进 [`PersistReport`]：
+/// 它们同生同灭（都来自同一次 redb 提交），平铺会让「一个有值另一个没有」
+/// 这种不存在的组合在类型上合法，读的人还得自己维护这条不变式。
+///
+/// 为什么用 `Option<Self>` 而不是让每个字段都能缺：grafeo 从来不给这两个
+/// 数，用整个结构缺席表达得比「两个字段都恰好为 None」更明确——后者仍可能
+/// 是「redb 这次没测出来」。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BackendPersistFacts {
+    /// 本轮实际写入 redb 的字节数（insert 的 key+value 合计；remove 不计）
+    pub bytes_written: u64,
+    /// 提交后的 redb v2 shadow 状态
     pub v2_shadow_state: V2ShadowState,
+}
+
+impl PersistReport {
+    /// redb 提交成本：附带 redb 专属的字节数与 v2 shadow 状态。
+    pub fn with_redb_facts(
+        dirty_nodes: usize,
+        dirty_edges: usize,
+        changed_file_states: usize,
+        commit_ms: u128,
+        full_rewrite: bool,
+        bytes_written: u64,
+        v2_shadow_state: V2ShadowState,
+    ) -> Self {
+        Self {
+            dirty_nodes,
+            dirty_edges,
+            changed_file_states,
+            commit_ms,
+            full_rewrite,
+            backend_facts: Some(BackendPersistFacts {
+                bytes_written,
+                v2_shadow_state,
+            }),
+        }
+    }
+
+    /// 无字节口径后端的提交成本（grafeo 直写）。
+    ///
+    /// 不给 `bytes_written` / `v2_shadow_state` 填占位值：grafeo 没有写字节
+    /// 计数（写入的是引擎内部结构，不是 key/value 对），也没有 v2 影子层
+    /// （`wants_index_delta` 恒 false，扫描端不会收集 delta）。
+    pub fn without_backend_facts(
+        dirty_nodes: usize,
+        dirty_edges: usize,
+        changed_file_states: usize,
+        commit_ms: u128,
+        full_rewrite: bool,
+    ) -> Self {
+        Self {
+            dirty_nodes,
+            dirty_edges,
+            changed_file_states,
+            commit_ms,
+            full_rewrite,
+            backend_facts: None,
+        }
+    }
 }
 
 /// 索引报告
@@ -469,6 +540,140 @@ pub trait IndexStateStore {
 
     /// 持久化索引结果（IndexCommit 为唯一提交边界）
     fn persist_index(&mut self, commit: IndexCommit) -> GraphStoreResult<IndexReport>;
+}
+
+/// 带成本报告的提交契约（M59 S2 P2-3）。
+///
+/// 为什么从 `IndexStateStore` 之外另起一条：`IndexStateStore::persist_index`
+/// 是**扫描编排**的提交出口，返回的是文件口径的 `IndexReport`；
+/// diff-refresh 要的是**提交成本**（受影响的 keys 数、耗时、是否全量重写），
+/// 用于阈值判断与报告。两者共用同一个提交边界（`IndexCommit`），但消费方
+/// 不同——把成本报告塞进 `IndexReport` 会让所有扫描调用点白算一遍成本，
+/// 而让 diff-refresh 继续调 `GraphDB::persist_commit` 正是本包要解除的
+/// 后端硬绑定。
+///
+/// 契约只有「提交一个 `IndexCommit`」这一件事，因此 redb 与 grafeo 各自
+/// 以 thin wrapper 实现它即可；编排层（`diff_refresh::orchestrator::PersistFn`）
+/// 只认这条 trait，不再命名 `GraphDB`。
+pub trait PersistCommitStore {
+    /// 提交索引结果并返回本次提交的成本报告。
+    fn persist_commit(&mut self, commit: &IndexCommit) -> GraphStoreResult<PersistReport>;
+}
+
+/// diff-refresh 候选图的后端无关形态（M59 S2 P2-3）。
+///
+/// 之前 `PreparedIndexUpdate.graph` 直接是 redb 的 `GraphDB`，`.grafeo` 上的
+/// 候选 `prepare` 只能 fail-closed。改成枚举而不是 `Box<dyn ...>`：候选图要在
+/// `prepare` → `prepare_replacement`（只读借用）→ `persist`（可变借用）→
+/// `install_replacement`（所有权移交）之间走一圈，trait object 在这段上必然
+/// 撞上「借出去了又想要回来」的所有权问题；枚举把「到底是哪个后端」留在
+/// 类型里，三段借用各自 match 一次就有确定形态，不需要任何 `Box` 的重新
+/// 装填动作。
+///
+/// 变体名与 [`crate::runtime::RuntimeGraphBackend`] 对齐（同一个后端在候选侧
+/// 与运行时侧用同一个名字），但**不复用那个类型**：runtime 侧持有的是读侧
+/// 句柄（redb 用 `open_readonly*` 打开、grafeo 独占文件锁），候选图是
+/// 可写/新建的独立句柄，两者生命周期与打开方式都不同，硬并成一个类型会让
+/// 「我要怎么打开」这件事从类型里消失。
+///
+/// redb 变体随 `cli-local` 门控：`GraphDB` 只在 `cli-local` 下存在（browser 侧
+/// 用 `memory_graph_store` 等替代后端）。diff-refresh 候选通路本身也在
+/// `cli-local` 里，所以这不引入任何退化——只是别让 browser-wasm 构建去命名一个
+/// 不存在的类型。
+///
+/// 整条枚举也因此随「至少有一个后端」门控：两个变体都被 cfg 掉时它会变成空
+/// 枚举，下面所有 `match` 都变成不可满足的匹配（browser-wasm 构建直接编译
+/// 不过）。diff-refresh 只在 native 侧存在，browser 侧不引用这个类型。
+#[cfg(any(feature = "cli-local", feature = "grafeo-store"))]
+pub enum IndexedGraph {
+    /// redb 候选图（默认，`cli-local`）。
+    #[cfg(feature = "cli-local")]
+    Redb(crate::graph::GraphDB),
+    /// Grafeo 候选图（`grafeo-store` feature）。
+    #[cfg(feature = "grafeo-store")]
+    Grafeo(crate::graph_grafeo::GrafeoGraphStore),
+}
+
+#[cfg(any(feature = "cli-local", feature = "grafeo-store"))]
+impl IndexedGraph {
+    /// 只读借用：`prepare_replacement` 只读候选图，不需要可写句柄。
+    pub fn as_read_store(&self) -> &dyn GraphReadStore {
+        match self {
+            #[cfg(feature = "cli-local")]
+            Self::Redb(graph) => graph,
+            #[cfg(feature = "grafeo-store")]
+            Self::Grafeo(store) => store,
+        }
+    }
+
+    /// 提交候选图（写候选文件）。
+    ///
+    /// 这是 **synchronous 路径**的语义：先把候选图落成 durable，之后才允许
+    /// `install_replacement` 把它换成运行时活图。deferred 路径不经过这里，
+    /// 它直接提交运行时持有的活图（见 `diff_refresh` 编排器）。
+    pub fn persist_commit(
+        &mut self,
+        commit: &IndexCommit,
+    ) -> GraphStoreResult<PersistReport> {
+        match self {
+            #[cfg(feature = "cli-local")]
+            Self::Redb(graph) => PersistCommitStore::persist_commit(graph, commit),
+            #[cfg(feature = "grafeo-store")]
+            Self::Grafeo(store) => PersistCommitStore::persist_commit(store, commit),
+        }
+    }
+
+    /// 可变借用成提交契约（`diff_refresh` 的 `PersistFn` 用它落库）。
+    pub fn commit_store_mut(&mut self) -> &mut dyn PersistCommitStore {
+        match self {
+            #[cfg(feature = "cli-local")]
+            Self::Redb(graph) => graph,
+            #[cfg(feature = "grafeo-store")]
+            Self::Grafeo(store) => store,
+        }
+    }
+
+    /// 关闭候选图句柄，落 checkpoint 并释放文件锁。
+    ///
+    /// 为什么需要显式一步：grafeo 独占用文件锁，句柄不关就被进程继续持有，
+    /// 之后 runtime 想在同一路径上开新句柄（`install_replacement` 之后的读侧
+    /// 也可能是同进程内另一条打开路径）会撞锁；同时 grafeo 的 WAL 需要
+    /// `close()` 才落盘，直接 drop 会留下未 checkpoint 的写。
+    ///
+    /// redb 侧无对应动作：它没有常驻文件锁，写入在事务提交时就落了。
+    /// 用 `Result` 是为了让 grafeo 的关闭失败**不被静默吞掉**——关闭失败意味着
+    /// checkpoint 没落，调用方必须知道。
+    pub fn close(self) -> GraphStoreResult<()> {
+        match self {
+            #[cfg(feature = "cli-local")]
+            Self::Redb(_) => Ok(()),
+            #[cfg(feature = "grafeo-store")]
+            Self::Grafeo(store) => store.close(),
+        }
+    }
+}
+
+#[cfg(any(feature = "cli-local", feature = "grafeo-store"))]
+impl GraphReadStore for IndexedGraph {
+    fn get_node(&self, node_id: &str) -> GraphStoreResult<Option<Node>> {
+        self.as_read_store().get_node(node_id)
+    }
+
+    fn get_node_edges(&self, node_id: &str) -> GraphStoreResult<Option<GraphNeighbors>> {
+        self.as_read_store().get_node_edges(node_id)
+    }
+
+    fn node_count(&self) -> GraphStoreResult<usize> {
+        self.as_read_store().node_count()
+    }
+
+    fn edge_count(&self) -> GraphStoreResult<usize> {
+        self.as_read_store().edge_count()
+    }
+
+    fn iter_nodes(&self) -> GraphStoreResult<Box<dyn Iterator<Item = Node> + '_>> {
+        self.as_read_store().iter_nodes()
+    }
 }
 
 /// 把 GraphStoreError 映射为 ToolError（统一错误出口）

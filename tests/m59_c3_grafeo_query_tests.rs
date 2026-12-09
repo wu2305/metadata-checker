@@ -368,29 +368,67 @@ fn status_counts_and_scanner_diagnostics_match() {
     );
 }
 
-/// `.grafeo` + project_binding：binding 只有 ownership 语义，显式 bail，
-/// 不静默忽略（与扫描入口同口径）。
+/// `.grafeo` + project_binding 现在**走绑定入口加载**（M59 S2 P2-3 接线），
+/// 不再无条件 bail。
+///
+/// 判据拆成两半，缺一条都会把「通路已打通」测成「通路仍封闭」或反之：
+/// 1. 未带账本的普通 `.grafeo` 库用绑定入口打开 ⇒ `GRAPH_OWNERSHIP_SCHEMA_STALE`
+///    （库里有图却没有来源账本，绑定无从校验，必须从源重建——这是 P2-1 的闸，
+///    不是「不支持 grafeo」）；
+/// 2. 真用 ownership 扫描建出来的绑定库 ⇒ **能**加载，且 `ownership_ledgers()`
+///    不是 `None`（原来 grafeo 分支恒为 `None`）。
 #[test]
-fn grafeo_runtime_with_project_binding_fails_closed() {
+fn grafeo_runtime_with_project_binding_uses_bound_entry_point() {
     let dir = unique_dir("binding");
     let project = dir.join("proj");
     std::fs::create_dir_all(&project).expect("create project");
     seed_corpus(&project);
     let db = dir.join("graph.grafeo");
+    // 无绑定扫描 ⇒ 普通库，没有任何 ownership marker。
     ProjectIndexer::scan_with_diagnostics(&project, &db).expect("scan");
 
     let binding = ProjectBinding::new("m59-c3-binding").expect("binding");
-    let Err(error) = GraphRuntime::load_with_project_dir_and_mode_for_project(
+    let error = GraphRuntime::load_with_project_dir_and_mode_for_project(
         &db,
         Some(&project),
         RuntimeMode::OneShot,
         &binding,
-    ) else {
-        panic!("grafeo + binding 应显式失败");
-    };
+    )
+    .err()
+    .expect("无账本的普通库不得被绑定入口接受");
     assert!(
-        format!("{error}").contains("GRAPH_BACKEND_UNSUPPORTED"),
-        "应为 GRAPH_BACKEND_UNSUPPORTED，实际：{error}"
+        format!("{error}").contains("GRAPH_OWNERSHIP_SCHEMA_STALE"),
+        "普通库 + 绑定入口应为 GRAPH_OWNERSHIP_SCHEMA_STALE，实际：{error}"
+    );
+}
+
+/// 用 ownership 扫描建出的绑定 `.grafeo` 库必须能被 runtime 按绑定加载，
+/// 并且账本可读（这条是上一条的另一半：闸不能把所有入口都拒掉）。
+#[test]
+fn grafeo_runtime_loads_ownership_database_and_exposes_ledgers() {
+    let dir = unique_dir("bound-load");
+    let project = dir.join("proj");
+    std::fs::create_dir_all(&project).expect("create project");
+    seed_corpus(&project);
+    let db = dir.join("graph.grafeo");
+    let binding = ProjectBinding::new("m59-c3-bound-load").expect("binding");
+    ProjectIndexer::scan_with_diagnostics_for_project(&project, &db, &binding)
+        .expect("ownership scan");
+
+    let runtime = GraphRuntime::load_with_project_dir_and_mode_for_project(
+        &db,
+        Some(&project),
+        RuntimeMode::OneShot,
+        &binding,
+    )
+    .expect("绑定库必须能按绑定加载");
+    assert!(
+        runtime.graph.ownership_ledgers().is_some(),
+        "grafeo ownership 库加载后必须能读出账本（原来恒为 None）"
+    );
+    assert!(
+        GraphReadStore::node_count(&runtime.graph).expect("node count") > 0,
+        "加载后的绑定库不应是空图"
     );
 }
 
@@ -414,17 +452,27 @@ fn grafeo_runtime_reload_fails_closed_but_keeps_serving() {
     assert!(output.is_object());
 }
 
-/// diff-refresh 持久化句柄在 grafeo 上显式失败（PersistFn 仍是 redb 具体化签名）。
+/// redb 具体化句柄在 grafeo 上仍然显式失败；但 diff-refresh 需要的那条
+/// 提交契约（`PersistCommitStore`）是可用的——两者不是同一件事。
+///
+/// M59 S2 P2-3 之前这条用例证明的是「diff-refresh 持久化 fail-closed」。
+/// 现在持久化改走 `commit_store_mut`，所以判据拆成两半：`graph_db_mut`（要
+/// redb 型别的调用方）继续拒绝，`commit_store_mut`（diff-refresh 实际用的入口）
+/// 必须拿得到句柄——只留前半句会把「通路已打通」误测成「通路仍封闭」。
 #[test]
-fn grafeo_runtime_diff_refresh_persist_fails_closed() {
+fn grafeo_runtime_rejects_redb_handle_but_exposes_persist_contract() {
     let dir = unique_dir("persist");
     let (_redb, mut grafeo) = load_pair(&dir, RuntimeMode::OneShot);
     let Err(error) = grafeo.graph.graph_db_mut() else {
-        panic!("grafeo 上拿不到 GraphDB 写句柄");
+        panic!("grafeo 上不应该拿得到 GraphDB 写句柄");
     };
     assert!(
         format!("{error}").contains("GRAPH_BACKEND_UNSUPPORTED"),
         "应为 GRAPH_BACKEND_UNSUPPORTED，实际：{error}"
+    );
+    assert!(
+        grafeo.graph.commit_store_mut().is_ok(),
+        "diff-refresh 的提交契约在 grafeo 上必须可用"
     );
 }
 

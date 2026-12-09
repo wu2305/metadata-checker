@@ -1445,6 +1445,41 @@ impl IndexStateStore for GrafeoGraphStore {
     }
 }
 
+/// M59 S2 P2-3：`PersistCommitStore` 在 grafeo 上的实现。
+///
+/// 提交语义完全复用 `IndexStateStore::persist_index`（同一段直写序列：
+/// scanner entries → file states → checkpoint → 账本），因为 diff-refresh
+/// 要落的就是同一批载荷。**唯一差别在成本报告**：grafeo 直接写引擎内部结构，
+/// 没有 redb 那种「key + value 字节数」的口径，也没有 v2 影子层，所以
+/// `PersistReport` 里这两项以 `backend_facts: None` 缺席，不填 0 / `Current`
+/// 这类看着像事实的占位值。
+///
+/// `dirty_edges` 的口径也要说清：redb 的 delta 路径按 edge-key 快照报「受影响
+/// 的边数」，grafeo 的 `wants_index_delta` 恒为 false（无影子层，扫描端不收集
+/// delta），`IndexCommit.delta` 恒为 `None`。这里因此按「全量重写路径」的同一
+/// 口径报**当前图的边总数**，与 redb 收到 `delta = None` 时的分支一致——
+/// 不谎称 0 条边受影响。
+impl crate::graph_store::PersistCommitStore for GrafeoGraphStore {
+    fn persist_commit(
+        &mut self,
+        commit: &crate::graph_store::IndexCommit,
+    ) -> GraphStoreResult<crate::graph_store::PersistReport> {
+        let started = std::time::Instant::now();
+        let dirty_nodes = commit.dirty_nodes.len() + commit.deleted_nodes.len();
+        let dirty_edges = GraphReadStore::edge_count(self)?;
+        let changed_file_states = commit.file_states.len();
+        let full_rewrite = commit.delta.is_none();
+        IndexStateStore::persist_index(self, commit.clone())?;
+        Ok(crate::graph_store::PersistReport::without_backend_facts(
+            dirty_nodes,
+            dirty_edges,
+            changed_file_states,
+            started.elapsed().as_millis(),
+            full_rewrite,
+        ))
+    }
+}
+
 /// M59 S2 P2-2：账本契约（`graph_store::OwnershipStore`）在 grafeo 上的实现。
 ///
 /// 与 `GraphDB` 的同名实现共用一套语义：未启用 ownership 的句柄读到 `None`

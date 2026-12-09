@@ -150,7 +150,7 @@ fn m54_diff_refresh_runtime_replacement_preserves_unaffected_warm_cache() {
     let prepared = ProjectIndexer::prepare(&temp_dir, &db_path).expect("prepare candidate");
 
     let replacement = runtime
-        .prepare_replacement(&prepared.graph, &prepared.dirty_node_ids)
+        .prepare_replacement(prepared.graph.as_read_store(), &prepared.dirty_node_ids)
         .expect("prepare replacement read model");
 
     // 受影响页面：page_a 在内、page_b 不在
@@ -173,8 +173,12 @@ fn m54_diff_refresh_runtime_replacement_preserves_unaffected_warm_cache() {
     assert_eq!(replacement.dense_snapshot_enabled, true);
 
     // 原子提交 graph（本测试不涉 checkpoint）后安装 replacement
+    // M59 S2 P2-3：候选图是后端无关的 `IndexedGraph`，提交走 `PersistCommitStore`
+    // （与 diff-refresh 编排器同一条契约），install 直接吃枚举。
     let mut candidate = prepared.graph;
-    IndexStateStore::persist_index(&mut candidate, prepared.commit).expect("persist candidate");
+    candidate
+        .persist_commit(&prepared.commit)
+        .expect("persist candidate");
     runtime.install_replacement(candidate, replacement);
 
     let read_model = runtime
@@ -286,7 +290,7 @@ fn m54_diff_refresh_commit_failure_keeps_old_graph_and_checkpoint() {
     // 注入失败：外部持有 redb Database，使 persist 的 Database::create 失败
     {
         let _blocker = redb::Database::create(&db_path).expect("hold redb blocker");
-        let result = IndexStateStore::persist_index(&mut candidate, commit.clone());
+        let result = candidate.persist_commit(&commit);
         assert!(result.is_err(), "persist should fail while redb is blocked");
     }
 
@@ -307,7 +311,7 @@ fn m54_diff_refresh_commit_failure_keeps_old_graph_and_checkpoint() {
     drop(graph_after_failure);
 
     // 解除阻塞后同一 candidate 提交成功，reopen 同时看到新图与新 checkpoint
-    IndexStateStore::persist_index(&mut candidate, commit).expect("persist after unblock");
+    candidate.persist_commit(&commit).expect("persist after unblock");
     let reopened = GraphDB::open(&db_path).expect("reopen after successful commit");
     assert_eq!(
         reopened

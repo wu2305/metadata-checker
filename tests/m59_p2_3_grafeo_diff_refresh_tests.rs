@@ -1,0 +1,928 @@
+//! M59 S2 P2-3：`.grafeo` 后端跑通完整 diff-refresh 闭环。
+//!
+//! 覆盖范围（普通库 + 带 `ProjectBinding` 的 ownership 库各一条主线）：
+//! 首轮加载 → 文件修改 / 新增 / 删除触发 `prepare` + `prepare_replacement` +
+//! `persist` + `install_replacement` → 查询结果与 redb 一致 → `close()` 重开后
+//! 图、file states、checkpoint、来源账本完整保留 → 再跑一轮不改变任何事实。
+//!
+//! 判据不只看「没报错」：每条主线都把 redb 与 grafeo 的同一次 refresh 结果逐项
+//! 比对（节点、边、file states、scanner 诊断、账本、页面查询语义视图）。
+//! 只证明 grafeo 不崩，等于没证明它跑对了。
+
+#![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Result, anyhow};
+
+use metadata_checker::diff_refresh::{
+    DiffRefreshCheckpoint, DiffRefreshOrchestrator, FixtureMetaFilesChangeSource, SourceCursor,
+};
+use metadata_checker::graph::{Edge, FileState, Node};
+use metadata_checker::graph_grafeo::GrafeoGraphStore;
+use metadata_checker::graph_redb::GraphDB;
+use metadata_checker::graph_store::{
+    GraphReadStore, IndexCommit, IndexStateStore, OwnershipStore, PersistCommitStore,
+};
+use metadata_checker::ownership::{FileContributionLedger, ProjectBinding};
+use metadata_checker::remote_metadata::{
+    MetadataContentType, RemoteFileContent, RemoteFileInfo, RemoteFileRef,
+};
+use metadata_checker::runtime::{
+    GraphRuntime, RuntimeMode, RuntimeQueryCommand, RuntimeQueryRequest,
+};
+use metadata_checker::scanner::indexer::ProjectIndexer;
+use metadata_checker::session::manifest::SessionManifest;
+use metadata_checker::session::remote_provider::{RemoteChangeSet, RemoteMetafileEntry, RemoteProjectInfo};
+use metadata_checker::session::sync::{
+    SessionSyncItem, SessionSyncMode, project_mirror_root, sync_remote_files_to_session,
+};
+use metadata_checker::session::{RemoteSessionProvider, SessionManager};
+
+const PAGE_A: &str = "page:app/page_a.spg";
+const PAGE_B: &str = "page:app/page_b.spg";
+const PAGE_C: &str = "page:app/page_c.spg";
+const BUDGET: &str = "normal";
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+// ------------------------------------------------------------------ 语料
+
+const PAGE_A_V1: &str = r#"{
+  "version": "4.19.7",
+  "theme": "default",
+  "sources": [
+    {"id": "model1", "modelType": "dwtable", "path": "data/table1.tbl"}
+  ],
+  "canvas": {
+    "id": "canvas",
+    "type": "canvas",
+    "components": [
+      {"id": "input1", "type": "input", "submitField": "model1.name"},
+      {"id": "text1", "type": "text", "value": "${model1.name}"}
+    ]
+  }
+}"#;
+
+const PAGE_B_V1: &str = r#"{
+  "version": "4.19.7",
+  "theme": "default",
+  "canvas": {
+    "id": "canvas",
+    "type": "canvas",
+    "components": [
+      {"id": "textB", "type": "text", "value": "hello"}
+    ]
+  }
+}"#;
+
+/// 只由「新增文件」事件引入的第三页。
+const PAGE_C_V1: &str = r#"{
+  "version": "4.19.7",
+  "theme": "default",
+  "canvas": {
+    "id": "canvas",
+    "type": "canvas",
+    "components": [
+      {"id": "textC", "type": "text", "value": "hello c"}
+    ]
+  }
+}"#;
+
+const TABLE1_V1: &str = r#"{"dimensions": [{"name": "id"}, {"name": "name"}]}"#;
+
+fn test_root(name: &str) -> PathBuf {
+    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!(
+        "m59-p2-3-{name}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    path
+}
+
+/// 注入无害顶层字段生成内容变体（保持合法 spg JSON）。
+fn spg_variant(raw: &str, marker: &str) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(raw).expect("parse spg");
+    value
+        .as_object_mut()
+        .expect("spg root object")
+        .insert("x-p2-3-marker".to_string(), serde_json::Value::from(marker));
+    serde_json::to_string_pretty(&value).expect("serialize variant")
+}
+
+// ------------------------------------------------------------------ provider
+
+/// 按 source_path 索引内容的 test double；只有 `fetch_metafile_content` 会被
+/// 编排器用到（mirror 阶段按 file_ref 取内容），其余入口显式不支持。
+struct StubProvider {
+    contents: std::collections::HashMap<String, RemoteFileContent>,
+}
+
+impl StubProvider {
+    fn new() -> Self {
+        Self {
+            contents: std::collections::HashMap::new(),
+        }
+    }
+
+    fn register(mut self, path: &str, revision: &str, raw_text: &str) -> Self {
+        let file_name = path.rsplit('/').next().unwrap_or(path);
+        self.contents.insert(
+            path.to_string(),
+            RemoteFileContent {
+                source_path: path.to_string(),
+                file_id: Some(format!("file-{file_name}")),
+                revision: Some(revision.to_string()),
+                content_type: MetadataContentType::from_extension(
+                    path.rsplit('.').next().unwrap_or(""),
+                ),
+                raw_text: raw_text.to_string(),
+            },
+        );
+        self
+    }
+}
+
+impl RemoteSessionProvider for StubProvider {
+    fn list_projects(&self) -> Result<Vec<RemoteProjectInfo>> {
+        Err(anyhow!("stub does not support list_projects"))
+    }
+
+    fn list_metafiles(&self, _project_ref: &str) -> Result<Vec<RemoteMetafileEntry>> {
+        Err(anyhow!("stub does not support list_metafiles"))
+    }
+
+    fn fetch_metafile_info(&self, _file_ref: &RemoteFileRef) -> Result<RemoteFileInfo> {
+        Err(anyhow!("stub does not support fetch_metafile_info"))
+    }
+
+    fn fetch_metafile_content(&self, file_ref: &RemoteFileRef) -> Result<RemoteFileContent> {
+        self.contents
+            .get(&file_ref.source_path)
+            .cloned()
+            .ok_or_else(|| anyhow!("no content for {}", file_ref.source_path))
+    }
+
+    fn fetch_changed_since(&self, _p: &str, _r: &str) -> Result<RemoteChangeSet> {
+        Err(anyhow!("stub does not support fetch_changed_since"))
+    }
+}
+
+// ------------------------------------------------------------------ session 夹具
+
+fn seed_file(
+    session_dir: &Path,
+    manifest: &mut SessionManifest,
+    path: &str,
+    file_id: &str,
+    revision: &str,
+    raw_text: &str,
+) {
+    let content = RemoteFileContent {
+        source_path: path.to_string(),
+        file_id: Some(file_id.to_string()),
+        revision: Some(revision.to_string()),
+        content_type: MetadataContentType::from_extension(path.rsplit('.').next().unwrap_or("")),
+        raw_text: raw_text.to_string(),
+    };
+    sync_remote_files_to_session(
+        session_dir,
+        manifest,
+        &[SessionSyncItem::new(content)],
+        SessionSyncMode::Partial,
+    )
+    .expect("seed mirror file");
+}
+
+/// 一个后端的完整 session 状态。
+struct Fixture {
+    manager: SessionManager,
+    session_dir: PathBuf,
+    manifest: SessionManifest,
+    db_path: PathBuf,
+    binding: Option<ProjectBinding>,
+}
+
+impl Fixture {
+    /// 建一份 session 夹具并完成首轮全量扫描（模拟「已加载」的起点）。
+    fn new(name: &str, grafeo: bool, binding: Option<ProjectBinding>) -> Self {
+        let root = test_root(name);
+        let manager = SessionManager::new(&root);
+        manager
+            .create_session("s1", "https://bi.test", "proj", "proj", "remote")
+            .expect("create session");
+        let session_dir = manager.session_dir("s1");
+        let mut manifest = manager.read_manifest("s1").expect("read manifest");
+        seed_file(&session_dir, &mut manifest, "app/page_a.spg", "file-a", "1", PAGE_A_V1);
+        seed_file(&session_dir, &mut manifest, "app/page_b.spg", "file-b", "1", PAGE_B_V1);
+        seed_file(&session_dir, &mut manifest, "data/table1.tbl", "file-t", "1", TABLE1_V1);
+
+        let file_name = if grafeo { "graph.grafeo" } else { "graph.redb" };
+        let db_path = session_dir.join(file_name);
+        let mirror = project_mirror_root(&session_dir);
+        match binding.as_ref() {
+            Some(binding) => {
+                ProjectIndexer::scan_for_project(&mirror, &db_path, binding)
+                    .expect("initial scan");
+            }
+            None => {
+                ProjectIndexer::scan(&mirror, &db_path).expect("initial scan");
+            }
+        }
+        manifest.graph_db_path = db_path.to_string_lossy().to_string();
+        manager.write_manifest(&manifest).expect("write manifest");
+        Self {
+            manager,
+            session_dir,
+            manifest,
+            db_path,
+            binding,
+        }
+    }
+
+    fn is_grafeo(&self) -> bool {
+        self.db_path.extension().is_some_and(|ext| ext == "grafeo")
+    }
+
+    fn mirror(&self) -> PathBuf {
+        project_mirror_root(&self.session_dir)
+    }
+
+    /// 预置 checkpoint：让 `refresh_once` 走 poll 而不是重新 bootstrap。
+    fn seed_checkpoint(&self) {
+        let checkpoint = DiffRefreshCheckpoint {
+            active: SourceCursor::new(500, Vec::new()),
+            deleted: SourceCursor::new(0, Vec::new()),
+        };
+        let with_checkpoint = |states| IndexCommit {
+            file_states: states,
+            dirty_nodes: Vec::new(),
+            deleted_nodes: Vec::new(),
+            checkpoint: Some(checkpoint.clone()),
+            delta: None,
+            scanner_entries: Vec::new(),
+            scanner_deleted_paths: Vec::new(),
+        };
+        if self.is_grafeo() {
+            let mut store = match self.binding.as_ref() {
+                Some(binding) => GrafeoGraphStore::open_with_ownership(&self.db_path, binding)
+                    .expect("open grafeo"),
+                None => GrafeoGraphStore::open(&self.db_path).expect("open grafeo"),
+            };
+            let states = IndexStateStore::load_file_states(&store).expect("states");
+            store
+                .persist_commit(&with_checkpoint(states))
+                .expect("seed grafeo checkpoint");
+            // 关句柄：grafeo 独占用文件锁，后续 runtime 若在同一路径开新句柄会撞锁。
+            store.close().expect("close grafeo after seed");
+        } else {
+            // ownership 库必须走绑定入口打开（否则被 `GRAPH_PROJECT_BINDING_REQUIRED`
+            // 拒载）；未绑定库走普通入口。
+            let mut graph = match self.binding.as_ref() {
+                Some(binding) => GraphDB::open_with_ownership(&self.db_path, binding)
+                    .expect("open bound redb"),
+                None => GraphDB::open(&self.db_path).expect("open redb"),
+            };
+            let states = graph.load_file_states().expect("states");
+            graph
+                .persist_commit(&with_checkpoint(states))
+                .expect("seed redb checkpoint");
+        }
+    }
+
+    fn load_runtime(&self) -> GraphRuntime {
+        let mirror = self.mirror();
+        match self.binding.as_ref() {
+            Some(binding) => GraphRuntime::load_with_project_dir_and_mode_for_project(
+                &self.db_path,
+                Some(&mirror),
+                RuntimeMode::LongLived,
+                binding,
+            ),
+            None => GraphRuntime::load_with_project_dir_and_mode(
+                &self.db_path,
+                Some(&mirror),
+                RuntimeMode::LongLived,
+            ),
+        }
+        .expect("load runtime")
+    }
+
+    /// 重开后读回全部持久事实（图 + 侧状态 + 账本）。
+    fn persisted(&self) -> PersistedFacts {
+        if self.is_grafeo() {
+            let store = match self.binding.as_ref() {
+                Some(binding) => GrafeoGraphStore::open_with_ownership(&self.db_path, binding)
+                    .expect("reopen grafeo"),
+                None => GrafeoGraphStore::open(&self.db_path).expect("reopen grafeo"),
+            };
+            let facts = PersistedFacts {
+                graph: graph_lines(&store),
+                side: side_state_lines(
+                    &IndexStateStore::load_file_states(&store).expect("states"),
+                    &store.load_scanner_diagnostic_entries().expect("entries"),
+                ),
+                ledgers: OwnershipStore::ownership_ledgers(&store)
+                    .map(ledger_lines)
+                    .unwrap_or_default(),
+                checkpoint: store.load_diff_refresh_checkpoint().expect("checkpoint"),
+            };
+            store.close().expect("close after snapshot");
+            facts
+        } else {
+            let graph = match self.binding.as_ref() {
+                Some(binding) => {
+                    GraphDB::open_readonly_with_ownership(&self.db_path, binding)
+                        .expect("reopen bound redb")
+                }
+                None => GraphDB::open(&self.db_path).expect("reopen redb"),
+            };
+            PersistedFacts {
+                graph: graph_lines(&graph),
+                side: side_state_lines(
+                    &graph.load_file_states().expect("states"),
+                    &graph.load_scanner_diagnostic_entries().expect("entries"),
+                ),
+                ledgers: graph
+                    .ownership_ledgers()
+                    .map(ledger_lines)
+                    .unwrap_or_default(),
+                checkpoint: graph.load_diff_refresh_checkpoint().expect("checkpoint"),
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ 快照口径
+
+/// 重开后读回的持久事实。
+struct PersistedFacts {
+    graph: Vec<String>,
+    side: Vec<String>,
+    ledgers: Vec<String>,
+    checkpoint: Option<DiffRefreshCheckpoint>,
+}
+
+/// 一次完整 refresh 的可观测产出。
+struct Outcome {
+    graph: Vec<String>,
+    side: Vec<String>,
+    ledgers: Vec<String>,
+    page_a: serde_json::Value,
+    page_b: serde_json::Value,
+    page_c: Option<serde_json::Value>,
+    persisted: bool,
+    checkpoint: Option<DiffRefreshCheckpoint>,
+}
+
+/// 图快照：节点与边逐属性序列化（包含 `origin_file`）。
+fn graph_lines(store: &dyn GraphReadStore) -> Vec<String> {
+    let mut nodes: Vec<Node> = store.iter_nodes().expect("iter_nodes").collect();
+    nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut node_lines = Vec::new();
+    let mut edge_lines = Vec::new();
+    for node in &nodes {
+        node_lines.push(format!(
+            "N|{}|{:?}|{}|{}|{}|{}",
+            node.id,
+            node.node_type,
+            node.path,
+            node.name,
+            serde_json::to_string(&node.meta).expect("node meta"),
+            node.origin_file.as_deref().unwrap_or("<none>"),
+        ));
+        let neighbors = store
+            .get_node_edges(&node.id)
+            .expect("get_node_edges")
+            .expect("node exists");
+        for view in neighbors.outgoing {
+            let edge: &Edge = &view.edge;
+            edge_lines.push(format!(
+                "E|{}->{}|{:?}|{}|{}|{}",
+                edge.from,
+                edge.to,
+                edge.edge_type,
+                edge.field_path.as_deref().unwrap_or(""),
+                serde_json::to_string(&edge.meta).expect("edge meta"),
+                edge.origin_file.as_deref().unwrap_or("<none>"),
+            ));
+        }
+    }
+    edge_lines.sort();
+    node_lines.extend(edge_lines);
+    node_lines
+}
+
+/// file states + scanner 诊断 entry 的规范化表示（两后端同口径）。
+fn side_state_lines(states: &std::collections::HashMap<String, FileState>, entries: &[(String, Vec<u8>)]) -> Vec<String> {
+    let mut paths: Vec<&String> = states.keys().collect();
+    paths.sort();
+    let mut lines: Vec<String> = paths
+        .into_iter()
+        .map(|path| {
+            let state = &states[path];
+            let mut node_ids = state.node_ids.clone();
+            node_ids.sort();
+            format!("S|{}|{}|nodes=[{}]", path, state.file_hash, node_ids.join(","))
+        })
+        .collect();
+    let mut sorted: Vec<&(String, Vec<u8>)> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    lines.extend(
+        sorted
+            .into_iter()
+            .map(|(path, bytes)| format!("D|{}|{}", path, String::from_utf8_lossy(bytes))),
+    );
+    lines
+}
+
+/// 账本记录的规范化表示。
+fn ledger_lines(ledgers: &BTreeMap<String, FileContributionLedger>) -> Vec<String> {
+    let mut lines: Vec<String> = ledgers
+        .values()
+        .map(|ledger| {
+            let mut entities: Vec<String> = ledger
+                .entities
+                .iter()
+                .map(|contribution| {
+                    format!(
+                        "{:?}|{}|{}",
+                        contribution.kind, contribution.node.id, contribution.origin_file
+                    )
+                })
+                .collect();
+            entities.sort();
+            let mut edges: Vec<String> = ledger
+                .edges
+                .iter()
+                .map(|contribution| {
+                    format!(
+                        "{}->{}|{:?}",
+                        contribution.edge.from, contribution.edge.to, contribution.edge.edge_type
+                    )
+                })
+                .collect();
+            edges.sort();
+            format!(
+                "{}|rev={}|entities=[{}]|edges=[{}]",
+                ledger.origin_file,
+                ledger.revision,
+                entities.join(","),
+                edges.join(",")
+            )
+        })
+        .collect();
+    lines.sort();
+    lines
+}
+
+fn page_query_request(page_id: &str) -> RuntimeQueryRequest {
+    RuntimeQueryRequest {
+        command: RuntimeQueryCommand::QueryPageLogic,
+        target: page_id.to_string(),
+        budget: BUDGET.to_string(),
+        human: false,
+        intent: None,
+        page_scope: None,
+        depth: None,
+        check_reload: false,
+    }
+}
+
+/// 递归规范化 JSON（数组按元素文本排序），消除数组顺序差异。
+fn canonicalize_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(items) => {
+            let mut items: Vec<serde_json::Value> = items.iter().map(canonicalize_json).collect();
+            items.sort_by_key(|item| item.to_string());
+            serde_json::Value::Array(items)
+        }
+        serde_json::Value::Object(map) => map
+            .iter()
+            .map(|(key, item)| (key.clone(), canonicalize_json(item)))
+            .collect(),
+        other => other.clone(),
+    }
+}
+
+/// e2e 比较用的稳定语义视图。
+///
+/// 与 m54 编排器测试同口径：移除依赖图迭代顺序的路径搜索段（候选图 remove+re-add
+/// 与 hydrate 图的邻接枚举序不同），其余段与图内容一一对应、可严格比较。
+fn stable_semantic_view(value: &serde_json::Value) -> serde_json::Value {
+    let mut view = canonicalize_json(value);
+    if let Some(details) = view.get_mut("details").and_then(|d| d.as_object_mut()) {
+        details.remove("primary_paths");
+        details.remove("related_context");
+        details.remove("related_context_summary");
+    }
+    if let Some(summary) = view.get_mut("summary").and_then(|s| s.as_object_mut()) {
+        summary.remove("key_primary_paths");
+        summary.remove("related_context_count");
+        summary.remove("top_data_sources");
+        summary.remove("primary_paths_count");
+    }
+    view
+}
+
+// ------------------------------------------------------------------ 一轮 refresh
+
+/// 跑一轮 refresh，收集全部可观测产出。
+fn refresh_once(fixture: &Fixture, events: &str, provider: StubProvider) -> Outcome {
+    let source = FixtureMetaFilesChangeSource::from_json_str(events).expect("fixture source");
+    let mut runtime = fixture.load_runtime();
+    runtime
+        .warm_page_logic_availability(PAGE_A, BUDGET)
+        .expect("warm page_a");
+
+    let mut orchestrator = DiffRefreshOrchestrator::new(
+        fixture.manager.clone(),
+        fixture.session_dir.clone(),
+        fixture.manifest.clone(),
+        Box::new(source),
+        Box::new(provider),
+        runtime,
+    );
+    // 显式走 **synchronous** 持久化：本套用例要验的是「每轮 refresh 之后 durable
+    // 里到底是什么」。LongLived 默认的 deferred 会把单轮脏节点攒着不落库，那样
+    // 「关闭重开读到本轮结果」这条判据就得先跑够阈值，测不出单轮语义。
+    orchestrator.set_one_shot_mode(true);
+    let report = orchestrator.refresh_once().expect("refresh once");
+
+    let page_a = orchestrator
+        .runtime_mut()
+        .query(page_query_request(PAGE_A))
+        .expect("query page_a")
+        .result;
+    let page_b = orchestrator
+        .runtime_mut()
+        .query(page_query_request(PAGE_B))
+        .expect("query page_b")
+        .result;
+    // page_c 只在「新增文件」轮之后存在；查不到页面时按 None 处理，
+    // 两侧（redb / grafeo）必须同时拿到同样的结果。
+    let page_c = orchestrator
+        .runtime_mut()
+        .query(page_query_request(PAGE_C))
+        .ok()
+        .map(|response| response.result);
+
+    let runtime = orchestrator.runtime();
+    let graph = graph_lines(&runtime.graph);
+    let side = side_state_lines(
+        &runtime.graph.load_file_states().expect("states"),
+        &runtime
+            .graph
+            .load_scanner_diagnostic_entries()
+            .expect("entries"),
+    );
+    let ledgers = runtime
+        .graph
+        .ownership_ledgers()
+        .map(ledger_lines)
+        .unwrap_or_default();
+    let checkpoint = runtime.graph.load_diff_refresh_checkpoint().ok().flatten();
+    let persisted = report.persisted;
+
+    Outcome {
+        graph,
+        side,
+        ledgers,
+        page_a,
+        page_b,
+        page_c,
+        persisted,
+        checkpoint,
+    }
+}
+
+/// 把 live runtime 持有的 grafeo 句柄交出来关闭（`install_replacement` 之后的
+/// 关闭责任），之后才能重开同一个文件。redb 无此需求。
+fn close_live(fixture: &Fixture) {
+    if fixture.is_grafeo() {
+        // runtime 已在 `refresh_once` 结束时 drop，grafeo 的 Drop 不落 checkpoint，
+        // 这里显式开一个句柄再 close 一次，确保 WAL 落到 `.grafeo` 里。
+        let store = match fixture.binding.as_ref() {
+            Some(binding) => {
+                GrafeoGraphStore::open_with_ownership(&fixture.db_path, binding).expect("open")
+            }
+            None => GrafeoGraphStore::open(&fixture.db_path).expect("open"),
+        };
+        store.close().expect("close live grafeo");
+    }
+}
+
+// ------------------------------------------------------------------ 事件与内容
+
+/// 修改 `app/page_a.spg` 的事件。
+fn event_open(path: &str, revision: &str) -> String {
+    serde_json::json!({
+        "event_id": format!("active:file-a:{revision}"),
+        "file_id": "file-a",
+        "source_path": path,
+        "previous_source_path": null,
+        "content_type": "super_page",
+        "updated_at_ms": 1000,
+        "deleted": false
+    })
+    .to_string()
+}
+
+fn dirty_page_a_events() -> String {
+    serde_json::json!({
+        "schema_version": 1,
+        "events": [serde_json::from_str::<serde_json::Value>(&event_open("app/page_a.spg", "2")).expect("event")]
+    })
+    .to_string()
+}
+
+fn add_page_c_events() -> String {
+    serde_json::json!({
+        "schema_version": 1,
+        "events": [{
+            "event_id": "active:file-c:1",
+            "file_id": "file-c",
+            "source_path": "app/page_c.spg",
+            "previous_source_path": null,
+            "content_type": "super_page",
+            "updated_at_ms": 2000,
+            "deleted": false
+        }]
+    })
+    .to_string()
+}
+
+fn delete_page_b_events() -> String {
+    serde_json::json!({
+        "schema_version": 1,
+        "events": [{
+            "event_id": "deleted:file-b:2",
+            "file_id": "file-b",
+            "source_path": "app/page_b.spg",
+            "previous_source_path": null,
+            "content_type": "super_page",
+            "updated_at_ms": 3000,
+            "deleted": true
+        }]
+    })
+    .to_string()
+}
+
+fn provider_after_dirty_a() -> StubProvider {
+    StubProvider::new()
+        .register("app/page_a.spg", "2", &spg_variant(PAGE_A_V1, "p2-3-a1"))
+        .register("app/page_b.spg", "1", PAGE_B_V1)
+        .register("data/table1.tbl", "1", TABLE1_V1)
+}
+
+fn provider_after_add_c() -> StubProvider {
+    StubProvider::new()
+        .register("app/page_a.spg", "2", &spg_variant(PAGE_A_V1, "p2-3-a1"))
+        .register("app/page_c.spg", "1", PAGE_C_V1)
+        .register("app/page_b.spg", "1", PAGE_B_V1)
+        .register("data/table1.tbl", "1", TABLE1_V1)
+}
+
+fn provider_after_delete_b() -> StubProvider {
+    StubProvider::new()
+        .register("app/page_a.spg", "2", &spg_variant(PAGE_A_V1, "p2-3-a1"))
+        .register("app/page_c.spg", "1", PAGE_C_V1)
+        .register("data/table1.tbl", "1", TABLE1_V1)
+}
+
+// ------------------------------------------------------------------ 共用断言体
+
+/// 三轮 refresh（改 / 增 / 删）+ 关闭重开 + 再跑一轮 no-op。
+///
+/// 三个后端的差异只体现在 `Fixture::new` 的 `grafeo` 与 `binding` 上，流程本身
+/// 完全一致——这样「普通库」与「ownership 库」的覆盖面不会因为抄两遍而分叉。
+fn diff_refresh_lifecycle(tag: &str, grafeo: bool, binding: Option<ProjectBinding>) -> Result<()> {
+    let grafeo_fixture = Fixture::new(&format!("{tag}-grafeo"), grafeo, binding.clone());
+    let redb_fixture = Fixture::new(&format!("{tag}-redb"), false, binding.clone());
+    grafeo_fixture.seed_checkpoint();
+    redb_fixture.seed_checkpoint();
+
+    // ---- 轮 1：修改 page_a
+    let grafeo_first = refresh_once(&grafeo_fixture, &dirty_page_a_events(), provider_after_dirty_a());
+    let redb_first = refresh_once(&redb_fixture, &dirty_page_a_events(), provider_after_dirty_a());
+
+    assert_eq!(
+        grafeo_first.graph, redb_first.graph,
+        "[{tag}] 轮 1（改）后的图必须与 redb 一致"
+    );
+    assert_eq!(
+        grafeo_first.side, redb_first.side,
+        "[{tag}] 轮 1（改）后的 file states 与 scanner 诊断必须与 redb 一致"
+    );
+    assert_eq!(
+        stable_semantic_view(&grafeo_first.page_a),
+        stable_semantic_view(&redb_first.page_a),
+        "[{tag}] 轮 1 后 page_a 查询结果必须与 redb 一致"
+    );
+    assert_eq!(
+        stable_semantic_view(&grafeo_first.page_b),
+        stable_semantic_view(&redb_first.page_b),
+        "[{tag}] 轮 1 后 page_b 查询结果必须与 redb 一致"
+    );
+    assert!(
+        grafeo_first.persisted,
+        "[{tag}] 同步持久化模式下每轮都必须完成 durable 提交"
+    );
+    assert_eq!(
+        grafeo_first.checkpoint, redb_first.checkpoint,
+        "[{tag}] 轮 1 后的 checkpoint 必须与 redb 一致"
+    );
+    if binding.is_some() {
+        assert_eq!(
+            grafeo_first.ledgers, redb_first.ledgers,
+            "[{tag}] 轮 1 后的来源账本必须与 redb 一致"
+        );
+        assert!(
+            !grafeo_first.ledgers.is_empty(),
+            "[{tag}] ownership 库每轮都必须真的写出账本"
+        );
+    }
+
+    close_live(&grafeo_fixture);
+
+    // ---- 关闭重开：持久事实完整
+    let grafeo_persisted_after_first = grafeo_fixture.persisted();
+    let redb_persisted_after_first = redb_fixture.persisted();
+    assert_eq!(
+        grafeo_persisted_after_first.graph, grafeo_first.graph,
+        "[{tag}] 关闭重开后图必须与本轮 live 图一致"
+    );
+    assert_eq!(
+        grafeo_persisted_after_first.side, grafeo_first.side,
+        "[{tag}] 关闭重开后 file states / 诊断必须还在"
+    );
+    assert_eq!(
+        grafeo_persisted_after_first.checkpoint, grafeo_first.checkpoint,
+        "[{tag}] 关闭重开后 checkpoint 必须还在"
+    );
+    assert_eq!(
+        grafeo_persisted_after_first.graph, redb_persisted_after_first.graph,
+        "[{tag}] 关闭重开后两后端的持久图必须一致"
+    );
+    assert_eq!(
+        grafeo_persisted_after_first.ledgers, redb_persisted_after_first.ledgers,
+        "[{tag}] 关闭重开后两后端的账本必须一致"
+    );
+
+    // ---- 轮 2：新增 page_c
+    let grafeo_second = refresh_once(&grafeo_fixture, &add_page_c_events(), provider_after_add_c());
+    let redb_second = refresh_once(&redb_fixture, &add_page_c_events(), provider_after_add_c());
+    assert_eq!(
+        grafeo_second.graph, redb_second.graph,
+        "[{tag}] 轮 2（增）后的图必须与 redb 一致"
+    );
+    assert!(
+        grafeo_second.graph.iter().any(|line| line.contains(PAGE_C)),
+        "[{tag}] 轮 2 后新增页面应出现在图里"
+    );
+    assert_eq!(
+        stable_semantic_view(&grafeo_second.page_c.clone().expect("page_c queryable")),
+        stable_semantic_view(&redb_second.page_c.clone().expect("page_c queryable")),
+        "[{tag}] 轮 2 后 page_c 查询结果必须与 redb 一致"
+    );
+    close_live(&grafeo_fixture);
+
+    // ---- 轮 3：删除 page_b
+    // 删除事件要求 mirror 侧同步移除文件：由编排器的 mirror 阶段处理。
+    let grafeo_third = refresh_once(
+        &grafeo_fixture,
+        &delete_page_b_events(),
+        provider_after_delete_b(),
+    );
+    let redb_third = refresh_once(
+        &redb_fixture,
+        &delete_page_b_events(),
+        provider_after_delete_b(),
+    );
+    assert_eq!(
+        grafeo_third.graph, redb_third.graph,
+        "[{tag}] 轮 3（删）后的图必须与 redb 一致"
+    );
+    assert!(
+        !grafeo_third
+            .graph
+            .iter()
+            .any(|line| line.starts_with(&format!("N|{PAGE_B}|"))),
+        "[{tag}] 轮 3 后已删除页面不应再出现在图里"
+    );
+    close_live(&grafeo_fixture);
+
+    // ---- 关闭重开：三份持久事实仍在，且与 redb 一致
+    let grafeo_persisted = grafeo_fixture.persisted();
+    let redb_persisted = redb_fixture.persisted();
+    assert_eq!(
+        grafeo_persisted.graph, redb_persisted.graph,
+        "[{tag}] 三轮后重开的图必须与 redb 一致"
+    );
+    assert_eq!(
+        grafeo_persisted.side, redb_persisted.side,
+        "[{tag}] 三轮后重开的 file states / 诊断必须与 redb 一致"
+    );
+    if binding.is_some() {
+        assert_eq!(
+            grafeo_persisted.ledgers, redb_persisted.ledgers,
+            "[{tag}] 三轮后重开的账本必须与 redb 一致"
+        );
+        assert!(
+            !grafeo_persisted
+                .ledgers
+                .iter()
+                .any(|line| line.starts_with("app/page_b.spg|")),
+            "[{tag}] 已删除文件的账本记录必须一并消失"
+        );
+    }
+
+    // ---- 再跑一轮：无事件 ⇒ 不得改动任何事实
+    let before = grafeo_persisted.graph.clone();
+    let before_side = grafeo_persisted.side.clone();
+    let grafeo_idle = refresh_once(&grafeo_fixture, &empty_events(), provider_after_delete_b());
+    assert_eq!(
+        grafeo_idle.graph, before,
+        "[{tag}] 空 ChangeSet 轮不得改动图"
+    );
+    assert_eq!(
+        grafeo_idle.side, before_side,
+        "[{tag}] 空 ChangeSet 轮不得改动侧状态"
+    );
+
+    Ok(())
+}
+
+fn empty_events() -> String {
+    serde_json::json!({"schema_version": 1, "events": []}).to_string()
+}
+
+// ------------------------------------------------------------------ 用例
+
+/// 普通 `.grafeo` 库：修改 / 新增 / 删除三轮 refresh 全链路跑通，
+/// 每轮结果与 redb 一致，关闭重开后状态完整，空 ChangeSet 轮不改动任何事实。
+#[test]
+fn grafeo_plain_diff_refresh_matches_redb_across_three_rounds() {
+    diff_refresh_lifecycle("plain", true, None).expect("plain grafeo diff refresh");
+}
+
+/// 带 `ProjectBinding` 的 ownership `.grafeo` 库：同上，且每轮都校验来源账本
+/// 真的落盘、与 redb 一致、已删除文件的账本记录一并消失。
+#[test]
+fn grafeo_ownership_diff_refresh_matches_redb_across_three_rounds() {
+    let binding = ProjectBinding::new("m59-p2-3-ownership").expect("binding");
+    diff_refresh_lifecycle("ownership", true, Some(binding)).expect("ownership grafeo diff refresh");
+}
+
+/// P2-1/P2-2 的绑定闸在 diff-refresh 通路上同样生效：runtime 用错绑定加载
+/// 已绑定的 `.grafeo` 库必须被拒，未绑定入口同理。
+///
+/// 「通路打通」不能顺手把拒载闸也拆了——这条用例就是那把锁。
+#[test]
+fn grafeo_ownership_runtime_still_rejects_wrong_or_missing_binding() {
+    let binding = ProjectBinding::new("m59-p2-3-gate").expect("binding");
+    let fixture = Fixture::new("gate", true, Some(binding.clone()));
+    let mirror = fixture.mirror();
+
+    let intruder = ProjectBinding::new("another-project").expect("binding");
+    let mismatch = GraphRuntime::load_with_project_dir_and_mode_for_project(
+        &fixture.db_path,
+        Some(&mirror),
+        RuntimeMode::LongLived,
+        &intruder,
+    )
+    .err()
+    .expect("错绑定不得加载 ownership 图库");
+    assert!(
+        format!("{mismatch:#}").contains("GRAPH_PROJECT_BINDING_MISMATCH"),
+        "期望绑定不匹配，实际：{mismatch:#}"
+    );
+
+    let unbound = GraphRuntime::load_with_project_dir_and_mode(
+        &fixture.db_path,
+        Some(&mirror),
+        RuntimeMode::LongLived,
+    )
+    .err()
+    .expect("未绑定入口不得加载 ownership 图库");
+    assert!(
+        format!("{unbound:#}").contains("GRAPH_PROJECT_BINDING_REQUIRED"),
+        "期望未绑定拒载，实际：{unbound:#}"
+    );
+
+    // 正确绑定必须能加载（这条是闸门的另一半：不能把所有入口都拒掉）。
+    let loaded = GraphRuntime::load_with_project_dir_and_mode_for_project(
+        &fixture.db_path,
+        Some(&mirror),
+        RuntimeMode::LongLived,
+        &binding,
+    )
+    .expect("正确绑定必须能加载");
+    assert!(
+        loaded.graph.ownership_ledgers().is_some(),
+        "绑定加载后的 runtime 必须能读出账本（原来 grafeo 恒为 None）"
+    );
+}

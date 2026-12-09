@@ -152,6 +152,22 @@ pub struct PreparedRuntimeReadModel {
     pub page_dep_index_coverage: crate::query::PageDependencyIndexCoverage,
 }
 
+/// `RuntimeGraphBackend::Closed` 撞上读路径时的稳定错误文本。
+///
+/// 这是**不该发生**的状态：句柄只在 `install_replacement` 里被取走，并在同一
+/// 次调用内被新后端填回。真撞上说明有一条路径在 install 中途读了图（比如某个
+/// 回调重入了 runtime），所以报错而不是静默返回空图——静默会把它伪装成
+/// 「库是空的」，那是最难查的那类症状。
+const CLOSED_BACKEND_MESSAGE: &str =
+    "GRAPH_BACKEND_CLOSED: graph backend handle was taken for replacement and has not been reinstalled";
+
+/// 构造上面的错误（`GraphStore` 读路径的 `GraphStoreError` 出口）。
+fn closed_backend_error() -> crate::graph_store::GraphStoreError {
+    crate::graph_store::GraphStoreError::ReadFailed {
+        reason: CLOSED_BACKEND_MESSAGE.to_string(),
+    }
+}
+
 /// M59-3 C3：runtime 持有的图后端。
 ///
 /// redb 是默认实现；`.grafeo` 扩展名选择 Grafeo 实验性读侧后端。
@@ -165,6 +181,15 @@ pub enum RuntimeGraphBackend {
     /// Grafeo 后端（`grafeo-store` feature，M59-3）。
     #[cfg(feature = "grafeo-store")]
     Grafeo(crate::graph_grafeo::GrafeoGraphStore),
+    /// 句柄已被取走、尚待安装新后端的瞬态（M59 S2 P2-3）。
+    ///
+    /// 只出现在 `install_replacement` 内部的两行之间：旧 grafeo 句柄必须
+    /// **先 close 再赋新**（close 要落 checkpoint 并释放独占文件锁），而
+    /// `std::mem::replace` 需要一个同类型的替身。选一个显式变体而不是
+    /// `Option<..>`：`Option` 会让所有读路径（查询、指纹、诊断）都多一层
+    /// `unwrap` 或静默降级，而这里的不变式是「出了 install 就绝不为 Closed」。
+    /// 任何读路径撞上它都是真错误，按下述方式响亮失败。
+    Closed,
 }
 
 impl RuntimeGraphBackend {
@@ -174,6 +199,8 @@ impl RuntimeGraphBackend {
             Self::Redb(graph) => graph.hydrate_diagnostics().clone(),
             #[cfg(feature = "grafeo-store")]
             Self::Grafeo(_) => crate::diagnostics::HydrateDiagnostics::default(),
+            // 瞬态变体：hydrate 统计来自打开时刻，Closed 时没有可报的内容。
+            Self::Closed => crate::diagnostics::HydrateDiagnostics::default(),
         }
     }
 
@@ -186,17 +213,28 @@ impl RuntimeGraphBackend {
             Self::Grafeo(store) => store
                 .load_scanner_diagnostic_entries()
                 .map_err(|error| anyhow::anyhow!("grafeo scanner 诊断读取失败：{error}")),
+            Self::Closed => anyhow::bail!("{}", CLOSED_BACKEND_MESSAGE),
         }
     }
 
-    /// 已启用的来源账本；grafeo 后端尚未接线 ownership（M59-2 未完成），恒为 None。
+    /// 已启用的来源账本；未启用 ownership 的库返回 `None`。
+    ///
+    /// M59 S2 P2-3 之前 grafeo 分支恒为 `None`（「grafeo 尚未接线 ownership」），
+    /// 那是 P2-1/P2-2 只做落盘层与扫描侧的直接后果。现在扫描能写出绑定 `.grafeo`
+    /// 库，runtime 若继续恒返回 `None`，加载期算出的来源冲突就会永远是空集——
+    /// 库里有冲突账本、status 却说没有。改走 `OwnershipStore` 契约后两后端同口径：
+    /// 有账本给账本，没有给 `None`（**不是空账本**，两者的区别是「未启用
+    /// ownership」与「启用了但还没扫到任何文件」）。
     pub fn ownership_ledgers(
         &self,
     ) -> Option<&std::collections::BTreeMap<String, crate::ownership::FileContributionLedger>> {
         match self {
             Self::Redb(graph) => graph.ownership_ledgers(),
             #[cfg(feature = "grafeo-store")]
-            Self::Grafeo(_) => None,
+            Self::Grafeo(store) => {
+                crate::graph_store::OwnershipStore::ownership_ledgers(store)
+            }
+            Self::Closed => None,
         }
     }
 
@@ -211,6 +249,7 @@ impl RuntimeGraphBackend {
             Self::Grafeo(store) => store
                 .load_diff_refresh_checkpoint()
                 .map_err(|error| anyhow::anyhow!("grafeo checkpoint 读取失败：{error}")),
+            Self::Closed => anyhow::bail!("{}", CLOSED_BACKEND_MESSAGE),
         }
     }
 
@@ -225,6 +264,7 @@ impl RuntimeGraphBackend {
                 )
                 .map_err(|error| anyhow::anyhow!("grafeo file_state 读取失败：{error}"))
             }
+            Self::Closed => anyhow::bail!("{}", CLOSED_BACKEND_MESSAGE),
         }
     }
 
@@ -248,18 +288,77 @@ impl RuntimeGraphBackend {
             }
             #[cfg(feature = "grafeo-store")]
             Self::Grafeo(store) => store.query_gql_read_only(query, max_rows),
+            Self::Closed => {
+                let _ = (query, max_rows);
+                Err(crate::graph_store::GqlError::new(
+                    "GQL_BACKEND_UNSUPPORTED",
+                    CLOSED_BACKEND_MESSAGE,
+                ))
+            }
         }
     }
 
-    /// redb 具体化句柄：`PersistFn` 签名是 `&mut GraphDB`，diff-refresh 持久化
-    /// 在 grafeo 后端上显式失败，不把写入静默导到另一套格式。
+    /// 提交契约上的可变借用：diff-refresh 持久化（尤其是 deferred 路径写活图）
+    /// 只依赖 `PersistCommitStore`，两个后端同口径（M59 S2 P2-3）。
+    ///
+    /// 这是 deferred 路径唯一需要的可变能力——它不读具体类型、也不关心后端
+    /// 是哪个。把这个方法留在 `runtime` 侧而不是往 orchestrator 里塞
+    /// `match backend`：编排器不该知道后端种类。
+    pub fn commit_store_mut(&mut self) -> Result<&mut dyn crate::graph_store::PersistCommitStore> {
+        match self {
+            Self::Redb(graph) => Ok(graph),
+            #[cfg(feature = "grafeo-store")]
+            Self::Grafeo(store) => Ok(store),
+            Self::Closed => anyhow::bail!("{}", CLOSED_BACKEND_MESSAGE),
+        }
+    }
+
+    /// redb 具体化句柄。
+    ///
+    /// M59 S2 P2-3 之后 diff-refresh 不再需要它（改走
+    /// [`Self::commit_store_mut`]）；保留给确实要 redb 型别的调用方，非 redb
+    /// 后端（含 grafeo）在这里显式失败，不把写入静默导到另一套格式。
     pub fn graph_db_mut(&mut self) -> Result<&mut GraphDB> {
         match self {
             Self::Redb(graph) => Ok(graph),
             #[cfg(feature = "grafeo-store")]
             Self::Grafeo(_) => {
-                anyhow::bail!("GRAPH_BACKEND_UNSUPPORTED: diff-refresh 持久化尚未支持 grafeo 后端")
+                anyhow::bail!("GRAPH_BACKEND_UNSUPPORTED: 该路径需要 redb 具体化句柄，当前图库是 grafeo 后端")
             }
+            Self::Closed => anyhow::bail!("{}", CLOSED_BACKEND_MESSAGE),
+        }
+    }
+}
+
+impl crate::graph_store::IndexedGraph {
+    /// 把候选图装成运行时后端句柄（M59 S2 P2-3）。
+    ///
+    /// 纯所有权移交，不做任何打开/校验：候选图是 `prepare` 阶段按目标库的
+    /// 绑定与 ownership 状态打开的（P2-1/P2-2 的拒载闸在那里已经生效过），
+    /// install 再开一次只会重复一道锁竞争，且同进程内 grafeo 第二个句柄会撞锁。
+    pub fn into_runtime_backend(self) -> RuntimeGraphBackend {
+        match self {
+            Self::Redb(graph) => RuntimeGraphBackend::Redb(graph),
+            #[cfg(feature = "grafeo-store")]
+            Self::Grafeo(store) => RuntimeGraphBackend::Grafeo(store),
+        }
+    }
+}
+
+impl RuntimeGraphBackend {
+    /// 关闭当前持有的图后端句柄，把关闭失败降级成一条固定诊断。
+    ///
+    /// 为什么落在这里而不是 `Drop`：grafeo 的 `close()` 落 checkpoint 并释放
+    /// 文件锁，`Drop` 里既没法报告失败、也没法把失败挂进 `load_diagnostics`。
+    /// 只在已知的替换点显式调用，责任边界清楚。
+    ///
+    /// redb 分支直接放行：redb 的写入在事务提交时已落盘，没有常驻文件锁，
+    /// 也没有需要 checkpoint 的 WAL。
+    fn take_and_close(self) -> Result<(), String> {
+        match self {
+            Self::Redb(_) | Self::Closed => Ok(()),
+            #[cfg(feature = "grafeo-store")]
+            Self::Grafeo(store) => store.close().map_err(|error| format!("{error}")),
         }
     }
 }
@@ -273,6 +372,7 @@ impl crate::graph_store::GraphReadStore for RuntimeGraphBackend {
             Self::Redb(graph) => crate::graph_store::GraphReadStore::get_node(graph, node_id),
             #[cfg(feature = "grafeo-store")]
             Self::Grafeo(store) => crate::graph_store::GraphReadStore::get_node(store, node_id),
+            Self::Closed => Err(closed_backend_error()),
         }
     }
 
@@ -286,6 +386,7 @@ impl crate::graph_store::GraphReadStore for RuntimeGraphBackend {
             Self::Grafeo(store) => {
                 crate::graph_store::GraphReadStore::get_node_edges(store, node_id)
             }
+            Self::Closed => Err(closed_backend_error()),
         }
     }
 
@@ -294,6 +395,7 @@ impl crate::graph_store::GraphReadStore for RuntimeGraphBackend {
             Self::Redb(graph) => crate::graph_store::GraphReadStore::node_count(graph),
             #[cfg(feature = "grafeo-store")]
             Self::Grafeo(store) => crate::graph_store::GraphReadStore::node_count(store),
+            Self::Closed => Err(closed_backend_error()),
         }
     }
 
@@ -302,6 +404,7 @@ impl crate::graph_store::GraphReadStore for RuntimeGraphBackend {
             Self::Redb(graph) => crate::graph_store::GraphReadStore::edge_count(graph),
             #[cfg(feature = "grafeo-store")]
             Self::Grafeo(store) => crate::graph_store::GraphReadStore::edge_count(store),
+            Self::Closed => Err(closed_backend_error()),
         }
     }
 
@@ -313,6 +416,7 @@ impl crate::graph_store::GraphReadStore for RuntimeGraphBackend {
             Self::Redb(graph) => crate::graph_store::GraphReadStore::iter_nodes(graph),
             #[cfg(feature = "grafeo-store")]
             Self::Grafeo(store) => crate::graph_store::GraphReadStore::iter_nodes(store),
+            Self::Closed => Err(closed_backend_error()),
         }
     }
 }
@@ -694,23 +798,46 @@ impl GraphRuntime {
         )
     }
 
-    /// M59-3 C3：打开 `.grafeo` 图库作为 runtime 读侧后端。
+    /// 打开 `.grafeo` 图库作为 runtime 读侧后端。
     ///
     /// 用 `open()`（非 `open_read_only`）：写者未干净退出时留下的 WAL
     /// 需要带写会话才能回放，只读打开会直接失败；独占文件锁与 redb 侧
     /// `acquire_graph_db_lock` 的串行化口径一致（runtime 与 --build-graph
     /// 写者同样互斥）。
+    ///
+    /// M59 S2 P2-3：带项目绑定时改走 `open_with_ownership`。这不是「顺手也支持
+    /// 一下」——ownership 库（带 4 个 marker）在未绑定入口会被
+    /// `reject_unbound_open_of_owned_database` 直接拒载，所以 P2-2 之后扫描侧
+    /// 能写出绑定 `.grafeo` 库、runtime 却读不回来，两头对不上。改走绑定入口后：
+    /// - marker 与绑定逐条校验（错绑定 → `GRAPH_PROJECT_BINDING_MISMATCH`）；
+    /// - 句柄上装好来源账本 ⇒ `ownership_ledgers()` 不再恒 `None`，
+    ///   加载期的来源冲突诊断能正常透出（`refresh_ownership_conflicts`）。
+    ///
+    /// 用 `open_with_ownership` 而不是 `open_read_only_with_ownership`：与上面
+    /// 同一条理由（WAL 回放需要写会话）。它是**只读语义的读侧句柄**——runtime
+    /// 不往图上写，写靠 diff-refresh 的候选图。
     #[cfg(feature = "grafeo-store")]
-    fn open_grafeo_graph_backend(path: &Path) -> Result<RuntimeGraphBackend> {
-        Ok(RuntimeGraphBackend::Grafeo(
-            crate::graph_grafeo::GrafeoGraphStore::open(path)
+    fn open_grafeo_graph_backend(
+        path: &Path,
+        project_binding: Option<&ProjectBinding>,
+    ) -> Result<RuntimeGraphBackend> {
+        let store = match project_binding {
+            Some(binding) => crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(
+                path, binding,
+            )
+            .map_err(|error| anyhow::anyhow!("打开 grafeo ownership 图库失败：{error}"))?,
+            None => crate::graph_grafeo::GrafeoGraphStore::open(path)
                 .map_err(|error| anyhow::anyhow!("打开 grafeo 图库失败：{error}"))?,
-        ))
+        };
+        Ok(RuntimeGraphBackend::Grafeo(store))
     }
 
     /// grafeo 后端未编入本构建时同样显式失败，而不是让 redb 去开 grafeo 文件报格式错。
     #[cfg(not(feature = "grafeo-store"))]
-    fn open_grafeo_graph_backend(_path: &Path) -> Result<RuntimeGraphBackend> {
+    fn open_grafeo_graph_backend(
+        _path: &Path,
+        _project_binding: Option<&ProjectBinding>,
+    ) -> Result<RuntimeGraphBackend> {
         anyhow::bail!("GRAPH_BACKEND_UNSUPPORTED: 本构建未启用 grafeo-store，无法打开 .grafeo 图库")
     }
 
@@ -731,11 +858,9 @@ impl GraphRuntime {
         // ownership 语义（M59-2 未完成），与扫描入口同口径显式 bail——静默忽略
         // binding 会产生「看着像带项目绑定、实际没有」的 runtime。
         let graph = if crate::graph_store::is_grafeo_db_path(&path) {
-            anyhow::ensure!(
-                project_binding.is_none(),
-                "GRAPH_BACKEND_UNSUPPORTED: grafeo 后端尚未接线 ownership（M59-2 未完成）"
-            );
-            Self::open_grafeo_graph_backend(&path)?
+            // M59 S2 P2-3：绑定库按绑定入口打开（见 `open_grafeo_graph_backend`
+            // 的注释）；绑定由扫描侧写入，runtime 必须能把它读回来。
+            Self::open_grafeo_graph_backend(&path, project_binding)?
         } else {
             RuntimeGraphBackend::Redb(match project_binding {
                 Some(binding) => GraphDB::open_readonly_with_ownership(&path, binding)
@@ -960,9 +1085,15 @@ impl GraphRuntime {
     /// 增量更新 dense graph、availability facts、PageDependencyIndex；
     /// 新增/删除节点时统一回退 full rebuild。
     /// 受影响页面取旧、新索引计算结果的并集；warm cache 只复制未受影响页面。
+    ///
+    /// M59 S2 P2-3：`candidate` 从 `&GraphDB` 收成只读契约 `&dyn GraphReadStore`。
+    /// 三个派生索引（dense snapshot / availability facts / PageDependencyIndex）
+    /// 本来就直接在 `&dyn GraphReadStore` 上增量更新，这里只是把更外层的签名对齐
+    /// ——收窄到只读是**语义上更严格**的约束（准备阶段不得改候选图），也让
+    /// `.grafeo` 候选图不必先被降级成别的形态才能进来。
     pub fn prepare_replacement(
         &self,
-        candidate: &GraphDB,
+        candidate: &dyn crate::graph_store::GraphReadStore,
         dirty_ids: &[String],
     ) -> Result<PreparedRuntimeReadModel> {
         let Some(current_model) = self.read_model.as_ref() else {
@@ -1120,8 +1251,30 @@ impl GraphRuntime {
     /// M58.3 PR2：本方法不刷新 scanner 诊断缓存——deferred 模式下 install 时
     /// durable 库尚未写入本轮诊断 entries，缓存口径由编排器在 install/persist
     /// 之后经 `replace_scanner_diagnostics` 统一刷新（durable + pending overlay）。
-    pub fn install_replacement(&mut self, candidate: GraphDB, prepared: PreparedRuntimeReadModel) {
-        self.graph = RuntimeGraphBackend::Redb(candidate);
+    ///
+    /// M59 S2 P2-3：入参从 `GraphDB` 提成后端无关的
+    /// [`crate::graph_store::IndexedGraph`]，`.grafeo` 候选图因此能直接被装成
+    /// 运行时后端。
+    ///
+    /// **Grafeo 句柄的关闭责任放在这里**，理由与做法：
+    /// - 被替换掉的旧句柄若是 grafeo，必须**在覆盖 `self.graph` 之前**显式
+    ///   `close()`，否则 `drop` 之后文件锁与 WAL 的归属就说不清了。这个 runtime
+    ///   是 grafeo 库的独占持有者（`open()` 要写会话回放 WAL），同进程里再开一个
+    ///   句柄指向同一文件会撞锁。
+    /// - 关闭失败只能降级成诊断而不返回 Err：本方法的契约是「只 move 已准备
+    ///   对象」，一旦引入可失败的提交动作，`persist` 已成功的调用方就会处在
+    ///   「durable 是新图、运行时还是旧图」的半途状态。改用一条固定的
+    ///   `GRAPH_BACKEND_CLOSE_FAILED` warning 挂在 `load_diagnostics` 上——状态
+    ///   可见、不静默，但不改变 install 的语义。
+    pub fn install_replacement(
+        &mut self,
+        candidate: crate::graph_store::IndexedGraph,
+        prepared: PreparedRuntimeReadModel,
+    ) {
+        // 旧句柄先关：grafeo 的 close 落 checkpoint + 释放文件锁，二者都必须在
+        // 新句柄接手同一路径之前完成。redb 的 close 是 no-op（无常驻锁）。
+        self.close_current_graph_backend();
+        self.graph = candidate.into_runtime_backend();
         self.loaded_at = SystemTime::now();
         let (graph_file_mtime, graph_file_size) = std::fs::metadata(&self.graph_db_path)
             .map(|m| (m.modified().ok(), m.len()))
@@ -1142,6 +1295,57 @@ impl GraphRuntime {
         self.read_model_build_ms = prepared.read_model_build_ms;
         self.reload_count += 1;
         self.last_reload_error = None;
+    }
+
+    /// 释放图后端句柄的**独占文件锁**，把 runtime 切成「句柄已交还」状态。
+    ///
+    /// M59 S2 P2-3 为什么需要这一步：grafeo 对单文件库取的是**排他文件锁**
+    /// （`try_lock_exclusive`，见 grafeo-storage `GrafeoFileManager::open`），
+    /// 只要本进程的句柄还在，别的句柄——**包括同进程内**那个指向同一路径的
+    /// 候选句柄——就打不开。而 diff-refresh 的 `prepare` 恰恰要在同一个文件上
+    /// 开一个可写候选图。
+    ///
+    /// 于是 grafeo 后端的 refresh 轮必须先放下读侧句柄（`close()` 落 checkpoint
+    /// 并解锁），让 `prepare` / `persist` / `install_replacement` 走完，新句柄
+    /// 由 install 装回来。这与 redb 无关：redb 的锁是 `acquire_graph_db_lock`
+    /// 那种「短持有」的写锁，runtime 的只读句柄不占它。
+    ///
+    /// 返回 Err 只表示**关闭本身**失败（checkpoint 未落），不影响调用方继续——
+    /// 见 `diff_refresh` 编排器里的降级处理。
+    pub fn release_graph_lock(&mut self) -> Result<()> {
+        match &self.graph {
+            RuntimeGraphBackend::Redb(_) => Ok(()),
+            #[cfg(feature = "grafeo-store")]
+            RuntimeGraphBackend::Grafeo(_) => {
+                self.close_current_graph_backend();
+                Ok(())
+            }
+            // 已经释放过：幂等，不重复关闭。
+            RuntimeGraphBackend::Closed => Ok(()),
+        }
+    }
+
+    /// 关闭当前图后端句柄，把关闭失败降级为 `GRAPH_BACKEND_CLOSE_FAILED` 诊断。
+    ///
+    /// 只在句柄**即将被替换**时调用（`install_replacement`）。理由与取舍见那里的
+    /// 文档注释：grafeo 的 `close()` 要落 checkpoint 并释放独占文件锁，这一步
+    /// 失败不应把「durable 已提交、runtime 还是旧图」的调用方拖进 Err 半途。
+    fn close_current_graph_backend(&mut self) {
+        let closed = std::mem::replace(&mut self.graph, RuntimeGraphBackend::Closed);
+        if let Err(message) = closed.take_and_close() {
+            self.load_diagnostics.retain(|diag| {
+                diag.code != crate::diagnostics::CODE_GRAPH_BACKEND_CLOSE_FAILED
+            });
+            self.load_diagnostics
+                .push(crate::diagnostics::envelope_diagnostic(
+                    crate::diagnostics::CODE_GRAPH_BACKEND_CLOSE_FAILED,
+                    1,
+                    crate::output::schema::Location::default(),
+                    format!(
+                        "Graph backend handle was not closed cleanly before replacement; checkpoint or file lock may still be pending: {message}"
+                    ),
+                ));
+        }
     }
 
     /// M58.3 PR2：整体替换 `load_diagnostics` 中的 scanner 诊断段（SCANNER_* code）。
@@ -1710,6 +1914,11 @@ impl GraphRuntime {
         // 次序在物理上不成立——新句柄打不开被本进程锁住的文件，改成「先关旧
         // 再开新」又破坏失败后旧 runtime 继续服务的语义。显式 bail 比让
         // GrafeoDB 报锁错误更可读；进程内要拿新图请新建 runtime。
+        //
+        // M59 S2 P2-3 不改变这条边界：`.grafeo` 上的图更新走 diff-refresh 的
+        // `install_replacement`（它在同一进程内把**候选句柄**装成活图，不重新
+        // 打开同一路径），而不是 `reload`。二者不是同一件事——reload 重开磁盘
+        // 文件，install 移交内存句柄；前者在 grafeo 上物理不成立，后者成立。
         if crate::graph_store::is_grafeo_db_path(&self.graph_db_path) {
             anyhow::bail!(
                 "GRAPH_BACKEND_UNSUPPORTED: runtime reload 尚未支持 grafeo 后端\

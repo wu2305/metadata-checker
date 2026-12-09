@@ -19,6 +19,19 @@ static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const TOTAL_NODES: usize = 1200;
 
+/// 取 redb persist 报告里的 v2 shadow 状态。
+///
+/// M59 S2 P2-3 之后 `v2_shadow_state` 收在 `backend_facts` 里：redb 提交必然
+/// 提供该口径（`Some`），grafeo 提交则为 `None`。本文件只跑 redb，缺失即说明
+/// 报告生成漏了 facts，按硬失败处理而不是退化成「随便取个默认值」。
+fn v2_state_of(report: &metadata_checker::graph_store::PersistReport) -> V2ShadowState {
+    report
+        .backend_facts
+        .as_ref()
+        .expect("redb persist must report backend facts")
+        .v2_shadow_state
+}
+
 fn test_root(name: &str) -> PathBuf {
     let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
     let path = std::env::temp_dir().join(format!(
@@ -142,14 +155,14 @@ fn m56_v2_stale_rebuild_small_dirty_does_not_rebuild() {
 
     let (mut graph, commit) = prepare_delta_commit(&db_path, &baseline_db, &node_ids, 10);
     let report = graph.persist_commit(&commit).expect("first delta");
-    assert_eq!(report.v2_shadow_state, V2ShadowState::Stale);
+    assert_eq!(v2_state_of(&report), V2ShadowState::Stale);
     assert_eq!(read_v2_stale_dirty_nodes(&db_path).expect("counter"), 10);
 
     // 不 restore（restore 会把 Stale 计数清零），在当前 db 上继续累计
     let graph = GraphDB::open(&db_path).expect("open graph for second delta");
     let (mut graph, commit) = mutate_and_build_commit(graph, &node_ids[..10]);
     let report = graph.persist_commit(&commit).expect("second delta");
-    assert_eq!(report.v2_shadow_state, V2ShadowState::Stale);
+    assert_eq!(v2_state_of(&report), V2ShadowState::Stale);
     assert_eq!(
         read_v2_stale_dirty_nodes(&db_path).expect("counter"),
         20,
@@ -176,7 +189,7 @@ fn m56_v2_stale_rebuild_threshold_triggers_rebuild_and_current() {
     // 先累计 30（低于 1024）
     let (mut graph, commit) = prepare_delta_commit(&db_path, &baseline_db, &node_ids, 30);
     let report = graph.persist_commit(&commit).expect("small delta");
-    assert_eq!(report.v2_shadow_state, V2ShadowState::Stale);
+    assert_eq!(v2_state_of(&report), V2ShadowState::Stale);
 
     // 再 dirty 1100：累计 1130 >= 1024 → 触发重建
     // 注意不 restore：baseline restore 会把 Stale 状态/计数重置，
@@ -186,7 +199,7 @@ fn m56_v2_stale_rebuild_threshold_triggers_rebuild_and_current() {
     let report = graph.persist_commit(&commit).expect("threshold delta");
 
     assert_eq!(
-        report.v2_shadow_state,
+        v2_state_of(&report),
         V2ShadowState::Current,
         "accumulated stale over threshold must rebuild v2"
     );

@@ -1673,34 +1673,80 @@ impl ProjectIndexer {
         Self::prepare_internal(project_dir, db_path, Some(project_binding))
     }
 
+    /// 打开候选图句柄（不写盘，只建内存态）。
+    ///
+    /// 与 [`Self::scan_with_diagnostics_internal`] 的后端分流同一套判据，
+    /// 差别只在返回类型：扫描侧拿 `ScanBackend`（枚举里带 `&mut dyn` 推导），
+    /// 候选侧拿 `IndexedGraph`（要被编排器借出、提交、再移交进 runtime）。
+    fn open_candidate_graph(
+        db_path: &Path,
+        project_binding: Option<&ProjectBinding>,
+    ) -> Result<crate::graph_store::IndexedGraph> {
+        if crate::graph_store::is_grafeo_db_path(db_path) {
+            #[cfg(feature = "grafeo-store")]
+            {
+                let store = match project_binding {
+                    Some(binding) => {
+                        crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(db_path, binding)
+                            .map_err(|err| anyhow!("打开 grafeo ownership 候选图失败：{err}"))?
+                    }
+                    None => crate::graph_grafeo::GrafeoGraphStore::open(db_path)
+                        .map_err(|err| anyhow!("打开 grafeo 候选图失败：{err}"))?,
+                };
+                return Ok(crate::graph_store::IndexedGraph::Grafeo(store));
+            }
+            #[cfg(not(feature = "grafeo-store"))]
+            anyhow::bail!(
+                "GRAPH_BACKEND_UNSUPPORTED: 本构建未启用 grafeo-store，无法打开 .grafeo 图库"
+            );
+        }
+        let graph = match project_binding {
+            Some(binding) => GraphDB::open_with_ownership(db_path, binding)?,
+            None => GraphDB::open(db_path)?,
+        };
+        Ok(crate::graph_store::IndexedGraph::Redb(graph))
+    }
+
+    /// 候选图上的扫描后端（redb 走 `GraphDB`，grafeo 走直写 store）。
+    ///
+    /// 返回值是 trait object：`prepare_internal` 的 apply 段只做图写入与邻接
+    /// 读取（`apply_incremental_changes_in_catalog` / `collect_incident_edges` /
+    /// `orphan_param_ids` / `rebuild_graph_from_ledgers`），再加上待提交账
+    /// （`pending_dirty_nodes` / `pending_removed_nodes`），全部落在
+    /// [`IndexScanStore`] 上——这正是它与 `ScanBackend` 共用的那条契约。
+    fn candidate_scan_store(
+        graph: &mut crate::graph_store::IndexedGraph,
+    ) -> &mut dyn IndexScanStore {
+        match graph {
+            crate::graph_store::IndexedGraph::Redb(db) => db,
+            #[cfg(feature = "grafeo-store")]
+            crate::graph_store::IndexedGraph::Grafeo(store) => store,
+        }
+    }
+
     fn prepare_internal(
         project_dir: &Path,
         db_path: &Path,
         project_binding: Option<&ProjectBinding>,
     ) -> Result<PreparedIndexUpdate> {
-        // M59-3 C2：diff-refresh 候选 prepare 还没接线 grafeo（PreparedIndexUpdate
-        // 内嵌 GraphDB 候选图，属 diff-refresh 通路范围，不是 C2）。
-        // 显式拒绝比让 redb 打开一个 grafeo 文件报格式错更清楚。
+        // M59 S2 P2-3：候选图按扩展名分流到两个后端，与扫描入口
+        // （`scan_with_diagnostics_internal`）同一套 (绑定, ownership) 判定，
+        // 因此 P2-1/P2-2 的两道闸在这里自动生效：
+        // - 带绑定：走 `open_with_ownership`，它校验 marker 与绑定并在句柄上
+        //   装好账本；错绑定报 `GRAPH_PROJECT_BINDING_MISMATCH`；
+        // - 无绑定：走未绑定 `open`，其未绑定拒载闸挡住已绑定库；
+        // - `(None, true)` 不会出现：`prepare_internal` 的 ownership 开关就取自
+        //   「有没有绑定」，与扫描入口的 `ownership_enabled` 同源。
         //
-        // M59 S2 P2-2 **刻意保留**这道拦截：本包只打通 `scan_for_project` 的
-        // ownership 扫描路径。prepare 返回的 `PreparedIndexUpdate` 里嵌的是
-        // redb 的 `GraphDB`，diff-refresh 编排器随后还要在它身上做 checkpoint
-        // 合并与 `persist`；把 grafeo 硬塞进去只能靠「先把账本读出来、再在
-        // redb 候选图上重建」这类假接线，产出一份不属于任何后端的候选图。
-        // 真正的候选 prepare 接线（含 checkpoint 语义）是 P2-3 的范围，
-        // 在此之前继续 fail-closed，`prepare_on_grafeo_path_fails_closed`
-        // 必须保持通过。
-        if crate::graph_store::is_grafeo_db_path(db_path) {
-            anyhow::bail!(
-                "GRAPH_BACKEND_UNSUPPORTED: 候选 prepare（diff-refresh）尚未支持 grafeo 后端"
-            );
-        }
+        // 例外一条：grafeo 侧 `(Some(binding), false)` 不存在（绑定即启用账本），
+        // 这条组合只在 redb 上出现。上一版在这里对 `.grafeo` 整条 fail-closed，
+        // 理由是候选图类型里嵌着 `GraphDB`；P2-3 把候选图提成 `IndexedGraph`
+        // 之后，那条理由不再成立，拦截随之移除。
         let ownership_enabled = project_binding.is_some();
-        let mut graph = match project_binding {
-            Some(binding) => GraphDB::open_with_ownership(db_path, binding)?,
-            None => GraphDB::open(db_path)?,
-        };
-        let prev_states = graph.load_file_states().unwrap_or_default();
+        let mut graph = Self::open_candidate_graph(db_path, project_binding)?;
+        // 候选句柄统一按 `IndexScanStore` 借用：prepare 的 apply 段只消费
+        // 「图写入 + 索引状态 + 账本」三组能力，redb / grafeo 用同一份代码。
+        let prev_states = Self::candidate_scan_store(&mut graph).load_file_states()?;
 
         let files = Self::discover_files(project_dir)?;
         let provider = LocalStorageProvider;
@@ -1711,7 +1757,8 @@ impl ProjectIndexer {
             .map(|path| logical_path_of(path, project_dir))
             .collect();
         let catalog = page_catalog_of(&discovered);
-        let scanner_entries_before = graph.load_scanner_diagnostic_entries()?;
+        let scanner_entries_before =
+            Self::candidate_scan_store(&mut graph).load_scanner_diagnostic_entries()?;
         // 与 scan 同一套：目标页面变化时，未改动的引用者也要重解析。
         extend_dirty_with_page_referrers(
             &mut plan,
@@ -1724,7 +1771,11 @@ impl ProjectIndexer {
         let legacy_ghost_stubs = if ownership_enabled {
             Vec::new()
         } else {
-            legacy_ghost_stub_ids(&graph, &prev_states, &discovered)?
+            legacy_ghost_stub_ids(
+                Self::candidate_scan_store(&mut graph),
+                &prev_states,
+                &discovered,
+            )?
         };
 
         // M59 codex 复审返修：与 scan 同一套对账（prepare 不落盘，路径随
@@ -1760,7 +1811,7 @@ impl ProjectIndexer {
         let (parsed_nodes, removed_edge_keys, dirty_edges) = if ownership_enabled {
             // 与 `scan_store_body` 同一道判据：ownership 开启而没有账本是状态
             // 异常，按空账本往下走会把候选图重建为空（见那边的注释）。
-            let mut ledgers = graph
+            let mut ledgers = Self::candidate_scan_store(&mut graph)
                 .ownership_ledgers()
                 .ok_or_else(|| {
                     anyhow!(
@@ -1770,11 +1821,10 @@ impl ProjectIndexer {
                 .clone();
             // M59-2：来源冲突随候选更新透出（不再丢弃）——调用方（diff-refresh
             // 编排器）据此把冲突写进诊断与 runtime 状态，使冲突在查询侧可见。
-            // prepare 分支同样走账本契约（`OwnershipStore`），只是候选图是
-            // 内存里的 `GraphDB`：`prepare_internal` 在入口已拦截 `.grafeo`，
-            // 所以这里的后端恒为 redb。
+            // M59 S2 P2-3：候选句柄按 `IndexScanStore` 借用，redb 与 grafeo 走
+            // 同一份账本重建代码（P2-2 已把 `apply_ownership_changes` 收成 trait）。
             let (parsed_nodes, conflicts) = apply_ownership_changes(
-                &mut graph,
+                Self::candidate_scan_store(&mut graph),
                 &mut ledgers,
                 &updates,
                 &plan.deleted,
@@ -1794,29 +1844,36 @@ impl ProjectIndexer {
                     .chain(plan.deleted.iter().map(|(_, node_ids)| node_ids.as_slice()))
                     .chain(std::iter::once(legacy_ghost_stubs.as_slice())),
             );
-            let removed_edge_keys = collect_incident_edge_keys(&graph, &merged_removed);
-            // dirty previous IDs 与 deleted IDs 合并去重后只做一次图批删（与 scan 一致）
-            let parsed_nodes = Self::apply_incremental_changes_in_catalog(
-                &mut graph,
-                &mut new_states,
-                &updates,
-                &plan.deleted,
-                &catalog,
-                &legacy_ghost_stubs,
-            )?;
-            // 页面被删后，它名下的 link 参数节点没有主人，这里补清（与 scan 同一套）。
-            if plan.deleted.iter().any(|(rel, _)| rel.ends_with(".spg")) {
-                let orphans = orphan_param_ids(&graph, &discovered)?;
-                if !orphans.is_empty() {
-                    GraphWriteStore::remove_nodes_by_ids(&mut graph, &orphans)?;
+            // 这一段的借用跨度用块作用域收窄：`merged_removed` 之后每一行都要
+            // 借候选句柄，而 `parsed_nodes` 与 `dirty_edges` 是 owned 结果，
+            // 出块时就还了句柄（后面还要拿它构造 commit 的 dirty/removed 集合）。
+            let (parsed_nodes, removed_edge_keys, dirty_edges) = {
+                let store = Self::candidate_scan_store(&mut graph);
+                let removed_edge_keys = collect_incident_edge_keys(store, &merged_removed);
+                // dirty previous IDs 与 deleted IDs 合并去重后只做一次图批删（与 scan 一致）
+                let parsed_nodes = Self::apply_incremental_changes_in_catalog(
+                    store,
+                    &mut new_states,
+                    &updates,
+                    &plan.deleted,
+                    &catalog,
+                    &legacy_ghost_stubs,
+                )?;
+                // 页面被删后，它名下的 link 参数节点没有主人，这里补清（与 scan 同一套）。
+                if plan.deleted.iter().any(|(rel, _)| rel.ends_with(".spg")) {
+                    let orphans = orphan_param_ids(store, &discovered)?;
+                    if !orphans.is_empty() {
+                        store.remove_nodes_by_ids(&orphans)?;
+                    }
                 }
-            }
-            // M56：apply 后收集新增/变更节点的 incident edges
-            let new_node_ids: Vec<String> = parsed_nodes
-                .values()
-                .flat_map(|node_ids| node_ids.iter().cloned())
-                .collect();
-            let dirty_edges = collect_incident_edges(&graph, &new_node_ids);
+                // M56：apply 后收集新增/变更节点的 incident edges
+                let new_node_ids: Vec<String> = parsed_nodes
+                    .values()
+                    .flat_map(|node_ids| node_ids.iter().cloned())
+                    .collect();
+                let dirty_edges = collect_incident_edges(store, &new_node_ids);
+                (parsed_nodes, removed_edge_keys, dirty_edges)
+            };
             (parsed_nodes, removed_edge_keys, dirty_edges)
         };
 
@@ -1867,10 +1924,17 @@ impl ProjectIndexer {
             );
         }
 
+        // M56：dirty/removed 集合取自候选句柄的「本轮待提交」账，两后端同口径
+        // （redb `dirty_nodes_set` / grafeo `pending_dirty_nodes` 都把
+        // 「本轮 upsert / 删除过、尚未 persist」的节点 id 记下来）。
+        let (pending_dirty_nodes, pending_removed_nodes) = {
+            let store = Self::candidate_scan_store(&mut graph);
+            (store.pending_dirty_nodes(), store.pending_removed_nodes())
+        };
         let commit = IndexCommit {
             file_states: new_states,
-            dirty_nodes: graph.dirty_nodes_set().iter().cloned().collect(),
-            deleted_nodes: graph.removed_nodes_set().iter().cloned().collect(),
+            dirty_nodes: pending_dirty_nodes,
+            deleted_nodes: pending_removed_nodes,
             checkpoint: None,
             // M56：初始全量构建（无 prev states）走显式 full rebuild 路径
             //（v2 置 Current）；增量提交走 delta 路径（v2 置 Stale）
@@ -1907,10 +1971,16 @@ impl ProjectIndexer {
 
 /// M54：候选索引更新（`ProjectIndexer::prepare` 产物，不落盘）
 ///
-/// 不实现 Debug：`GraphDB` 未实现 Debug，且候选图体积不适合日志输出。
+/// 不实现 Debug：redb 的 `GraphDB` 与 grafeo 的 `GrafeoGraphStore` 都只提供
+/// 规模摘要（后者实现了 `Debug`，前者没有），统一不给 `Debug` 更简单；
+/// 何况候选图体积不适合日志输出。
 pub struct PreparedIndexUpdate {
     /// 完成 diff/parse/apply 后的候选图（内存态，尚未持久化）
-    pub graph: GraphDB,
+    ///
+    /// M59 S2 P2-3：类型从 redb 的 `GraphDB` 提成后端无关的
+    /// [`crate::graph_store::IndexedGraph`]，`.grafeo` 候选图因此能走完整条
+    /// `prepare` → `prepare_replacement` → `persist` → `install_replacement`。
+    pub graph: crate::graph_store::IndexedGraph,
     /// 提交单元；调用方可附加 diff-refresh checkpoint 后交给 `persist_index`
     pub commit: IndexCommit,
     /// 完整 dirty 节点 ID：dirty 文件旧节点与新增节点的并集（去重）

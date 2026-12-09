@@ -1680,17 +1680,15 @@ impl GraphDB {
             && scanner_deleted_paths.is_empty()
         {
             // 空提交：无写入，report 全零（v2 状态读当前值）
-            return Ok(crate::graph_store::PersistReport {
-                dirty_nodes: 0,
-                dirty_edges: 0,
-                changed_file_states: 0,
-                bytes_written: 0,
-                commit_ms: commit_started.elapsed().as_millis(),
-                full_rewrite: false,
-                v2_shadow_state: crate::graph_redb_v2::read_v2_shadow_state(std::path::Path::new(
-                    &self.db_path,
-                ))?,
-            });
+            return Ok(crate::graph_store::PersistReport::with_redb_facts(
+                0,
+                0,
+                0,
+                commit_started.elapsed().as_millis(),
+                false,
+                0,
+                crate::graph_redb_v2::read_v2_shadow_state(std::path::Path::new(&self.db_path))?,
+            ));
         }
         let was_dirty = self.is_dirty;
         let mut bytes_written: u64 = 0;
@@ -1936,15 +1934,15 @@ impl GraphDB {
         self.dirty_nodes.clear();
         self.removed_nodes.clear();
         self.topology_dirty = false;
-        Ok(crate::graph_store::PersistReport {
-            dirty_nodes: dirty_node_count,
-            dirty_edges: dirty_edge_count,
-            changed_file_states: changed_state_count,
+        Ok(crate::graph_store::PersistReport::with_redb_facts(
+            dirty_node_count,
+            dirty_edge_count,
+            changed_state_count,
+            commit_started.elapsed().as_millis(),
+            delta.is_none(),
             bytes_written,
-            commit_ms: commit_started.elapsed().as_millis(),
-            full_rewrite: delta.is_none(),
             v2_shadow_state,
-        })
+        ))
     }
 
     /// 从 redb 加载文件状态
@@ -2350,6 +2348,22 @@ impl IndexStateStore for GraphDB {
                 .saturating_sub(commit.dirty_nodes.len()),
             dirty: commit.dirty_nodes.len(),
             deleted: commit.deleted_nodes.len(),
+        })
+    }
+}
+
+/// M59 S2 P2-3：`PersistCommitStore` 在 redb 上的实现。
+///
+/// 只是 `GraphDB::persist_commit` 的 thin wrapper + 错误映射：语义（事务边界、
+/// v2 shadow 翻转、锁粒度）全在 `persist_internal` 里，本 trait 不为 redb 引入
+/// 第二条提交路径。
+impl crate::graph_store::PersistCommitStore for GraphDB {
+    fn persist_commit(
+        &mut self,
+        commit: &crate::graph_store::IndexCommit,
+    ) -> GraphStoreResult<crate::graph_store::PersistReport> {
+        GraphDB::persist_commit(self, commit).map_err(|error| GraphStoreError::WriteFailed {
+            reason: format!("{error:#}"),
         })
     }
 }

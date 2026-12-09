@@ -54,6 +54,14 @@ pub const CODE_GRAPH_SCHEMA_STALE: &str = "GRAPH_SCHEMA_STALE";
 /// 冲突时重建按确定性规则择一，答案覆盖的是其中一个来源——因此 answer_impact
 /// 为 partial（不是 none）。
 pub const CODE_GRAPH_OWNERSHIP_CONFLICT: &str = "GRAPH_OWNERSHIP_CONFLICT";
+/// M59 S2 P2-3：被替换掉的图后端句柄没能干净关闭（grafeo 的 checkpoint 未落、
+/// 或独占文件锁仍被本进程持有）。
+///
+/// 场景是 `install_replacement` 把旧句柄换下来时 `close()` 失败。图本身已经
+/// 换新（install 语义只 move 已准备对象），所以答案正确性不受影响
+/// （`answer_impact = none`）；受影响的是**下一次打开**：未 checkpoint 的 WAL
+/// 与残留锁都可能让后续句柄开不出来。
+pub const CODE_GRAPH_BACKEND_CLOSE_FAILED: &str = "GRAPH_BACKEND_CLOSE_FAILED";
 
 /// answer_impact 映射
 ///
@@ -78,6 +86,8 @@ pub fn answer_impact_for(code: &str) -> &'static str {
         CODE_SCANNER_DIAGNOSTICS_LOAD_FAILED => IMPACT_PARTIAL,
         // read model 是性能层派生索引，降级不影响答案正确性
         CODE_RUNTIME_READ_MODEL_DEGRADED => IMPACT_NONE,
+        // 句柄关闭失败只影响后续打开，不改变本轮图内容
+        CODE_GRAPH_BACKEND_CLOSE_FAILED => IMPACT_NONE,
         CODE_GRAPH_DB_NODE_DECODE_FAILED => IMPACT_PARTIAL,
         CODE_GRAPH_DB_EDGE_DECODE_FAILED => IMPACT_PARTIAL,
         CODE_GRAPH_DB_EDGE_DANGLING_ENDPOINT => IMPACT_PARTIAL,
@@ -172,7 +182,9 @@ pub fn severity_for(code: &str) -> DiagnosticSeverity {
         // 未达「图库不可用」的 Error 档
         | CODE_SCANNER_FILE_PARSE_FAILED
         // 来源冲突：图仍可用（择一构建），但归属不可信
-        | CODE_GRAPH_OWNERSHIP_CONFLICT => DiagnosticSeverity::Warning,
+        | CODE_GRAPH_OWNERSHIP_CONFLICT
+        // 句柄关闭失败：本轮图已换新，但 checkpoint / 文件锁可能悬着
+        | CODE_GRAPH_BACKEND_CLOSE_FAILED => DiagnosticSeverity::Warning,
         // read model 构建失败属异常信号（非按设计），但只是性能层降级，
         // 答案正确性不受影响由 answer_impact=none 表达
         CODE_RUNTIME_READ_MODEL_DEGRADED => DiagnosticSeverity::Warning,

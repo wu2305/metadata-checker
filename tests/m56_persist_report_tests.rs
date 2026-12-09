@@ -79,11 +79,18 @@ fn m56_persist_report_small_topology_dirty_uses_delta() {
         report.full_rewrite, false,
         "delta path must not full-rewrite"
     );
-    assert_eq!(report.v2_shadow_state, V2ShadowState::Stale);
+    // M59 S2 P2-3：redb 专属的字节数与 v2 shadow 状态挪进 `backend_facts`，
+    // 缺席即表示「当前后端不提供该口径」——grafeo 走同一份断言结构时不会被
+    // 迫去比对两个它根本没有的概念。
+    let facts = report
+        .backend_facts
+        .as_ref()
+        .expect("redb persist must report backend facts");
+    assert_eq!(facts.v2_shadow_state, V2ShadowState::Stale);
     assert!(report.dirty_nodes > 0);
     assert!(report.dirty_edges > 0);
     assert_eq!(report.changed_file_states, 1, "one file state changed");
-    assert!(report.bytes_written > 0);
+    assert!(facts.bytes_written > 0);
 
     let _ = std::fs::remove_dir_all(project_dir);
 }
@@ -130,9 +137,10 @@ fn m56_persist_report_explicit_rebuild_uses_full_path() {
         report.full_rewrite, true,
         "explicit rebuild must be full path"
     );
-    assert_eq!(report.v2_shadow_state, V2ShadowState::Current);
+    let facts = report.backend_facts.as_ref().expect("redb backend facts");
+    assert_eq!(facts.v2_shadow_state, V2ShadowState::Current);
     assert!(
-        report.bytes_written > 0,
+        facts.bytes_written > 0,
         "full path rewrites edges/states/v2 blobs"
     );
 
@@ -244,7 +252,8 @@ fn m56_persist_report_curve_snapshot() {
         } else {
             V2ShadowState::Stale
         };
-        assert_eq!(report.v2_shadow_state, expected_state);
+        let facts = report.backend_facts.as_ref().expect("redb backend facts");
+        assert_eq!(facts.v2_shadow_state, expected_state);
         assert_eq!(
             report.dirty_nodes, dirty_count,
             "remove+re-add 后 removed 被抵消，净写入 k 个节点 keys"
@@ -255,10 +264,10 @@ fn m56_persist_report_curve_snapshot() {
             report.dirty_nodes,
             report.dirty_edges,
             report.changed_file_states,
-            report.bytes_written,
+            facts.bytes_written,
             report.commit_ms,
             report.full_rewrite,
-            report.v2_shadow_state,
+            facts.v2_shadow_state,
         );
     }
 

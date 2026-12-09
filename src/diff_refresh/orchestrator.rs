@@ -17,15 +17,14 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 
 use super::mirror::apply_changeset_to_mirror;
 use super::source::MetaFilesChangeSource;
 use super::tick::run_tick_loop_with_hooks;
 use super::types::{DiffRefreshCheckpoint, MetaFilesWatermark, SourceCursor};
 use crate::diff_refresh::DiffRefreshTickReport;
-use crate::graph::GraphDB;
-use crate::graph_store::{IndexCommit, PersistReport};
+use crate::graph_store::{IndexCommit, PersistCommitStore, PersistReport};
 use crate::runtime::{BatchWarmReport, GraphRuntime, RuntimeMode};
 use crate::scanner::indexer::ProjectIndexer;
 use crate::session::RefreshScope;
@@ -114,7 +113,17 @@ impl Default for LongLivedPersistPolicy {
 /// re-warm 执行器：默认委托 `GraphRuntime::warm_page_logic_batch`，
 /// 测试可注入失败以覆盖 warm-failure cold fallback 语义。
 type WarmFn = Box<dyn FnMut(&mut GraphRuntime, &[(String, String)]) -> Result<BatchWarmReport>>;
-type PersistFn = Box<dyn FnMut(&mut GraphDB, &IndexCommit) -> Result<PersistReport>>;
+/// 持久化执行器。
+///
+/// M59 S2 P2-3：入参从 `&mut GraphDB` 收成 `&mut dyn PersistCommitStore`。
+/// 之前这里钉死 redb 具体类型，导致 `.grafeo` 后端在 persist 这一步只能
+/// fail-closed；换成提交契约后，两条持久化路径（synchronous 写候选图、
+/// deferred 写运行时活图）对两个后端用同一份代码。
+///
+/// 仍然用 `FnMut` 而不是 `Fn`：测试注入的失败钩子靠闭包里的可变计数器
+/// 记录第几次调用。
+type PersistFn =
+    Box<dyn FnMut(&mut dyn PersistCommitStore, &IndexCommit) -> Result<PersistReport>>;
 
 /// 差量刷新编排器（持有方见模块注释的生命周期假设）。
 pub struct DiffRefreshOrchestrator {
@@ -216,7 +225,11 @@ impl DiffRefreshOrchestrator {
             pending_indexed_paths: HashSet::new(),
             pending_rounds: 0,
             warm_fn: Box::new(|runtime, targets| runtime.warm_page_logic_batch(targets)),
-            persist_fn: Box::new(|graph, commit| graph.persist_commit(commit)),
+            persist_fn: Box::new(|store, commit| {
+                store
+                    .persist_commit(commit)
+                    .map_err(|error| anyhow!("persist_index failed: {error}"))
+            }),
         }
     }
 
@@ -362,14 +375,25 @@ impl DiffRefreshOrchestrator {
                         changeset.next_watermark.clone().into();
                     let file_states = self.runtime.graph.load_file_states().unwrap_or_default();
                     let stage = Instant::now();
-                    // bootstrap 持久化仍是 GraphDB 具体化路径；grafeo 后端在此
-                    // 显式失败（fail-closed），不写半态。
-                    let persist_report = self
-                        .runtime
-                        .graph
-                        .graph_db_mut()?
-                        .persist_with_checkpoint(&file_states, Some(&bootstrap_checkpoint))
-                        .context("persist bootstrap checkpoint")?;
+                    // M59 S2 P2-3：bootstrap 只写 checkpoint（图内容为空提交），
+                    // 走与常规轮同一份提交契约 —— 两个后端都经
+                    // `PersistCommitStore`，不再需要 redb 具体化句柄。
+                    //
+                    // `delta = None` + 无 dirty/deleted 节点 ⇒ 不触发图重写，
+                    // 只有 checkpoint 落到库里（redb 走「仅 checkpoint 提交」分支，
+                    // grafeo 由 `persist_index` 覆盖 checkpoint 记录）。
+                    let commit = IndexCommit {
+                        file_states,
+                        dirty_nodes: Vec::new(),
+                        deleted_nodes: Vec::new(),
+                        checkpoint: Some(bootstrap_checkpoint.clone()),
+                        delta: None,
+                        scanner_entries: Vec::new(),
+                        scanner_deleted_paths: Vec::new(),
+                    };
+                    let persist_report =
+                        (self.persist_fn)(self.runtime.graph.commit_store_mut()?, &commit)
+                            .context("persist bootstrap checkpoint")?;
                     timing.commit_ms = stage.elapsed().as_millis();
                     (Some(bootstrap_checkpoint), Some(persist_report), false, 0)
                 };
@@ -404,7 +428,17 @@ impl DiffRefreshOrchestrator {
             .context("persist session manifest after mirror")?;
         timing.mirror_ms = stage.elapsed().as_millis();
 
-        // 4. prepare candidate graph（不写盘）
+        // 4. prepare candidate graph（redb：不写盘；grafeo：直写候选库）
+        //
+        // **grafeo 必须先放开 runtime 的读侧句柄**：它取排他文件锁，句柄还在时
+        // 候选 `prepare` 打不开同一个路径。松手之后本轮走到 `install_replacement`
+        // 之前，`self.runtime.graph` 都处于 `Closed` 状态——这段窗口里**不得**
+        // 读 runtime 图，代码顺序保证只在 install 之后读（见下面 5/6 步）。
+        //
+        // 释放失败不中止本轮：它只意味着 checkpoint 没落 / 锁没解开，随后的
+        // `prepare` 会用它自己的错误说明真实问题（撞锁 → 明确的 open failed），
+        // 比在这里吞掉更清楚。诊断由 `close_current_graph_backend` 挂上。
+        self.runtime.release_graph_lock()?;
         let stage = Instant::now();
         let prepared = if let Some(project_binding) = self.runtime.project_binding.as_ref() {
             ProjectIndexer::prepare_for_project(
@@ -437,14 +471,14 @@ impl DiffRefreshOrchestrator {
         }
         let replacement = self
             .runtime
-            .prepare_replacement(&prepared.graph, &invalidation_ids)
+            .prepare_replacement(prepared.graph.as_read_store(), &invalidation_ids)
             .context("prepare replacement read model")?;
         // re-warm 目标：当前 warm cache 中受影响页面的 (page_id, budget) 条目；
         // 只保留仍存在于候选图中的页面——被删页/改名旧路径页不应被重建 cache
         let mut rewarm_targets = self.collect_rewarm_targets(&replacement.invalidated_pages);
         rewarm_targets.retain(|(page_id, _)| {
             matches!(
-                crate::graph_store::GraphReadStore::get_node(&prepared.graph, page_id),
+                prepared.graph.as_read_store().get_node(page_id),
                 Ok(Some(_))
             )
         });
@@ -508,10 +542,28 @@ impl DiffRefreshOrchestrator {
             );
             commit.scanner_entries = self.pending_scanner_entries.clone();
             commit.scanner_deleted_paths = self.pending_scanner_deleted_paths.clone();
-            // 与 deferred 路径一样经 persist_fn 落库（缺省即 GraphDB::persist_commit），
-            // 保证注入点（测试/包装）对两种模式都生效，不再绕过
-            let report = (self.persist_fn)(&mut candidate, &commit)
-                .context("persist graph and checkpoint commit")?;
+            // 与 deferred 路径一样经 persist_fn 落库（缺省即 `PersistCommitStore`
+            // 的提交），保证注入点（测试/包装）对两种模式都生效，不再绕过。
+            //
+            // 两条路径的语义差异（M59 S2 P2-3 明确保留）：
+            // - **synchronous**：提交的是 `candidate`（尚未装进 runtime 的候选图），
+            //   先落库、成功后才 install，失败时运行时活图不动；
+            // - **deferred**：candidate 已 install 成活图，提交的是 runtime 持有的
+            //   那个句柄（见 `persist_pending`）。
+            // 两者共用 `PersistFn`，但操作对象不同——合并成「永远提交候选图」会让
+            // deferred 路径在下一轮丢失活图上的累积改动。
+            // 失败时**必须**把候选图装回去：grafeo 的句柄在第 4 步已被放开，
+            // 不装回去 runtime 会一直停在 `Closed`，下一轮所有读路径都会报
+            // `GRAPH_BACKEND_CLOSED`。装回去的图是候选图（未必等于 durable 的
+            // 内容，durable 可能没写成功），所以失败轮同时**不推进 checkpoint**
+            // —— 下一轮同一批事件会重新投递，把差补齐。
+            let report = match (self.persist_fn)(candidate.commit_store_mut(), &commit) {
+                Ok(report) => report,
+                Err(error) => {
+                    self.runtime.install_replacement(candidate, replacement);
+                    return Err(error).context("persist graph and checkpoint commit");
+                }
+            };
             timing.commit_ms = stage.elapsed().as_millis();
             persisted = true;
             persist_report = Some(report);
@@ -688,7 +740,9 @@ impl DiffRefreshOrchestrator {
         // （含诊断 overlay）整体保留，下一轮随 commit 一起重试。
         commit.scanner_entries = self.pending_scanner_entries.clone();
         commit.scanner_deleted_paths = self.pending_scanner_deleted_paths.clone();
-        let report = (self.persist_fn)(self.runtime.graph.graph_db_mut()?, commit)
+        // deferred 路径写的是**运行时活图**（candidate 早已 install 成 live），
+        // 所以这里取的是 runtime 持有的后端而不是候选图句柄。
+        let report = (self.persist_fn)(self.runtime.graph.commit_store_mut()?, commit)
             .context("persist pending graph and checkpoint")?;
         self.clear_pending_state();
         // durable 已更新且 overlay 清空，live 缓存直接反映最新持久化口径

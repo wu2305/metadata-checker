@@ -121,14 +121,15 @@ fn m57_incremental_read_model_matches_full_rebuild() -> anyhow::Result<()> {
     assert_eq!(prepared_index.deleted_node_ids.is_empty(), true);
     assert_eq!(prepared_index.dirty_node_ids.is_empty(), false);
 
-    let prepared =
-        runtime.prepare_replacement(&prepared_index.graph, &prepared_index.dirty_node_ids)?;
+    let prepared = runtime
+        .prepare_replacement(prepared_index.graph.as_read_store(), &prepared_index.dirty_node_ids)?;
     assert_eq!(
         prepared.read_model_update_mode,
         ReadModelUpdateMode::Incremental
     );
 
-    let full_dense = DenseGraphSnapshot::from_graph(&prepared_index.graph)?;
+    let candidate = prepared_index.graph.as_read_store();
+    let full_dense = DenseGraphSnapshot::from_graph(candidate)?;
     assert_eq!(
         canonical_graph(
             prepared
@@ -141,7 +142,7 @@ fn m57_incremental_read_model_matches_full_rebuild() -> anyhow::Result<()> {
         "incremental dense snapshot must equal full rebuild"
     );
 
-    let full_facts = MaterializedAvailabilityFactsIndex::build(&prepared_index.graph)?;
+    let full_facts = MaterializedAvailabilityFactsIndex::build(candidate)?;
     assert_eq!(
         prepared.read_model.availability_facts.node_count,
         full_facts.node_count
@@ -151,8 +152,8 @@ fn m57_incremental_read_model_matches_full_rebuild() -> anyhow::Result<()> {
         full_facts.condition_count
     );
 
-    let full_page_index = PageDependencyIndex::build(&prepared_index.graph)?;
-    for node in prepared_index.graph.iter_nodes()? {
+    let full_page_index = PageDependencyIndex::build(candidate)?;
+    for node in candidate.iter_nodes()? {
         assert_eq!(
             prepared
                 .read_model
@@ -167,7 +168,7 @@ fn m57_incremental_read_model_matches_full_rebuild() -> anyhow::Result<()> {
     let page_id = "page:app/page.spg";
     let (mut incremental_output, _) =
         build_query_page_logic_output_profiled_with_availability_cache(
-            &prepared_index.graph,
+            candidate,
             prepared.read_model.dense_graph.as_deref(),
             None,
             Some(&prepared.read_model.availability_facts),
@@ -176,7 +177,7 @@ fn m57_incremental_read_model_matches_full_rebuild() -> anyhow::Result<()> {
             "normal",
         )?;
     let (mut full_output, _) = build_query_page_logic_output_profiled_with_availability_cache(
-        &prepared_index.graph,
+        candidate,
         Some(&full_dense),
         None,
         Some(&full_facts),
@@ -208,7 +209,7 @@ fn m57_incremental_read_model_falls_back_for_deleted_nodes() -> anyhow::Result<(
 
     let mut invalidation_ids = prepared_index.dirty_node_ids.clone();
     invalidation_ids.extend(prepared_index.deleted_node_ids.iter().cloned());
-    let prepared = runtime.prepare_replacement(&prepared_index.graph, &invalidation_ids)?;
+    let prepared = runtime.prepare_replacement(prepared_index.graph.as_read_store(), &invalidation_ids)?;
     assert_eq!(prepared.read_model_update_mode, ReadModelUpdateMode::Full);
     assert_eq!(
         prepared
@@ -217,7 +218,7 @@ fn m57_incremental_read_model_falls_back_for_deleted_nodes() -> anyhow::Result<(
             .as_ref()
             .expect("dense model")
             .dense_node_count(),
-        prepared_index.graph.node_count()?
+        prepared_index.graph.as_read_store().node_count()?
     );
 
     let _ = std::fs::remove_dir_all(project_dir);
