@@ -1423,9 +1423,7 @@ impl GraphRuntime {
             RuntimeGraphBackend::Redb(match self.project_binding.as_ref() {
                 Some(binding) => {
                     GraphDB::open_readonly_with_ownership(&self.graph_db_path, binding).map_err(
-                        |error| {
-                            anyhow::anyhow!("GraphDB bound reopen failed: {error:#}")
-                        },
+                        |error| anyhow::anyhow!("GraphDB bound reopen failed: {error:#}"),
                     )?
                 }
                 None => GraphDB::open_or_diagnostic(&self.graph_db_path).map_err(|e| {
@@ -1637,7 +1635,8 @@ impl GraphRuntime {
         #[cfg(feature = "telemetry")]
         let command_label = format!("{:?}", request.command);
         #[cfg(feature = "telemetry")]
-        let (telemetry_nodes, telemetry_edges, telemetry_unavailable) = self.telemetry_graph_sizes();
+        let (telemetry_nodes, telemetry_edges, telemetry_unavailable) =
+            self.telemetry_graph_sizes();
         #[cfg(feature = "telemetry")]
         let query_span = crate::telemetry::runtime_query_span(
             &command_label,
@@ -2123,28 +2122,27 @@ impl GraphRuntime {
             .unwrap_or(0);
         // 两个计数要么都读到，要么都记不可用：只报「节点 0、边 3」这种半真
         // 结果比报错更难查。
-        let (node_count, edge_count, backend_error) =
-            match (
-                crate::graph_store::GraphReadStore::node_count(&self.graph),
-                crate::graph_store::GraphReadStore::edge_count(&self.graph),
-            ) {
-                (Ok(nodes), Ok(edges)) => (nodes, edges, None),
-                (node_error, edge_error) => (
-                    0,
-                    0,
-                    Some(format!(
-                        "GRAPH_BACKEND_UNAVAILABLE: status counts unavailable: {}{}",
-                        node_error
-                            .err()
-                            .map(|error| format!("node_count: {error}; "))
-                            .unwrap_or_default(),
-                        edge_error
-                            .err()
-                            .map(|error| format!("edge_count: {error}"))
-                            .unwrap_or_default(),
-                    )),
-                ),
-            };
+        let (node_count, edge_count, backend_error) = match (
+            crate::graph_store::GraphReadStore::node_count(&self.graph),
+            crate::graph_store::GraphReadStore::edge_count(&self.graph),
+        ) {
+            (Ok(nodes), Ok(edges)) => (nodes, edges, None),
+            (node_error, edge_error) => (
+                0,
+                0,
+                Some(format!(
+                    "GRAPH_BACKEND_UNAVAILABLE: status counts unavailable: {}{}",
+                    node_error
+                        .err()
+                        .map(|error| format!("node_count: {error}; "))
+                        .unwrap_or_default(),
+                    edge_error
+                        .err()
+                        .map(|error| format!("edge_count: {error}"))
+                        .unwrap_or_default(),
+                )),
+            ),
+        };
         RuntimeStatus {
             graph_db_path: self.graph_db_path.clone(),
             loaded_at: loaded_at_secs,

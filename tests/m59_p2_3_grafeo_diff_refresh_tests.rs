@@ -1108,10 +1108,7 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
         fixture.persisted().side,
         "重开两次读到的 file states 与诊断必须稳定"
     );
-    assert!(
-        !after.ledgers.is_empty(),
-        "ownership 库落盘后账本必须还在"
-    );
+    assert!(!after.ledgers.is_empty(), "ownership 库落盘后账本必须还在");
 
     // 与 redb 的 deferred 闭环逐项一致：同一份语料、同一串事件。
     let redb_fixture = Fixture::new("deferred-redb", false, None);
