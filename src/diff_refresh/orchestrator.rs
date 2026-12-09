@@ -644,10 +644,7 @@ impl DiffRefreshOrchestrator {
                         // `prepare_replacement` 已经证明 read model 存在，这里只是
                         // 拒绝在它消失时臆造目标：算不出就报空，由 cold 查询兜底。
                         Some(read_model) => {
-                            Self::collect_rewarm_targets(
-                                read_model,
-                                &replacement.invalidated_pages,
-                            )
+                            Self::collect_rewarm_targets(read_model, &replacement.invalidated_pages)
                         }
                         None => Vec::new(),
                     }
