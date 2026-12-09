@@ -292,8 +292,10 @@ impl Fixture {
                 None => GrafeoGraphStore::open(&self.db_path).expect("open grafeo"),
             };
             let states = IndexStateStore::load_file_states(&store).expect("states");
+            // 本文件 `use`s 了 `PersistCommitStore`，因此这行解析到 **trait** 方法
+            // （P1-4 后收 owned `IndexCommit`），不能再传引用。
             store
-                .persist_commit(&with_checkpoint(states))
+                .persist_commit(with_checkpoint(states))
                 .expect("seed grafeo checkpoint");
             // 关句柄：grafeo 独占用文件锁，后续 runtime 若在同一路径开新句柄会撞锁。
             store.close().expect("close grafeo after seed");
@@ -307,8 +309,9 @@ impl Fixture {
                 None => GraphDB::open(&self.db_path).expect("open redb"),
             };
             let states = graph.load_file_states().expect("states");
+            // 同上：trait 方法收 owned，不要借。
             graph
-                .persist_commit(&with_checkpoint(states))
+                .persist_commit(with_checkpoint(states))
                 .expect("seed redb checkpoint");
         }
     }
