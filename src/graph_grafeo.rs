@@ -19,6 +19,11 @@
 //! 不启用的 `lpg` feature），打开时按标签还原成内存缓存。
 //! redb 仍是默认后端，退役在 D2，前置条件见
 //! `docs/plans/2026-09-06-m59-grafeo-implementation-plan.md`。
+//!
+//! M59 S2 P2-1 起，本模块还承载 **ownership 落盘层**（项目绑定 marker + 来源账本）：
+//! 与 `graph_redb` 的 `open_with_ownership` / `replace_ownership_ledgers` /
+//! `ownership_ledgers` 同名能力，落在同一批 `IndexState` 节点上。扫描编排侧
+//! （`src/scanner/`）此包不动，`.grafeo` + ownership 的入口仍 fail-closed。
 
 use crate::diff_refresh::DiffRefreshCheckpoint;
 use crate::graph::{Edge, FileState, Node, NodeType};
@@ -27,8 +32,12 @@ use crate::graph_store::{
     GraphStoreResult, GraphWriteStore, IndexCommit, IndexReport, IndexStateStore, edge_dedup_key,
     merge_upsert_meta,
 };
+use crate::ownership::{
+    FileContributionLedger, OWNERSHIP_LEDGER_VERSION, OWNERSHIP_SCHEMA_VERSION,
+    OwnershipLedgerSnapshot, PROJECT_BINDING_SCHEMA_VERSION, ProjectBinding,
+};
 use grafeo::{Config, GrafeoDB, NodeId, Role, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 /// 所有项目节点共用的标签。
@@ -75,12 +84,75 @@ const PREFIX_SCANNER_ENTRY: &str = "scanner_entry:";
 /// meta key 单例：diff-refresh checkpoint
 const KEY_DIFF_REFRESH_CHECKPOINT: &str = "diff_refresh_checkpoint";
 
+/// 下面是 M59 S2 P2-1 的 ownership 记录 key。
+///
+/// key 文本刻意与 redb 的 meta 键 / 所有权账本表键逐字相同：两后端的 marker
+/// 语义是同一份契约，只是承载方式不同（redb 用 meta 表 + ledger 表，grafeo
+/// 用 `IndexState` 节点 + `origin_file:` 前缀）。对齐 key 之后，人工核查
+/// 「这个库到底声明了什么」时看的是同一组名字。
+///
+/// marker 节点放在 `KEY_` 单例名下（与 `diff_refresh_checkpoint` 同形），
+/// 账本记录放 `origin_file:` 前缀名下——这个前缀加不进 `file_state:` /
+/// `scanner_entry:` 的原因有两条：其一，账本键是来源文件路径，将来若与
+/// 「文件状态」共用一个前缀会在 `load_state_record` 里分不清是哪一类；其二，
+/// `graph_schema.rs` 的 `internal_records` 是 GQL 用户查询侧状态表的入口，
+/// 前缀必须能唯一定位一类记录（前缀 → `WHERE s.key STARTS WITH '<前缀>'`）。
+const KEY_OWNERSHIP_SCHEMA_VERSION: &str = "ownership_schema_version";
+const KEY_OWNERSHIP_LEDGER_VERSION: &str = "ownership_ledger_version";
+const KEY_PROJECT_BINDING_SCHEMA_VERSION: &str = "project_binding_schema_version";
+const KEY_PROJECT_BINDING: &str = "project_binding";
+/// meta key 前缀：来源账本（`origin_file:{来源文件路径}`）
+const PREFIX_OWNERSHIP_LEDGER: &str = "origin_file:";
+
 fn file_state_key(path: &str) -> String {
     format!("{PREFIX_FILE_STATE}{path}")
 }
 
 fn scanner_entry_key(path: &str) -> String {
     format!("{PREFIX_SCANNER_ENTRY}{path}")
+}
+
+fn ownership_ledger_key(origin_file: &str) -> String {
+    format!("{PREFIX_OWNERSHIP_LEDGER}{origin_file}")
+}
+
+/// 是否为 ownership 的 4 个单例 marker 之一。
+///
+/// 抽成函数而不是散在匹配分支里：写入侧（`sync_ownership_records` 的删除阶段）
+/// 和读取侧（`load_state_record`）必须认同同一组 key，两处各抄一份清单迟早分叉。
+fn is_ownership_marker_key(key: &str) -> bool {
+    matches!(
+        key,
+        KEY_OWNERSHIP_SCHEMA_VERSION
+            | KEY_OWNERSHIP_LEDGER_VERSION
+            | KEY_PROJECT_BINDING_SCHEMA_VERSION
+            | KEY_PROJECT_BINDING
+    )
+}
+
+/// 构造一条 ownership 拒载错误。
+///
+/// 统一走 `GraphStoreError::OpenFailed`：`code()` 只按变体取码，ownership 的
+/// 三种稳定错误（STALE / REQUIRED / MISMATCH）都靠 reason 文本承载，与 redb
+/// 侧 `anyhow::bail!("GRAPH_...")` 的文本形态一致。做成 `OpenFailed` 而不是
+/// `Corrupted` 是因为这些状态**都可通过从源重建解决**，不是数据损坏。
+fn ownership_stale(reason: &str) -> GraphStoreError {
+    GraphStoreError::OpenFailed {
+        path: "<grafeo>".to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+/// 断言一条 ownership marker 判定成立；不成立就按拒绝载入处理。
+///
+/// `reason` 必须带稳定错误码前缀（`GRAPH_OWNERSHIP_SCHEMA_STALE` /
+/// `GRAPH_PROJECT_BINDING_*`）：调用方与诊断层按前缀分流，这是两后端共用的
+/// 唯一可 grep 证据。
+fn ensure_marker(condition: bool, reason: &str) -> GraphStoreResult<()> {
+    if condition {
+        return Ok(());
+    }
+    Err(ownership_stale(reason))
 }
 
 /// 只读 GQL 允许的起始关键字：引擎里能作为语句开头的纯读形态。
@@ -222,6 +294,22 @@ pub struct GrafeoGraphStore {
     scanner_entries: HashMap<String, Vec<u8>>,
     /// 已落库的 diff-refresh checkpoint
     checkpoint: Option<DiffRefreshCheckpoint>,
+    /// 打开时核验的项目绑定；未绑定的普通句柄为 `None`。
+    ///
+    /// 与磁盘上的 `project_binding` marker 是两件事：这里记的是「本句柄以
+    /// 哪个绑定打开」，提交前要再和磁盘比一次，防止句柄打开后库被别人重新
+    /// 绑定（redb 侧 `persist_internal` 的同一道校验）。
+    project_binding: Option<ProjectBinding>,
+    /// 是否已启用真实来源账本。只有 `open_with_ownership` 能把它置真。
+    ownership_enabled: bool,
+    /// 当前句柄持有的来源账本，与 grafeo 里的 `origin_file:` 记录一一对应。
+    ///
+    /// 用 `BTreeMap` 而非 `HashMap`：提交时按 key 有序重写，同一批账本在任何
+    /// 句柄上序列化出的字节序一致，diff 与快照对比才不会因迭代序抖动。
+    ownership_ledgers: BTreeMap<String, FileContributionLedger>,
+    /// 本轮账本是否变化。与 `IndexStateStore::persist_index` 的提交条件同位：
+    /// 无图变化、无侧状态变化、但账本变了，也必须真的落一次盘。
+    ownership_dirty: bool,
     /// 本轮 upsert 过的节点 id（persist 后清空，与 redb `dirty_nodes` 同口径）
     dirty_nodes: HashSet<String>,
     /// 本轮删除的节点 id（persist 后清空，与 redb `removed_nodes` 同口径）
@@ -255,7 +343,27 @@ impl GrafeoGraphStore {
     /// **路径须以 `.grafeo` 结尾**：grafeo 对新路径按扩展名选存储格式，
     /// 只有单文件格式支持 `open_read_only`（共享读），目录格式是 legacy WAL 布局。
     pub fn open(path: impl AsRef<Path>) -> GraphStoreResult<Self> {
-        let path = path.as_ref();
+        let store = Self::open_persistent_unchecked(path.as_ref())?;
+        store.reject_unbound_open_of_owned_database()?;
+        Ok(store)
+    }
+
+    /// 以只读方式打开已有库（多进程共享读，不回放 WAL、不允许写）
+    ///
+    /// 与 `open` 共用同一道未绑定拒载闸：只读入口同样不许读绑定库，否则
+    /// 「换个入口就能看别人的库」这条越权读永远绕得过去。
+    pub fn open_read_only(path: impl AsRef<Path>) -> GraphStoreResult<Self> {
+        let store = Self::open_read_only_unchecked(path.as_ref())?;
+        store.reject_unbound_open_of_owned_database()?;
+        Ok(store)
+    }
+
+    /// 打开持久化库并重建查找表，**不**做未绑定拒载判定。
+    ///
+    /// 两个调用方：`open()` 在它之后补上那道闸；带绑定入口
+    /// （`open_with_ownership`）以及测试用的 raw 入口直接用它——闸门的语义是
+    /// 「未绑定入口不许碰绑定库」，不是「谁也不许碰」。
+    fn open_persistent_unchecked(path: &Path) -> GraphStoreResult<Self> {
         let db = GrafeoDB::with_config(Config::persistent(path)).map_err(|err| {
             GraphStoreError::OpenFailed {
                 path: path.display().to_string(),
@@ -267,9 +375,8 @@ impl GrafeoGraphStore {
         Ok(store)
     }
 
-    /// 以只读方式打开已有库（多进程共享读，不回放 WAL、不允许写）
-    pub fn open_read_only(path: impl AsRef<Path>) -> GraphStoreResult<Self> {
-        let path = path.as_ref();
+    /// 只读打开并重建查找表，**不**做未绑定拒载判定（理由同上）。
+    fn open_read_only_unchecked(path: &Path) -> GraphStoreResult<Self> {
         let db = GrafeoDB::open_read_only(path).map_err(|err| GraphStoreError::OpenFailed {
             path: path.display().to_string(),
             reason: err.to_string(),
@@ -285,6 +392,456 @@ impl GrafeoGraphStore {
         self.db.close().map_err(|err| GraphStoreError::WriteFailed {
             reason: err.to_string(),
         })
+    }
+
+    // ------------------------------------------------------------------
+    // M59 S2 P2-1：ownership 落盘层
+    // ------------------------------------------------------------------
+
+    /// 以「已启用来源账本」的绑定句柄打开（或初始化）一个库。
+    ///
+    /// 与 `graph_redb::GraphDB::open_with_ownership` 的契约对齐，但**本包只做
+    /// 落盘层**：账本的读取/替换/校验都在这里，`src/scanner/` 侧的 ownership
+    /// 扫描编排尚未接到 grafeo，`.grafeo` + ownership 的扫描入口依旧
+    /// fail-closed。这一点在文档里不能含糊，否则「能开库」会被误读成
+    /// 「ownership 扫描已可用」。
+    ///
+    /// 三条路径按磁盘现状分流：
+    /// - 空库/新库：写全套 marker，并当场写成「空账本」形状（见
+    ///   `initialize_ownership`，最后一步才落 marker）；
+    /// - 已有完整 marker：**只校验，一个字节都不写**。补写等于用当前代码
+    ///   猜测历史库的真实状态，会把「版本对不上的旧库」洗成看起来健康的新库；
+    /// - 残缺/未知 marker：报 `GRAPH_OWNERSHIP_SCHEMA_STALE` 要求重建。
+    pub fn open_with_ownership(
+        path: impl AsRef<Path>,
+        binding: &ProjectBinding,
+    ) -> GraphStoreResult<Self> {
+        let path = path.as_ref();
+        // 不走 `open()`：那正是这道闸要求调用方换掉的未绑定入口，从它进来会被
+        // 自己的闸拒掉。带绑定入口本来就该能打开绑定库，所以直接用未校验底层打开。
+        let mut store = Self::open_persistent_unchecked(path)?;
+        store.initialize_ownership(binding)?;
+        // 初始化/校验走完之后再复核一次 marker：初始化写下的 marker 要能被
+        // 同一套严格校验承认，否则就成了「写进去、自己却读不回来」的自证错误。
+        // 这里只是复用校验函数，不做任何补写。
+        store.validate_ownership_markers(binding)?;
+        store.project_binding = Some(binding.clone());
+        store.ownership_enabled = true;
+        Ok(store)
+    }
+
+    /// 以只读方式打开一个已启用来源账本的绑定句柄。
+    ///
+    /// 与写入入口的关键差别：这里**不初始化、不修补**。库不存在、marker 缺失
+    /// 或版本不符都直接拒载——只读入口一旦「顺手初始化」，读方就成了写方。
+    pub fn open_read_only_with_ownership(
+        path: impl AsRef<Path>,
+        binding: &ProjectBinding,
+    ) -> GraphStoreResult<Self> {
+        let path = path.as_ref();
+        // 同上：只读侧也直接走未校验底层打开。
+        let mut store = Self::open_read_only_unchecked(path)?;
+        store.validate_ownership_markers(binding)?;
+        store.project_binding = Some(binding.clone());
+        store.ownership_enabled = true;
+        Ok(store)
+    }
+
+    /// 用给定的完整账本替换当前句柄的账本（真正的落盘发生在下一次
+    /// `persist_index`）。
+    ///
+    /// 先校验再替换：快照校验（版本、绑定、key 与 `origin_file` 一致）放在这里，
+    /// 非法输入不能进入内存状态——否则调用方会看到「替换成功」，直到下次提交
+    /// 才炸，且届时报错与真正的输入错误已经隔了一层。
+    pub fn replace_ownership_ledgers(
+        &mut self,
+        ledgers: BTreeMap<String, FileContributionLedger>,
+    ) -> GraphStoreResult<()> {
+        let binding = self.require_ownership_binding()?;
+        let snapshot = OwnershipLedgerSnapshot {
+            schema_version: OWNERSHIP_LEDGER_VERSION,
+            project_binding: binding.as_str().to_string(),
+            files: ledgers.clone(),
+        };
+        snapshot
+            .validate(binding)
+            .map_err(|err| GraphStoreError::InvalidArgument {
+                message: format!("来源账本校验失败：{err:#}"),
+            })?;
+        self.ownership_ledgers = ledgers;
+        self.ownership_dirty = true;
+        Ok(())
+    }
+
+    /// 当前句柄持有的来源账本；未启用 ownership 时为 `None`。
+    pub fn ownership_ledgers(&self) -> Option<&BTreeMap<String, FileContributionLedger>> {
+        self.ownership_enabled.then_some(&self.ownership_ledgers)
+    }
+
+    /// 当前句柄打开时核验的项目绑定；未绑定为 `None`。
+    pub fn project_binding(&self) -> Option<&ProjectBinding> {
+        self.project_binding.as_ref()
+    }
+
+    /// 当前句柄是否已启用来源账本（ownership）路径。
+    pub fn ownership_enabled(&self) -> bool {
+        self.ownership_enabled
+    }
+
+    /// 未绑定入口的拒载闸：磁盘上存在任一 ownership marker 即拒绝打开。
+    ///
+    /// 为什么需要这道闸：`open` / `open_read_only` 是普通扫描（`scanner::indexer`）、
+    /// runtime 读侧与所有未带项目绑定的调用方会走的入口，它们不知道绑定、也不校验
+    /// 绑定。若放行，两条真实的坏后果是：
+    /// 1. **写污染**：普通 `--build-graph` 会往一个已绑定库写节点、`file_state:`、
+    ///    `scanner_entry:`，而账本（`origin_file:` 记录）说的是「这些文件贡献了哪些
+    ///    事实」——图被改、账本没动，绑定方下次打开读到的是「账本与图对不上」却
+    ///    被判成健康的库。
+    /// 2. **越权读**：不给绑定就能把别人项目的库当普通图读出来，项目绑定形同虚设。
+    ///
+    /// 判据取「任一 marker 存在」（含残缺 marker）而不是「4 个 marker 齐」：残缺
+    /// marker 正说明这个库处在 ownership 状态机里，交给普通路径去「顺手修一下」
+    /// 只会把可诊断的坏库洗成看不出来的坏库。同理不放过
+    /// `project_binding_schema_version` 单独存在的准备态库——它已经声明了绑定意图，
+    /// 不属于未绑定入口的处理范围。
+    ///
+    /// 错误码用 `GRAPH_PROJECT_BINDING_REQUIRED` 而不是 STALE：库没坏，是打开方式
+    /// 不对，换成带绑定的入口（`open_with_ownership` / `open_read_only_with_ownership`）
+    /// 就能读。这是 spec `2026-09-21-project-binding-gate-design.md` 第 3 条
+    /// 「未绑定 open / readonly / scanner 不能访问绑定库」的落地位置。
+    fn reject_unbound_open_of_owned_database(&self) -> GraphStoreResult<()> {
+        if self.disk_ownership_markers().iter().any(Option::is_some) {
+            return Err(ownership_stale(
+                "GRAPH_PROJECT_BINDING_REQUIRED: this graph declares project ownership; open it with its project binding (open_with_ownership / open_read_only_with_ownership)",
+            ));
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // 测试专用：绕过未绑定拒载闸的底层打开入口。
+    // ------------------------------------------------------------------
+
+    /// 底层原始入口：**不设未绑定拒载闸**，只开库并重建查找表。
+    ///
+    /// 只给测试用，所以 `#[doc(hidden)]`：集成测试（`tests/`）在当前 crate 结构
+    /// 下拿不到 `pub(crate)`，而「坏库 / 半写库」这类现场必须绕过生产入口才造得
+    /// 出来、才读得回原值：
+    /// - 造坏 marker、事后核对磁盘值有没有被补写（`test_*` 三件套的前置）；
+    /// - 断言未绑定入口拒载之后库内容一个字节没动。
+    ///
+    /// 生产代码不得调用：它存在的意义恰恰是**能**打开绑定库，而这正是
+    /// `open()` / `open_read_only()` 要挡的事。
+    #[doc(hidden)]
+    pub fn test_open_raw(path: impl AsRef<Path>) -> GraphStoreResult<Self> {
+        Self::open_persistent_unchecked(path.as_ref())
+    }
+
+    // ------------------------------------------------------------------
+    // 测试专用：构造「正常流程不会写出」的库状态，供打开入口的拒载用例使用。
+    //
+    // 这些方法 `#[doc(hidden)]` 且带 `test_` 前缀，是**有意**存在的公开面：
+    // 拒载逻辑只能靠「磁盘上有一个坏库」来验证，而坏库必须绕过正常写入流程
+    // 才能造出来。集成测试（`tests/m59_p2_grafeo_ownership_tests.rs`）在当前
+    // crate 结构下拿不到 `pub(crate)` 可见性，所以这里选择显式暴露而不另建
+    // 一套 feature 或给生产路径加后门开关。
+    // ------------------------------------------------------------------
+
+    /// 直接覆盖/新建一条 `IndexState` 记录（绕过一切校验）。
+    #[doc(hidden)]
+    pub fn test_force_state_record(&mut self, key: &str, value: &str) -> GraphStoreResult<()> {
+        // 定位表里没有这条 key 时 `put_state` 会新建节点并登记；已失效的记录
+        // （节点已被删但 key 还在表里）先摘掉，避免写到已删节点上。
+        if let Some(node_id) = self.meta_nodes.get(key).copied() {
+            if self.db.session().get_node(node_id).is_none() {
+                self.meta_nodes.remove(key);
+            }
+        }
+        self.put_state(key, value)
+    }
+
+    /// 直接删除一条 `IndexState` 记录（不存在即 no-op）。
+    #[doc(hidden)]
+    pub fn test_drop_state_record(&mut self, key: &str) -> GraphStoreResult<()> {
+        self.delete_state(key)
+    }
+
+    /// 读取一条 `IndexState` 记录的 value 原文；不存在为 `None`。
+    ///
+    /// 读磁盘节点而非缓存：验收「拒载后库内容有没有被补写覆盖」时，必须看到
+    /// 磁盘上的真实字节。
+    #[doc(hidden)]
+    pub fn test_state_record_value(&self, key: &str) -> Option<String> {
+        let node_id = *self.meta_nodes.get(key)?;
+        let node = self.db.session().get_node(node_id)?;
+        read_text(|prop| node.get_property(prop).cloned(), PROP_STATE_VALUE)
+    }
+
+    /// 取当前绑定，缺失时按「ownership 库缺绑定」报错。
+    fn require_ownership_binding(&self) -> GraphStoreResult<&ProjectBinding> {
+        self.project_binding
+            .as_ref()
+            .ok_or(GraphStoreError::InvalidArgument {
+            message:
+                "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership ledger requires an ownership-bound graph"
+                    .to_string(),
+        })
+    }
+
+    /// 初始化或严格校验 ownership marker。
+    ///
+    /// 内部两类错误按同一套稳定错误码归并（`GraphStoreError::code()` 只认
+    /// 变体、不认文本），因此统一用 `OpenFailed { reason }` 承载，reason 里带
+    /// `GRAPH_OWNERSHIP_SCHEMA_STALE` / `GRAPH_PROJECT_BINDING_*` 前缀，与 redb
+    /// 侧的 `anyhow::bail!` 文本保持同一套可 grep 的证据。
+    fn initialize_ownership(&mut self, binding: &ProjectBinding) -> GraphStoreResult<()> {
+        // 先取磁盘现状。`rebuild_lookups` 已经把 marker 与账本还原进缓存，
+        // 但**这里必须重新读一遍节点内容**，不能只看「缓存里有这个 key」：
+        // 缓存只说存在，说不了版本对不对。
+        let markers = self.disk_ownership_markers();
+        let has_any_marker = markers.iter().any(Option::is_some);
+
+        if !has_any_marker {
+            // 一个 marker 都没有：这是「从未启用过 ownership」的库。
+            // 只有在库本身为空时才允许初始化——已建好图却没 marker 的库，
+            // 账本从哪来无从证明，只能从源重建。
+            if self.ownership_database_is_populated()? {
+                return Err(ownership_stale(
+                    "GRAPH_OWNERSHIP_SCHEMA_STALE: existing graph has no source ledger; rebuild from source into a new graph path",
+                ));
+            }
+            return self.write_ownership_markers(binding);
+        }
+
+        // 有 marker：逐条严格校验，绝不补写覆盖。
+        self.validate_ownership_markers(binding)
+    }
+
+    /// 从磁盘节点读出 4 个 marker 的原始文本（顺序：ownership schema、
+    /// ledger 版本、binding schema、binding 值）。
+    ///
+    /// 直接读节点属性而不用 `self.meta_nodes` 定位表：调用点可能在
+    /// `rebuild_lookups` 之外的时机，且这里只需要「磁盘上到底写了什么」这一
+    /// 事实，不关心缓存。
+    fn disk_ownership_markers(&self) -> [Option<String>; 4] {
+        let read = |key: &str| -> Option<String> {
+            let node_id = *self.meta_nodes.get(key)?;
+            let node = self.db.session().get_node(node_id)?;
+            read_text(|prop| node.get_property(prop).cloned(), PROP_STATE_VALUE)
+        };
+        [
+            read(KEY_OWNERSHIP_SCHEMA_VERSION),
+            read(KEY_OWNERSHIP_LEDGER_VERSION),
+            read(KEY_PROJECT_BINDING_SCHEMA_VERSION),
+            read(KEY_PROJECT_BINDING),
+        ]
+    }
+
+    /// 库里是否已有任何持久化内容（节点、边、侧状态、账本都算）。
+    ///
+    /// 与 redb `ensure_or_initialize_ownership` 的 `populated` 判据对齐：判的是
+    /// 「这个库曾经存过东西」，不是「图好不好看」。`IndexState` 节点不能算进
+    /// 项目图，但属于库里已有的内容，必须算——否则一个只写过 checkpoint 的
+    /// 库会被误认为空库而被补上 ownership marker。
+    fn ownership_database_is_populated(&self) -> GraphStoreResult<bool> {
+        if !self.node_ids.is_empty() || self.edge_count()? > 0 {
+            return Ok(true);
+        }
+        Ok(!self.file_states.is_empty()
+            || !self.scanner_entries.is_empty()
+            || self.checkpoint.is_some()
+            || !self.ownership_ledgers.is_empty())
+    }
+
+    /// 空库初始化：按「账本记录先写、版本 marker 最后写」的顺序落盘。
+    ///
+    /// grafeo 在 `edge + storage` 特性集下没有事务，写序列本身没有原子性保证，
+    /// 所以只能靠**顺序**换取「失败后仍可判读」：
+    /// 1. 先把 4 个 marker 的旧记录清干净（正常情况下一个都没有）；
+    /// 2. 写空账本形状（此刻账本为空，本步实际不写任何记录）；
+    /// 3. **最后**写 4 个 marker。
+    ///
+    /// 反过来的话，中途崩溃会留下「标记齐了、账本却没有」的半 marker 库——
+    /// 这种库在下次打开时会被严格校验判成残缺而要求重建，等于把一次可重试的
+    /// 初始化失败升级成整库重建。按上面顺序，崩溃留下的只是「没有 marker 的
+    /// 空库」，下次打开重新初始化即可，代价为零。
+    fn write_ownership_markers(&mut self, binding: &ProjectBinding) -> GraphStoreResult<()> {
+        // 第 1 步：清掉可能残留的 marker / 账本记录。账本也一起清，
+        // 避免出现「marker 全新、账本却是上一轮遗留」的混合态。
+        let stale_keys: Vec<String> = self
+            .meta_nodes
+            .keys()
+            .filter(|key| is_ownership_marker_key(key) || key.starts_with(PREFIX_OWNERSHIP_LEDGER))
+            .cloned()
+            .collect();
+        for key in stale_keys {
+            self.delete_state(&key)?;
+        }
+        self.ownership_ledgers.clear();
+
+        // 第 2 步：写账本记录。初始化时账本恒为空，这一步是「保持形状正确」的
+        // 显式占位——将来若允许带初始账本初始化，写入点就在这里，且仍排在
+        // marker 之前。
+        for (origin_file, ledger) in self.ownership_ledgers.clone() {
+            self.put_ownership_ledger(&origin_file, &ledger)?;
+        }
+
+        // 第 3 步（最后一笔）：写 marker。走到这里账本已经就位，
+        // marker 一旦落盘就代表「这个库的 ownership 状态是完整的」。
+        self.put_state(
+            KEY_OWNERSHIP_SCHEMA_VERSION,
+            &OWNERSHIP_SCHEMA_VERSION.to_string(),
+        )?;
+        self.put_state(
+            KEY_OWNERSHIP_LEDGER_VERSION,
+            &OWNERSHIP_LEDGER_VERSION.to_string(),
+        )?;
+        self.put_state(
+            KEY_PROJECT_BINDING_SCHEMA_VERSION,
+            &PROJECT_BINDING_SCHEMA_VERSION.to_string(),
+        )?;
+        self.put_state(KEY_PROJECT_BINDING, binding.as_str())?;
+        Ok(())
+    }
+
+    /// 严格校验磁盘上的 marker 与本句柄的绑定是否匹配。
+    ///
+    /// 判定顺序刻意与 redb `validate_ownership_markers` 一致：先版本、再绑定、
+    /// 最后完整性。先报版本是因为「版本不认识」比「绑定不对」更靠上游——版本
+    /// 都不认识时谈绑定没有意义。
+    fn validate_ownership_markers(&self, binding: &ProjectBinding) -> GraphStoreResult<()> {
+        let [ownership, ledger_version, binding_schema, project] = self.disk_ownership_markers();
+
+        // 1) ownership schema 版本。缺失或不是当前值一律 STALE：旧实验库的
+        //    `ownership_schema_version=1` 没有可证明的账本，不得认作当前格式。
+        ensure_marker(
+            ownership.as_deref() == Some(OWNERSHIP_SCHEMA_VERSION.to_string().as_str()),
+            "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership schema marker is missing or incompatible",
+        )?;
+        // 2) 账本载荷版本。marker 存在但账本版本缺失/不符，说明 marker 与账本
+        //    不是同一版代码写的，账本内容不可解析。
+        ensure_marker(
+            ledger_version.as_deref() == Some(OWNERSHIP_LEDGER_VERSION.to_string().as_str()),
+            "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership ledger version marker is missing or incompatible",
+        )?;
+        // 3) 绑定 schema 版本。它是「绑定记录本身可解释」的前提。
+        ensure_marker(
+            binding_schema.as_deref() == Some(PROJECT_BINDING_SCHEMA_VERSION.to_string().as_str()),
+            "GRAPH_OWNERSHIP_SCHEMA_STALE: project binding schema marker is missing or incompatible",
+        )?;
+        // 4) 绑定值。缺 marker 报 REQUIRED（用绑定入口打开没有绑定的库），
+        //    绑定值不同报 MISMATCH（跨项目打开别人构建的库）。
+        let project = project.ok_or_else(|| {
+            ownership_stale("GRAPH_PROJECT_BINDING_REQUIRED: use a project-bound entry point")
+        })?;
+        ensure_marker(
+            project == binding.as_str(),
+            "GRAPH_PROJECT_BINDING_MISMATCH: open with the original project binding",
+        )?;
+        Ok(())
+    }
+
+    /// upsert 一条账本记录（`origin_file:` 前缀 + 来源文件路径）
+    fn put_ownership_ledger(
+        &mut self,
+        origin_file: &str,
+        ledger: &FileContributionLedger,
+    ) -> GraphStoreResult<()> {
+        let text =
+            serde_json::to_string(ledger).map_err(|err| GraphStoreError::SerializeFailed {
+                reason: format!("序列化来源账本 {origin_file} 失败：{err}"),
+            })?;
+        self.put_state(&ownership_ledger_key(origin_file), &text)
+    }
+
+    /// 把内存账本原样落到磁盘，并保证「账本 → marker」的写入顺序。
+    ///
+    /// 这一步是 `persist_index` 的尾部动作，也是本包最需要小心的地方：
+    /// grafeo 没有事务，任何一步失败都可能留下半状态。这里按下面的顺序换取
+    /// 失败后仍可判读的结果：
+    ///
+    /// 1. **先写/更新**新增与变更的账本记录；
+    /// 2. **再删除**已消失的账本记录；
+    /// 3. **最后**写 marker（版本不变时是幂等重写同一批值）。
+    ///
+    /// 为什么 marker 必须最后：marker 是「账本完整」的承诺。中途失败若停在
+    /// 1/2 之间，磁盘上账本可能是半新半旧，但 marker 还在（旧值没动），下次
+    /// 打开会读到半账本——所以顺序之外还要靠**提交整体重放**收敛：账本是
+    /// 全量替换语义（调用方 `replace_ownership_ledgers` 给的是完整快照），
+    /// 下一轮提交会把这份快照重新写一遍，届时缺失的记录会被补齐、多余的记录
+    /// 会被删除。而如果 marker 先写、账本没写完，判读方看到的是「承诺已给出、
+    /// 内容不齐」，连重放的机会都没有。
+    ///
+    /// 删除排在写入之后：先删后写的话，中途失败会让「本应保留的记录」暂时
+    /// 消失；先写后删则只是「旧记录多留一会儿」，两种都是半状态，但后者在
+    /// 崩溃后不影响已有键的解析（多出来的记录本身就是合法的账本条目）。
+    fn sync_ownership_records(&mut self) -> GraphStoreResult<()> {
+        if !self.ownership_enabled {
+            // 非 ownership 句柄不写 marker、也不碰账本记录。这里静默返回而不是
+            // 报错：`persist_index` 是所有后端共用的提交出口，普通扫描会走到
+            // 这里，报错等于让正常扫描失败。
+            return Ok(());
+        }
+        if !self.ownership_dirty {
+            return Ok(());
+        }
+        let binding = self.require_ownership_binding()?.clone();
+
+        // 提交前再校验一次快照：内存状态可能在 replace 之后被别处改过，
+        // 而 marker 一旦写下去就是对外承诺。
+        let snapshot = OwnershipLedgerSnapshot {
+            schema_version: OWNERSHIP_LEDGER_VERSION,
+            project_binding: binding.as_str().to_string(),
+            files: self.ownership_ledgers.clone(),
+        };
+        snapshot
+            .validate(&binding)
+            .map_err(|err| GraphStoreError::WriteFailed {
+                reason: format!("提交前来源账本校验失败：{err:#}"),
+            })?;
+
+        // 1) 新增/更新的账本记录先落盘。
+        for (origin_file, ledger) in self.ownership_ledgers.clone() {
+            self.put_ownership_ledger(&origin_file, &ledger)?;
+        }
+
+        // 2) 删除磁盘上已不再属于本快照的账本记录。判据是「当前磁盘有、快照里
+        //    没有」。逐个按 key 删而不是先清空再重建：账本可能很大，清空重建会
+        //    在崩溃时把全部账本一起丢掉，而这里最多留下几条已失效条目。
+        let live_keys: Vec<String> = self
+            .meta_nodes
+            .keys()
+            .filter(|key| key.starts_with(PREFIX_OWNERSHIP_LEDGER))
+            .filter(|key| {
+                let origin = key.trim_start_matches(PREFIX_OWNERSHIP_LEDGER);
+                !self.ownership_ledgers.contains_key(origin)
+            })
+            .cloned()
+            .collect();
+        for key in live_keys {
+            self.delete_state(&key)?;
+        }
+
+        // 3) 最后写 marker：走「已存在则原地改值、不存在则新建」的幂等路径，
+        //    顺序仍是 schema → ledger → binding schema → binding 值，
+        //    与 `write_ownership_markers` 完全一致（两个写入点必须同序，
+        //    否则两处崩溃窗口的形状会不一样，排错时要分别记两套事实）。
+        self.put_state(
+            KEY_OWNERSHIP_SCHEMA_VERSION,
+            &OWNERSHIP_SCHEMA_VERSION.to_string(),
+        )?;
+        self.put_state(
+            KEY_OWNERSHIP_LEDGER_VERSION,
+            &OWNERSHIP_LEDGER_VERSION.to_string(),
+        )?;
+        self.put_state(
+            KEY_PROJECT_BINDING_SCHEMA_VERSION,
+            &PROJECT_BINDING_SCHEMA_VERSION.to_string(),
+        )?;
+        self.put_state(KEY_PROJECT_BINDING, binding.as_str())?;
+
+        self.ownership_dirty = false;
+        Ok(())
     }
 
     /// 在只读会话里执行一条 GQL 查询，最多返回 `max_rows` 行（M59-3 C4）。
@@ -331,6 +888,10 @@ impl GrafeoGraphStore {
             file_states: HashMap::new(),
             scanner_entries: HashMap::new(),
             checkpoint: None,
+            project_binding: None,
+            ownership_enabled: false,
+            ownership_ledgers: BTreeMap::new(),
+            ownership_dirty: false,
             dirty_nodes: HashSet::new(),
             removed_nodes: HashSet::new(),
         }
@@ -429,6 +990,33 @@ impl GrafeoGraphStore {
                     reason: format!("还原 diff-refresh checkpoint 失败：{err}"),
                 }
             })?);
+        } else if is_ownership_marker_key(&key) {
+            // ownership marker（4 个单例）在打开时只登记定位、不解释内容：
+            // 内容校验有唯一出口 `validate_ownership_markers`，那里按绑定逐条
+            // 比版本号并给出 `GRAPH_OWNERSHIP_SCHEMA_STALE` /
+            // `GRAPH_PROJECT_BINDING_*` 稳定错误。在这里再判一次会让错误码
+            // 变成 `GRAPH_DB_CORRUPTED` 的形态，调用方（CLI/诊断）拿不到
+            // 「重建库」这个可执行结论。
+        } else if let Some(origin_file) = key.strip_prefix(PREFIX_OWNERSHIP_LEDGER) {
+            // 账本记录按来源文件路径还原。这里做两件校验：JSON 能解出来、
+            // 且 payload 里的 `origin_file` 与 key 的后缀一致（与 redb
+            // `load_ownership_ledgers_from_path` 的同类断言同口径）。
+            // 不一致意味着 key 与内容已经分叉，按损坏处理比「信 key 丢 payload」
+            // 或「信 payload 丢 key」都诚实。
+            let ledger: FileContributionLedger =
+                serde_json::from_str(&value).map_err(|err| GraphStoreError::DeserializeFailed {
+                    reason: format!("还原来源账本 {origin_file} 失败：{err}"),
+                })?;
+            if ledger.origin_file != origin_file {
+                return Err(GraphStoreError::Corrupted {
+                    reason: format!(
+                        "来源账本 {origin_file} 的 payload origin_file 是 {}，与 key 不一致",
+                        ledger.origin_file
+                    ),
+                });
+            }
+            self.ownership_ledgers
+                .insert(ledger.origin_file.clone(), ledger);
         } else {
             return Err(GraphStoreError::Corrupted {
                 reason: format!("未知索引状态 key：{key}"),
@@ -750,6 +1338,9 @@ impl IndexStateStore for GrafeoGraphStore {
     /// 与 redb 的差异：grafeo 无事务，逐条写就是提交本身——函数中途失败会
     /// 留下部分落库的侧状态。这与 redb 单事务的原子性不同，但各条记录
     /// 互相独立、幂等可重放，下轮提交自然会补齐（见类型文档的崩溃窗口说明）。
+    ///
+    /// ownership 句柄（`open_with_ownership`）在侧状态之后追加一段账本同步，
+    /// 写入顺序与失败语义见 `sync_ownership_records`。
     fn persist_index(&mut self, commit: IndexCommit) -> GraphStoreResult<IndexReport> {
         let IndexCommit {
             file_states,
@@ -819,6 +1410,13 @@ impl IndexStateStore for GrafeoGraphStore {
             None => self.delete_state(KEY_DIFF_REFRESH_CHECKPOINT)?,
         }
         self.checkpoint = checkpoint;
+
+        // M59 S2 P2-1：账本与 marker 的落盘排在侧状态之后、清脏集合之前。
+        // 排在侧状态之后的理由：账本是「这些文件贡献了哪些事实」的记录，
+        // 事实本身（节点/边/file_states）先落到库里，账本才有指向的对象；
+        // 万一账本写失败，留下的也只是「图新、账本旧」，下轮全量重放即可收敛。
+        // 非 ownership 句柄在这里是 no-op，普通扫描不受影响。
+        self.sync_ownership_records()?;
 
         self.dirty_nodes.clear();
         self.removed_nodes.clear();

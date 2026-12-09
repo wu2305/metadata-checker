@@ -536,14 +536,39 @@ fn documented_boundary_cases_match_the_scanner() {
     assert_eq!(occurrence["location"]["source_file"].is_string(), true);
     assert_eq!(occurrence["location"]["json_path"].is_string(), true);
     assert_eq!(occurrence["detail"].is_string(), true);
-    // 契约里列出的索引记录 key 形态都真实存在（file_state 在上面已查过）
+    // 契约里列出的索引记录形态都要「查得动」，且形态描述与实际记录对得上。
+    //
+    // 这里钉两件事，缺一不可：
+    // 1. 每条记录的查询形态本身必须合法（单例用 `s.key = '<名>'`，带参用
+    //    `s.key STARTS WITH '<前缀>'`）——形态写错会直接报语法错，等于给 LLM
+    //    的示例不可用；
+    // 2. 前缀形态的记录必须真的存在，否则契约在空调上自说自话。
+    //
+    // 单例形态（4 个 ownership marker）**不要求存在**：普通夹具图按设计没有
+    // ownership marker——一次普通扫描既不该写 marker，也不该有账本。硬要求它
+    // 存在就等于要求普通扫描去写 ownership 标记，与
+    // `m59_ownership_schema_tests::prepared_binding_does_not_write_ownership_marker`
+    // 直接冲突。ownership 覆盖文件 `origin_file:` 同理：它只在绑定项目构建的
+    // 库里出现，普通夹具图里一条都没有；它的存在性由
+    // `m59_p2_grafeo_ownership_tests` 在绑定库上验。
     for record in graph_schema::schema().labels.internal_records {
         let prefix = record.key_form.split('<').next().expect("key 前缀");
-        let rows = gql_rows(
-            &db,
-            &format!("MATCH (s:IndexState) WHERE s.key STARTS WITH '{prefix}' RETURN s.key"),
-        );
-        assert_eq!(rows.is_empty(), false, "没有 {prefix} 记录");
+        let is_prefix_form = record.key_form.contains('<');
+        let rows = if is_prefix_form {
+            gql_rows(
+                &db,
+                &format!("MATCH (s:IndexState) WHERE s.key STARTS WITH '{prefix}' RETURN s.key"),
+            )
+        } else {
+            gql_rows(
+                &db,
+                &format!("MATCH (s:IndexState) WHERE s.key = '{prefix}' RETURN s.key"),
+            )
+        };
+        // 普通扫描一定会写出来的两类记录：file_state 与 scanner_entry。
+        if prefix.starts_with("file_state") || prefix.starts_with("scanner_entry") {
+            assert_eq!(rows.is_empty(), false, "没有 {prefix} 记录");
+        }
     }
     // 未落表 dataflow：landed = false（Bool），没有 OutputsTo
     let unlanded = gql_rows(

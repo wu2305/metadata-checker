@@ -1294,6 +1294,31 @@ const LABELS: GraphLabels = GraphLabels {
             meaning: "Scan diagnostics of one file: what the scanner could not use. This is where an unresolved link or embed target, a duplicate component id or a parse failure is recorded.",
             value_shape: "JSON: counts unrecognized_container_key, duplicate_component_id, parse_failed, unresolved_reference, and occurrences, an array with one item per problem: code (SCANNER_UNRESOLVED_REFERENCE, ...), location {source_file, node_id, json_path}, detail (the reason).",
         },
+        IndexStateRecord {
+            key_form: "origin_file:<file path>",
+            meaning: "Source contribution ledger of one file, on an ownership-bound graph (.grafeo opened with a project binding). It records what that file contributed: entity definitions, references and edge facts. Its presence is what makes a source revocation possible without touching other files' facts; a graph without these records has no provable provenance, so an empty one plus ownership markers is the normal state of a fresh ownership database.",
+            value_shape: "JSON: origin_file (equal to the key suffix), revision, entities (array of {origin_file, kind: Definition|Reference, node}), edges (array of {origin_file, edge}).",
+        },
+        IndexStateRecord {
+            key_form: "ownership_schema_version",
+            meaning: "Single record: the ownership schema marker of an ownership-bound graph. Present means this database claims to carry source ledgers. A graph with figures but neither this nor the other ownership markers is rejected as having no source ledger; an ownership database opened without the markers is rejected too. These markers are written last, after the ledgers, because there are no transactions here.",
+            value_shape: "Plain text holding an integer (currently 2), not JSON.",
+        },
+        IndexStateRecord {
+            key_form: "ownership_ledger_version",
+            meaning: "Single record: the payload version of the source ledgers above. A marker whose payload version is missing or different was written by another version of the code, so the ledgers cannot be read.",
+            value_shape: "Plain text holding an integer (currently 1), not JSON.",
+        },
+        IndexStateRecord {
+            key_form: "project_binding_schema_version",
+            meaning: "Single record: the version of the project binding record below. It says the binding itself can be interpreted.",
+            value_shape: "Plain text holding an integer (currently 1), not JSON.",
+        },
+        IndexStateRecord {
+            key_form: "project_binding",
+            meaning: "Single record: which project this graph belongs to. Opening an ownership database with a different binding is rejected rather than silently reading another project's facts.",
+            value_shape: "Plain text: the project binding string, not JSON.",
+        },
     ],
 };
 

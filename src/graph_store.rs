@@ -107,6 +107,50 @@ impl fmt::Display for GraphStoreError {
 
 impl std::error::Error for GraphStoreError {}
 
+impl GraphStoreError {
+    /// 错误文本里的稳定错误码是不是**正好** `code`。
+    ///
+    /// 为什么需要它：`code()` 只按变体取码，而 ownership 的三类拒载
+    /// （`GRAPH_OWNERSHIP_SCHEMA_STALE` / `GRAPH_PROJECT_BINDING_REQUIRED` /
+    /// `GRAPH_PROJECT_BINDING_MISMATCH`）写在 `reason` 文本里——它们共用一个
+    /// 变体（`OpenFailed`），变体名区分不出来。evidence 形态与 redb 侧
+    /// `anyhow::bail!("GRAPH_...")` 同属「稳定错误码 + 说明」的一段文本。
+    ///
+    /// 判定不是子串包含，而是「`code` 后面紧跟文本结束、`:`、空白或另一种
+    /// 非码字符」：错误码常量之间有真前缀关系（`GRAPH_PROJECT_BINDING` 是
+    /// REQUIRED 与 MISMATCH 的公共前缀），裸 `contains` 会让
+    /// `reason_code_is("GRAPH_PROJECT_BINDING")` 同时命中两种语义完全不同的
+    /// 拒载，测试里用宽码就会变成假绿。写成边界比对后，「查父前缀」不再是
+    /// 一次悄悄放水的匹配，而是明确不成立。
+    ///
+    /// 只服务测试与诊断读取，别让生产控制流依赖文本：`reason` 是给人看的
+    /// 说明，改措辞不该改程序行为。
+    pub fn reason_code_is(&self, code: &str) -> bool {
+        if code.is_empty() {
+            return false;
+        }
+        let text = self.to_string();
+        text.match_indices(code).any(|(start, _)| {
+            // 码的左边界同样要比：否则 `FOO_GRAPH_OWNERSHIP_SCHEMA_STALE`
+            // 这类拼接文本会命中后缀。
+            let left_ok =
+                start == 0 || !text[..start].chars().next_back().is_some_and(is_code_char);
+            let rest = &text[start + code.len()..];
+            let right_ok = !rest.chars().next().is_some_and(is_code_char);
+            left_ok && right_ok
+        })
+    }
+}
+
+/// 稳定错误码允许出现的字符：大写字母、数字、下划线。
+///
+/// 用它划边界而不是枚举分隔符：错误码的书写规则（`GRAPH_...` / `SCANNER_...`
+/// / `GQL_...`）比分隔符集合稳定得多，`reason_code_is("GRAPH_DB")` 因此不会
+/// 命中 `GRAPH_DB_CORRUPTED`。
+fn is_code_char(ch: char) -> bool {
+    ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_'
+}
+
 /// `.grafeo` 扩展名是图后端选择器。
 ///
 /// grafeo 对新路径按扩展名选存储格式，单文件格式只认 `.grafeo`
