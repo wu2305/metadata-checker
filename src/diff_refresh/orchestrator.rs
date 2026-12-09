@@ -31,7 +31,7 @@ use super::tick::run_tick_loop_with_hooks;
 use super::types::{DiffRefreshCheckpoint, MetaFilesWatermark, SourceCursor};
 use crate::diff_refresh::DiffRefreshTickReport;
 use crate::graph_store::{IndexCommit, PersistCommitStore, PersistReport};
-use crate::runtime::{BatchWarmReport, GraphRuntime, RuntimeMode};
+use crate::runtime::{BatchWarmReport, GraphRuntime, RuntimeMode, RuntimeReadModel};
 use crate::scanner::indexer::ProjectIndexer;
 use crate::session::RefreshScope;
 use crate::session::SessionManager;
@@ -619,7 +619,10 @@ impl DiffRefreshOrchestrator {
                 // re-warm 目标：当前 warm cache 中受影响页面的 (page_id, budget) 条目；
                 // 只保留仍存在于候选图中的页面——被删页/改名旧路径页不应被重建 cache
                 let mut rewarm_targets =
-                    self.collect_rewarm_targets(&replacement.invalidated_pages);
+                    Self::collect_rewarm_targets(
+                        runtime_cell.borrow().read_model.as_ref(),
+                        &replacement.invalidated_pages,
+                    );
                 rewarm_targets.retain(|(page_id, _)| {
                     matches!(
                         prepared.graph.as_read_store().get_node(page_id),
@@ -1070,8 +1073,16 @@ impl DiffRefreshOrchestrator {
     }
 
     /// 收集 re-warm 目标：当前 warm cache 中受影响页面的 (page_id, budget)。
-    fn collect_rewarm_targets(&self, invalidated_pages: &[String]) -> Vec<(String, String)> {
-        let Some(read_model) = self.runtime.read_model.as_ref() else {
+    ///
+    /// `read_model` 由调用方给出而不是读 `self.runtime`：这个函数在「图后端释放
+    /// 窗口」里被调用，而窗口内 `self.runtime` 是一份占位值（真 runtime 在
+    /// `Rc<RefCell<..>>` 里）。用它读出的 targets 永远是空集——warm 会静默变成
+    /// 什么都不做，而 `warm_failures` 也会随之永远为空。
+    fn collect_rewarm_targets(
+        read_model: Option<&Arc<RuntimeReadModel>>,
+        invalidated_pages: &[String],
+    ) -> Vec<(String, String)> {
+        let Some(read_model) = read_model else {
             return Vec::new();
         };
         let mut targets: Vec<(String, String)> = read_model
