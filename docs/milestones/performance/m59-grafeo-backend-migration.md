@@ -1204,3 +1204,163 @@ grafeo 在 `edge + storage` 特性集下没有事务。ownership 路径的重建
 - S2 整体仍未通过：`docs/plans/2026-09-06-m59-grafeo-implementation-plan.md` 的
   「完整来源矩阵 / 跨页局部模型隔离」验收要求逐项 source-gold 核对，本包只证明
   两后端一致，不代替 source gold。
+
+## 2026-12-09 阶段 S2 P2-3：diff-refresh 持久化抽象与 Grafeo 候选 prepare/install 接线
+
+前序：P2-1（PR #57）落盘层、P2-2（PR #59）ownership 扫描侧。本包解除
+`PreparedIndexUpdate` / `PersistFn` / `prepare_replacement` / `install_replacement`
+对 redb `GraphDB` 的硬绑定，使 `.grafeo`（普通库与项目绑定 ownership 库）能跑通
+`prepare` → `prepare_replacement` → `persist` → `install_replacement` 闭环。
+
+### 做了什么
+
+- **`graph_store.rs`**
+  - 新增提交契约 `PersistCommitStore::persist_commit(&mut self, &IndexCommit)`。
+    与 `IndexStateStore::persist_index` 分开：后者是**扫描编排**的提交出口（返回文件
+    口径 `IndexReport`），前者给 diff-refresh 返回**提交成本**。合成一条会让所有扫描
+    调用点白算成本，而让 diff-refresh 继续调 `GraphDB::persist_commit` 正是要解除的绑定。
+  - 新增候选图枚举 `IndexedGraph { Redb(GraphDB), Grafeo(GrafeoGraphStore) }`。
+    **不用 `Box<dyn ...>`**：候选图要在 `prepare`（构建）→ `prepare_replacement`（只读借）
+    → `persist`（可写借）→ `install_replacement`（所有权移交）之间走一圈，trait object
+    在这段上必然撞「借出去又想要回来」。枚举把后端身份留在类型里，三段借用各 match
+    一次即可。整条枚举随「至少一个后端」门控——两个变体都被 cfg 掉时它会变成空枚举，
+    所有 `match` 变成不可满足匹配，browser-wasm 构建直接编译不过（已踩，见下方验证）。
+  - `PersistReport` 的 redb 专属字段收进 `BackendPersistFacts { bytes_written,
+    v2_shadow_state }`，整体是 `Option`：grafeo 提交返回 `None`。**不填 0 / `Current`
+    这类占位值**——那等于宣称「写了 0 字节、影子层最新」。用 `Option<结构>` 而不是两个
+    平铺 `Option` 字段：两者同生同灭，平铺会让「一个有值另一个没有」在类型上合法。
+- **`graph_redb.rs` / `graph_grafeo.rs`**：各自 thin wrapper 实现 `PersistCommitStore`。
+  grafeo 侧复用 `persist_index` 的直写序列，`dirty_edges` 按「全量重写路径」口径报当前图
+  边总数（与 redb 收到 `delta = None` 时一致），不谎称 0。
+- **`scanner/indexer.rs`**：`prepare_internal` 按扩展名分流（`open_candidate_graph`），
+  移除 `.grafeo` 的 `GRAPH_BACKEND_UNSUPPORTED` 拦截；apply 段改走
+  `candidate_scan_store(&mut graph) -> &mut dyn IndexScanStore`，与 `scan_store_body`
+  共用同一条契约。`PreparedIndexUpdate.graph: GraphDB` → `IndexedGraph`。
+- **`diff_refresh/orchestrator.rs`**：`PersistFn` 入参 `&mut GraphDB` →
+  `&mut dyn PersistCommitStore`。**两条路径的语义差异刻意保留**：synchronous 提交
+  `candidate`（先落库后 install，失败时活图不动）；deferred 提交 runtime 活图
+  （`persist_pending`）。合并成「永远提交候选图」会让 deferred 下一轮丢掉活图上的累积改动。
+  bootstrap 的 checkpoint-only 提交也从 `persist_with_checkpoint` 改为构造
+  `IndexCommit { delta: None, 无 dirty }` 走同一份契约。
+- **`runtime.rs`**
+  - `prepare_replacement(&self, candidate: &dyn GraphReadStore, ...)`：三个派生索引本来
+    就在 `&dyn GraphReadStore` 上增量更新，收窄签名只是把语义约束说清楚（不得改候选图）。
+  - `install_replacement(IndexedGraph, PreparedRuntimeReadModel)`：新增
+    `IndexedGraph::into_runtime_backend`（纯所有权移交，不重新打开）与
+    `RuntimeGraphBackend::take_and_close`。
+  - **Grafeo 句柄关闭责任**：`install_replacement` 在覆盖 `self.graph` **之前**先
+    `close()` 旧句柄（落 checkpoint + 释放排他文件锁）。关闭失败不返回 Err，降级成固定
+    `GRAPH_BACKEND_CLOSE_FAILED` 诊断——install 的契约是「只 move 已准备对象」，引入可失败
+    动作会让「durable 已提交、运行时还是旧图」的调用方卡在半途。
+  - 新增 `RuntimeGraphBackend::Closed` 瞬态变体：close 与赋新之间需要一个同类型替身
+    （`std::mem::replace`）。选显式变体而非 `Option`：`Option` 会让所有读路径多一层
+    `unwrap` 或静默降级，而这里的不变式是「出了 install 就绝不为 Closed」。撞上它按
+    `GRAPH_BACKEND_CLOSED` 响亮失败，不静默返回空图。
+  - `ownership_ledgers()` 的 grafeo 分支从恒 `None` 改为走 `OwnershipStore` 契约。
+    这是本包能让冲突诊断透出的前提——否则库里有冲突账本、status 说没有。
+  - 带 `project_binding` 的 `.grafeo` 改走 `GrafeoGraphStore::open_with_ownership`
+    （此前整条 bail）。用 `open_with_ownership` 而非 `open_read_only_with_ownership`：
+    写者未干净退出时的 WAL 回放要带写会话。
+
+### 一个必须说清的语义差异：grafeo 的 `prepare` 是直写
+
+redb 的候选图是纯内存 `GraphDB`，「prepare 不落盘」成立。**grafeo 没有内存候选形态**——
+`upsert_node` 直接进 WAL 与容器，`prepare` 结束时节点已经落在候选文件里。这不是本包引入
+的缺陷，是直写后端的固有形态，本包如实记录、不在测试里用「文件为空」这类假判据掩盖它。
+
+后果：synchronous 路径若在 `persist` 阶段失败，grafeo 的候选文件里已经有一份**未带
+checkpoint** 的图。**崩溃恢复 / 按 `origin_file` 的孤儿 GC 留给 P2-4**，本包不假装有原子性。
+
+### 一个必须说清的锁约束：grafeo 排他锁要求先放开读侧句柄
+
+grafeo 对单文件库取**排他文件锁**（`try_lock_exclusive`），只要本进程句柄还在，**同进程内**
+另一个指向同一路径的句柄也打不开（`database file is locked by another process`）。
+而 diff-refresh 的 `prepare` 恰恰要在同一个文件上开可写候选图。
+
+因此编排器在第 4 步之前调用 `runtime.release_graph_lock()`（新增；redb 是 no-op），
+grafeo 后端先把读侧句柄 `close()` 掉，本轮从 `prepare` 到 `install_replacement` 之间
+runtime 的图处于 `Closed`。**窗口内不得读 runtime 图**，代码顺序保证只在 install 之后读
+（第 5 步只用 `prepared.graph` 与 read model；第 6/7 步的全部读都在 install 之后）。
+
+同步 `persist` 失败时**必须把候选图装回去**（`install_replacement` 后再返回 Err），否则
+runtime 会永久停在 `Closed`，下一轮所有读路径都报 `GRAPH_BACKEND_CLOSED`。
+
+### 行为变更（显式记录）
+
+三条 fail-closed 用例反转成正面验收，**不是删除，是判据从「必须拒绝」换成「拒绝之外
+的那部分必须为真」**：
+
+1. `m59_c2_grafeo_import_tests::prepare_on_grafeo_path_fails_closed` →
+   `prepare_on_grafeo_path_builds_candidate_and_persists`：候选图确实是
+   `IndexedGraph::Grafeo`、与 redb 候选图逐属性一致、提交后 reopen 读回同一张图与
+   file states。并如实断言 grafeo 的直写语义（关句柄后文件里已是同一张图）。
+2. `m59_p2_2_grafeo_ownership_scan_tests::prepare_still_fails_closed_on_grafeo` →
+   `prepare_for_project_on_grafeo_runs_and_persists_ledgers`：候选图带 `origin_file`、
+   与 redb 一致、提交后 reopen 能读回账本，且错绑定/未绑定在 prepare 入口仍被拒。
+3. `m59_c3_grafeo_query_tests::grafeo_runtime_with_project_binding_fails_closed` →
+   拆成两条：无账本的普通 `.grafeo` 用绑定入口打开仍是 `GRAPH_OWNERSHIP_SCHEMA_STALE`
+   （P2-1 的闸，不是「不支持 grafeo」）；真用 ownership 扫描建出的绑定库**能**加载，
+   且 `ownership_ledgers()` 不是 `None`。
+
+`m59_c3_grafeo_query_tests::grafeo_runtime_diff_refresh_persist_fails_closed` →
+`grafeo_runtime_rejects_redb_handle_but_exposes_persist_contract`：`graph_db_mut`
+（要 redb 型别的调用方）继续拒绝，`commit_store_mut`（diff-refresh 实际入口）必须可用。
+
+### 验证（workspace `cnb-02u-1k9dc5bma`）
+
+- `cargo fmt --check`：通过。
+- `cargo check --all-targets`：通过。
+- `cargo test --features cli-local --lib`：**213 passed**。
+- 指定套件（15 个 test target，全绿）：
+  `m54_diff_refresh_orchestrator_tests` 12、`m54_diff_refresh_prepare_tests` 4、
+  `m54_diff_refresh_types_tests` 4、`m54_diff_refresh_mirror_tests` 5、
+  `m56_incremental_persist_tests` 7、`m56_persist_report_tests` 5、
+  `m57_incremental_read_model_tests` 3、`m57_tick_loop_tests` 4、
+  `m58_3_pr2_diff_refresh_scanner_persistence_tests` 5、
+  `m59_2_bootstrap_retry_tests` 7、`m59_2_refresh_checkpoint_tests` 8、
+  `runtime_tests` 全绿、`m59_c2_grafeo_import_tests` 9、
+  `m59_p2_2_grafeo_ownership_scan_tests` 8、`m59_p2_3_grafeo_diff_refresh_tests` 3。
+- 影响面追加（15 个 target 全绿）：`m59_c1_grafeo_store_tests`、`m59_c3_grafeo_query_tests` 8、
+  `m59_c4_grafeo_gql_tests`、`m59_b1_graph_store_contract_tests`、
+  `m59_b5_full_vs_incremental_diff_tests`、`m59_p2_grafeo_ownership_tests`、
+  `m59_ownership_schema_tests`、`m57_ai_contract_tests`、`m54_m56_followup_tests`、
+  `m56_v2_stale_rebuild_tests`、`m55_delete_invalidation_tests`、
+  `m55_page_dependency_index_tests`、`m59_b3_tbl_parse_failure_tests`、
+  `m59_2_identity_and_refresh_tests`、`m59_2_target_resolution_tests`。
+- `cargo check --no-default-features --features browser-wasm --target wasm32-unknown-unknown`：
+  通过；warning 数 **11**，与基线（`42368d0`）同为 11，无新增。
+
+### 新增测试：`m59_p2_3_grafeo_diff_refresh_tests`（3 条）
+
+1. `grafeo_plain_diff_refresh_matches_redb_across_three_rounds`；
+2. `grafeo_ownership_diff_refresh_matches_redb_across_three_rounds`；
+3. `grafeo_ownership_runtime_still_rejects_wrong_or_missing_binding`。
+
+前两条共用同一个流程函数（`diff_refresh_lifecycle`）：修改 / 新增 / 删除**三轮** refresh，
+每轮逐项比对 redb 与 grafeo 的**图快照（含 `origin_file`）、file states、scanner 诊断、
+checkpoint、page 查询稳定语义视图**；ownership 主线额外比**账本**并要求已删除文件的账本
+记录一并消失。轮间 `close()` 重开后断言持久事实仍在，最后跑一轮空 ChangeSet 断言不改变
+任何事实。用 synchronous 持久化模式跑——deferred 会攒单轮脏节点，测不出单轮语义。
+
+第三条是绑定闸：错绑定 → `GRAPH_PROJECT_BINDING_MISMATCH`，未绑定 →
+`GRAPH_PROJECT_BINDING_REQUIRED`，正确绑定 → 能加载且账本可读。
+
+### 实测体积（`cargo build --release`，同工具链、同 workspace、`CARGO_TARGET_DIR=target/cnb/workspace`）
+
+| 提交 | 字节 | 相对 P2-2 |
+|---|---|---|
+| `42368d0`（P2-2） | 8,312,272 | 基线 |
+| 本包 | 8,316,512 | **+4,240 B（+0.05%）** |
+
+零新增依赖、`Cargo.lock` 不变；增量是提交契约与候选图枚举的分派代码。
+
+### 边界
+
+- `reload()` 在 `.grafeo` 上仍显式拒绝（C3 边界不变）。这与本包不冲突：
+  diff-refresh 的图更新走 `install_replacement`（同进程内移交**候选句柄**），
+  不是 `reload`（重开磁盘文件）。前者在 grafeo 上成立，后者物理上不成立。
+- **崩溃恢复、按 `origin_file` 的孤儿 GC、事务补偿仍是 P2-4**。本包只在
+  `prepare` 直写窗口与 `apply_ownership_changes` 的注释里如实标注，不加恢复判据。
+- S2 整体仍未通过：`docs/plans/2026-09-06-m59-grafeo-implementation-plan.md` 的
+  「完整来源矩阵 / 跨页局部模型隔离」验收要求逐项 source-gold 核对，本包只证明两后端
+  一致、通路闭环，不代替 source gold。

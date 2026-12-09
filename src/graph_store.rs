@@ -611,6 +611,12 @@ impl IndexedGraph {
     /// 这是 **synchronous 路径**的语义：先把候选图落成 durable，之后才允许
     /// `install_replacement` 把它换成运行时活图。deferred 路径不经过这里，
     /// 它直接提交运行时持有的活图（见 `diff_refresh` 编排器）。
+    ///
+    /// 无事务边界（诚实记录，不在本包修）：grafeo 提交是逐条直写，中途失败会留下
+    /// 部分落库的侧状态；而 grafeo 的候选 `prepare` 本身就是直写，所以 synchronous
+    /// 路径在 `persist` 失败时，候选文件里可能已有一份未带 checkpoint 的图。
+    /// 重放靠「checkpoint 未推进 ⇒ 下一轮同一批事件重投」收敛；崩溃恢复与按
+    /// `origin_file` 的孤儿清理是 P2-4。
     pub fn persist_commit(&mut self, commit: &IndexCommit) -> GraphStoreResult<PersistReport> {
         match self {
             #[cfg(feature = "cli-local")]
