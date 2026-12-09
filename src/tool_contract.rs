@@ -107,6 +107,20 @@ pub enum ToolErrorCode {
     GraphReloadFailed,
     HumanModeNotSupported,
     QueryFailed,
+    /// 图库的库级前提不成立，只能从源重建或换绑定入口（M59 S2 P2-3 复核 P1-4）。
+    ///
+    /// 四类具体码（`GRAPH_SCHEMA_STALE` / `GRAPH_OWNERSHIP_SCHEMA_STALE` /
+    /// `GRAPH_PROJECT_BINDING_REQUIRED` / `GRAPH_PROJECT_BINDING_MISMATCH`）共用一个
+    /// 变体，靠 `ToolError.message` 里的稳定码前缀区分——理由与
+    /// [`crate::graph_store::GraphStoreError::StableCode`] 相同。
+    ///
+    /// 为什么不干脆让它们各自成一个变体：这四个码的处置方向只有两条（重建库 /
+    /// 换入口），而 `as_str()` 是给机器读的稳定出口，变体数量翻四倍换不来任何
+    /// 分流能力——调用方真正要 grep 的那串码还在 message 里。
+    ///
+    /// 为什么不复用 `InvalidArgument`：这四类失败跟「参数非法」根本不是一回事，
+    /// 重传同样的参数永远不对，压成 `INVALID_ARGUMENT` 会诱导调用方在原地重试。
+    GraphSchemaStale,
     InternalError,
 }
 
@@ -125,6 +139,10 @@ impl ToolErrorCode {
             ToolErrorCode::GraphReloadFailed => "GRAPH_RELOAD_FAILED",
             ToolErrorCode::HumanModeNotSupported => "HUMAN_MODE_NOT_SUPPORTED",
             ToolErrorCode::QueryFailed => "QUERY_FAILED",
+            // 变体级的码只表达「库级前提不成立」这一类；具体是哪一个（STALE 还是
+            // BINDING_*）由 message 里的稳定码给出——`as_str()` 是 `&'static str`
+            // 出口，装不下四个运行期才确定的码，硬塞一个不代表全部。
+            ToolErrorCode::GraphSchemaStale => "GRAPH_SCHEMA_PRECONDITION_FAILED",
             ToolErrorCode::InternalError => "INTERNAL_ERROR",
         }
     }

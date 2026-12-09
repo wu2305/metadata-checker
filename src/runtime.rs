@@ -1477,6 +1477,14 @@ impl GraphRuntime {
             })
         };
         self.graph = reopened;
+        // M59 S2 P2-3 复核 P1-2：重开成功 ⇒ 摘掉此前的 `GRAPH_BACKEND_REOPEN_FAILED`。
+        //
+        // 那条诊断的语义是「**当下**装不回句柄，所有读路径都会失败」。句柄既然
+        // 装回来了，它就成了一条僵尸诊断：`status()` 与每次 `query()` 都会把它
+        // 当现行 warning 继续返回，调用方据此以为库仍不可用，而实际上早就恢复了。
+        // 诊断要么真实、要么不存在，不能让一次已修复的失败长期挂在对外状态上。
+        self.load_diagnostics
+            .retain(|diag| diag.code != crate::diagnostics::CODE_GRAPH_BACKEND_REOPEN_FAILED);
         // 重开的句柄来自 durable，图内容可能与 `Closed` 之前的活图不同（正是
         // 失败轮的意义），账本与冲突结论必须按新句柄重算，不能留着旧口径。
         self.refresh_ownership_conflicts();
@@ -1540,9 +1548,14 @@ impl GraphRuntime {
 
     /// M59 S2 P2-3 复核（P0-1）：重开读侧句柄失败时记录稳定 warning。
     ///
-    /// 走到这里意味着 runtime 将在进程剩余生命周期内持续不可用（所有读路径
-    /// 报 `GRAPH_BACKEND_CLOSED`），所以必须留下诊断，而不是只把错误吞进
-    /// 一次性的 `Err`。同 code 先移除再追加，重复失败不堆叠。
+    /// 走到这里意味着 runtime **此刻**不可用（所有读路径报
+    /// `GRAPH_BACKEND_CLOSED`），所以必须留下诊断，而不是只把错误吞进一次性的
+    /// `Err`。同 code 先移除再追加，重复失败不堆叠。
+    ///
+    /// 「此刻」而不是「直至进程结束」：恢复入口不止这一处，
+    /// `reopen_graph_backend` 在本次调用、下一轮 `refresh_once` 开头、以及
+    /// 「释放窗口」的 guard `Drop` 里都会再试一遍；任一成功即由
+    /// `reopen_graph_backend` 摘掉本条诊断（见那里的 retain）。
     pub fn mark_graph_backend_reopen_failed(&mut self, error: &anyhow::Error) {
         self.load_diagnostics
             .retain(|diag| diag.code != crate::diagnostics::CODE_GRAPH_BACKEND_REOPEN_FAILED);
@@ -1580,7 +1593,21 @@ impl GraphRuntime {
     /// 冲突是**可恢复、可更新**的持久状态：修复文件后随账本重算消失，重启后
     /// 由加载期重算恢复。它进 `status.load_diagnostics` 与查询响应，因此任何
     /// 入口（scan / prepare / diff-refresh / 重启）看到的口径一致。
+    ///
+    /// **`Closed` 态直接返回**（M59 S2 P2-3 复核 P1-3）：`ownership_ledgers()`
+    /// 在 `Closed` 上返回 `None`，而 `None` 的既有语义是「未启用 ownership」。
+    /// 若照旧走 `.unwrap_or_default()`，一次「读不到账本」就会被算成「零冲突」，
+    /// 并通过 `set_ownership_conflicts` 把已经存在的
+    /// `GRAPH_OWNERSHIP_CONFLICT` 诊断**清空**——恢复句柄之后，真实冲突要等
+    /// 下一次账本重算才会重新出现，这中间 status/query 一直谎称无冲突。
+    ///
+    /// 「读不到」与「没有冲突」是两件事，前者不能得出任何结论，只能保持原判。
+    /// 句柄装回来后由 `install_replacement` / `reopen_graph_backend` 再调一次，
+    /// 那时才有结论。
     pub fn refresh_ownership_conflicts(&mut self) {
+        if self.graph.is_closed() {
+            return;
+        }
         let conflicts = self
             .graph
             .ownership_ledgers()

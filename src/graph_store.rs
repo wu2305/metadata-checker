@@ -41,6 +41,22 @@ pub enum GraphStoreError {
     /// 写入的节点或边违反 `graph_schema.rs` 契约表（L0 写入校验）；
     /// `message` 已含源文件、节点或边与具体原因。
     SchemaViolation { message: String },
+    /// 图库的库级前提不成立，只能从源重建或换入口（P1-4）。
+    ///
+    /// 荷载**不是**一个新造的码，而是原本就写在文本里的稳定码
+    /// （`GRAPH_OWNERSHIP_SCHEMA_STALE` / `GRAPH_PROJECT_BINDING_REQUIRED` /
+    /// `GRAPH_PROJECT_BINDING_MISMATCH` / `GRAPH_SCHEMA_STALE`）。这些码在 redb
+    /// 与 grafeo 两侧都以 `anyhow::bail!("GRAPH_...: 说明")` 的文本形态存在，是
+    /// 两后端共用的唯一可 grep 证据；把它们**原样**放进 `code` 字段，`code()`
+    /// 与 `ToolErrorCode` 出口才不会再退化成 `INVALID_ARGUMENT`。
+    ///
+    /// 为什么不复用 `InvalidArgument`：这四类失败跟「调用方传了个坏参数」在语义上
+    /// 完全不同——参数重传也是错的，要么重建库、要么换绑定入口。压成
+    /// `INVALID_ARGUMENT` 会让 LLM 调用方在错误的维度上重试，且丢失可执行提示。
+    ///
+    /// 为什么也不新建一个 `GraphDbSchemaStale` 变体：这四类码分属两条互斥的处置
+    /// 路径（重建 vs 换入口），合成一个变体又得靠文本再分流一次。
+    StableCode { code: String, message: String },
 }
 
 impl GraphStoreError {
@@ -59,7 +75,34 @@ impl GraphStoreError {
             GraphStoreError::Corrupted { .. } => "GRAPH_DB_CORRUPTED",
             GraphStoreError::UnsupportedOperation { .. } => "GRAPH_DB_UNSUPPORTED_OPERATION",
             GraphStoreError::SchemaViolation { .. } => "GRAPH_SCHEMA_VIOLATION",
+            // 稳定码原样返回：`code` 是 `&'static str`，而这里装的是运行期拼出
+            // 来的文本，所以借用期要跟着 `&self` 走——这正是把字段做成 `String`
+            // 的原因（改成枚举常量会让新增一种库级前提也得改这个函数）。
+            GraphStoreError::StableCode { code, .. } => {
+                stable_code_static(code).unwrap_or("GRAPH_DB_WRITE_FAILED")
+            }
         }
+    }
+}
+
+/// 把运行期的稳定错误码映射回 `&'static str`。
+///
+/// `code()` 的返回类型是 `&'static str`（它被 `From<GraphStoreError> for ToolError`
+/// 按字面量匹配），而稳定码来自错误文本。四个码都是常量字面量的复写，这里做
+/// 一次显式对照：**未登记的码不得从这里溜出去**，否则 `code()` 会返回一个与
+/// `ToolErrorCode` 映射表对不上的值，反而比直接报 `GRAPH_DB_WRITE_FAILED` 更糟。
+///
+/// 只登记「库级前提」这一类码：它们由 `persist_error_to_store_error`（redb）与
+/// `graph_grafeo::ownership_stale`（grafeo）两侧产出，是提交链路上唯一的稳定码
+/// 集合。其余码要么是 `GraphStoreError` 自己的变体（`code()` 直接按变体取），
+/// 要么没有跨后端契约。
+fn stable_code_static(code: &str) -> Option<&'static str> {
+    match code {
+        "GRAPH_SCHEMA_STALE" => Some("GRAPH_SCHEMA_STALE"),
+        "GRAPH_OWNERSHIP_SCHEMA_STALE" => Some("GRAPH_OWNERSHIP_SCHEMA_STALE"),
+        "GRAPH_PROJECT_BINDING_REQUIRED" => Some("GRAPH_PROJECT_BINDING_REQUIRED"),
+        "GRAPH_PROJECT_BINDING_MISMATCH" => Some("GRAPH_PROJECT_BINDING_MISMATCH"),
+        _ => None,
     }
 }
 
@@ -102,6 +145,9 @@ impl fmt::Display for GraphStoreError {
             GraphStoreError::SchemaViolation { message } => {
                 write!(f, "Graph schema violation: {}", message)
             }
+            // 文本形态与 `anyhow::bail!("GRAPH_...: 说明")` 保持一致：下游按前缀
+            // 分流的口径（`reason_code_is` / 诊断层）因此对这个变体同样成立。
+            GraphStoreError::StableCode { code, message } => write!(f, "{}: {}", code, message),
         }
     }
 }
@@ -557,7 +603,21 @@ pub trait IndexStateStore {
 /// 只认这条 trait，不再命名 `GraphDB`。
 pub trait PersistCommitStore {
     /// 提交索引结果并返回本次提交的成本报告。
-    fn persist_commit(&mut self, commit: &IndexCommit) -> GraphStoreResult<PersistReport>;
+    ///
+    /// **入参是 owned `IndexCommit`（P1-4）**：早先收 `&IndexCommit`，于是 grafeo
+    /// 的实现只能 `IndexStateStore::persist_index(self, commit.clone())` 整份深拷贝
+    /// ——每轮提交都把 file_states（整份 `HashMap`）、dirty/deleted 节点 id 列表、
+    /// scanner 诊断载荷（`Vec<u8>` 的 bytes）复制一遍，只为借一个已经可以交出去的
+    /// 值。改按所有权传递后，那条 clone 直接消失。
+    ///
+    /// 为什么不是「给 redb 也加个借用版」：两个后端共用同一条契约，签名一旦分叉，
+    /// 编排层的 `PersistFn` 就得知道「这一轮提交给谁」——那正是本包要拆掉的后端
+    /// 耦合。统一 owned 的代价只有一处：deferred 路径的 pending commit 不能把
+    /// `self.pending_commit` 里的那份直接交出去（失败后还要留着重试），必须先
+    /// 取出来、失败时再放回去。这件事由编排器在调用点处理（见
+    /// `diff_refresh::orchestrator::persist_pending`），比让每个后端各自复制一份
+    /// 便宜得多。
+    fn persist_commit(&mut self, commit: IndexCommit) -> GraphStoreResult<PersistReport>;
 }
 
 /// diff-refresh 候选图的后端无关形态（M59 S2 P2-3）。
@@ -623,7 +683,7 @@ impl IndexedGraph {
     /// 下一轮 `diff_file_states` 会对全部文件走 no-op 出口——既不进重建分支、也
     /// 不重算账本，于是**不会**自动收敛。只有源文件再次变脏、或走强制重建，图
     /// 与账本才会一致。彻底的崩溃恢复与按 `origin_file` 的孤儿清理是 P2-4。
-    pub fn persist_commit(&mut self, commit: &IndexCommit) -> GraphStoreResult<PersistReport> {
+    pub fn persist_commit(&mut self, commit: IndexCommit) -> GraphStoreResult<PersistReport> {
         match self {
             #[cfg(feature = "cli-local")]
             Self::Redb(graph) => PersistCommitStore::persist_commit(graph, commit),
@@ -699,6 +759,14 @@ impl From<GraphStoreError> for crate::tool_contract::ToolError {
             "GRAPH_DB_LOCK_TIMEOUT" => crate::tool_contract::ToolErrorCode::InternalError,
             "GRAPH_DB_PERMISSION_DENIED" => crate::tool_contract::ToolErrorCode::InternalError,
             "GRAPH_DB_CORRUPTED" => crate::tool_contract::ToolErrorCode::InternalError,
+            // P1-4：四类库级前提码不得退化成 `InternalError`/`INVALID_ARGUMENT`。
+            // 它们都是**可执行**的失败（重建库 / 换入口），必须带自己的码出去。
+            "GRAPH_SCHEMA_STALE"
+            | "GRAPH_OWNERSHIP_SCHEMA_STALE"
+            | "GRAPH_PROJECT_BINDING_REQUIRED"
+            | "GRAPH_PROJECT_BINDING_MISMATCH" => {
+                crate::tool_contract::ToolErrorCode::GraphSchemaStale
+            }
             _ => crate::tool_contract::ToolErrorCode::InternalError,
         };
         crate::tool_contract::ToolError::new(code, err.to_string())

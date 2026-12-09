@@ -58,7 +58,27 @@ metadata-checker --serve-stdio --project-dir /path/to/project
 }
 ```
 
-成功的 `result` 包含 `schema_version="1.1"`、`kind="DiffRefresh"`、`change_count`、`checkpoint`、`persist_report`、`warm_failures` 和 `timing`。`persist_report` 是实际持久化统计；空 poll 不重写 graph 时为 `null`。认证失败不自动重登，调用方应结束当前进程并重新绑定。
+成功的 `result` 是完整的 `DiffRefreshReport`。下面这张表按**实际序列化结果**逐字段列全——早先文档只写了 `change_count` / `checkpoint` / `persist_report` / `warm_failures` / `timing`，漏掉了 `persisted`、`pending_dirty_total`、`parse_failures`、`ownership_conflicts`、`invalidated_pages`、`last_poll_at`、`page_dep_index_coverage`，读文档的人会误以为这些字段不存在。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `schema_version` | string | 稳定契约版本，当前 `"1.1"` |
+| `kind` | string | 固定 `"DiffRefresh"` |
+| `scope` | object | 本轮执行范围；默认回退为 `project/fallback` |
+| `change_count` | number | 本轮消费的变更事件数（= `ChangeSet.change_count`） |
+| `invalidated_pages` | string[] | 本轮失效页面（旧、新 `PageDependencyIndex` 并集，已排序） |
+| `persist_report` | object / null | 实际持久化统计；空 poll 不重写 graph 时为 `null` |
+| `persisted` | bool | 本轮是否完成 durable graph 提交。**`persist_report` 非 `null` 与它为 `true` 并不等价**：`persisted` 描述“这一轮到底有没有落库”，`persist_report` 只是落库时的成本明细 |
+| `pending_dirty_total` | number | 本轮仍未落库的脏节点总数（deferred 模式累积，用于 pending 追踪）。落库轮与无 pending 时为 `0` |
+| `warm_failures` | string[] | best-effort re-warm 失败的页面（按 `BatchWarmReport.pages[*].success` 判定，不只看外层 `Result`） |
+| `parse_failures` | string[] | 本轮解析失败、事件已消费但未进候选图的源文件逻辑路径。非空 ⇒ 本轮为部分失败：checkpoint 停在旧水位（可重试），旧贡献保留 |
+| `ownership_conflicts` | string[] | 本轮账本中仍然存在的来源冲突节点 id |
+| `checkpoint` | object / null | 本轮提交后的 checkpoint；空 ChangeSet 时为当前（未推进的）checkpoint |
+| `last_poll_at` | number | 本轮 poll/bootstrap 完成时间（Unix 毫秒） |
+| `page_dep_index_coverage` | object | 页面依赖索引覆盖度；`partial` 表示覆盖无法证明、`invalidated_pages` 已保守扩大到全部 warm 页面 |
+| `timing` | object | 分阶段耗时（`poll_or_bootstrap_ms` / `mirror_ms` / `prepare_ms` / `read_model_ms` / `commit_ms` / `swap_ms` / `rewarm_ms`） |
+
+认证失败不自动重登，调用方应结束当前进程并重新绑定。
 
 `schema_version` 在 **1.1** 有一次破坏性变更：`persist_report` 的后端专属字段
 `bytes_written` 与 `v2_shadow_state` 收进了 `persist_report.backend_facts`。

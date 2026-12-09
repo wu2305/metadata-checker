@@ -264,7 +264,7 @@ fn scanner_payload_persists_atomically_with_commit() -> anyhow::Result<()> {
         scanner_entries: vec![("virtual/c.spg".to_string(), payload_bytes)],
         scanner_deleted_paths: vec!["a.spg".to_string()],
     };
-    graph.persist_commit(&commit)?;
+    graph.persist_commit(commit)?;
 
     let entries = graph.load_scanner_diagnostic_entries()?;
     let keys: Vec<&str> = entries.iter().map(|(path, _)| path.as_str()).collect();

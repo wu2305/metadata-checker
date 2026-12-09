@@ -138,7 +138,12 @@ type WarmFn = Box<dyn FnMut(&mut GraphRuntime, &[(String, String)]) -> Result<Ba
 ///
 /// 仍然用 `FnMut` 而不是 `Fn`：测试注入的失败钩子靠闭包里的可变计数器
 /// 记录第几次调用。
-type PersistFn = Box<dyn FnMut(&mut dyn PersistCommitStore, &IndexCommit) -> Result<PersistReport>>;
+///
+/// **入参 owned `IndexCommit`（P1-4）**：契约改成按所有权提交后，这里跟着改，
+/// 否则 grafeo 实现还得为了「接个引用」整份复制一次。两条调用路径的所有权处理
+/// 见 [`DiffRefreshOrchestrator::persist_pending`]：deferred 的 pending commit
+/// 失败后还要留着重试，所以那边是「取出 → 提交 → 失败放回」。
+type PersistFn = Box<dyn FnMut(&mut dyn PersistCommitStore, IndexCommit) -> Result<PersistReport>>;
 
 /// 「读侧句柄已交还、候选尚未装上」这段窗口的 RAII 兜底（M59 S2 P2-3 复核 P0-1）。
 ///
@@ -159,6 +164,13 @@ type PersistFn = Box<dyn FnMut(&mut dyn PersistCommitStore, &IndexCommit) -> Res
 /// `RefCell` 而不是 `&mut`：`Drop` 拿不到 `&mut self`，而 `refresh_once` 在窗口内
 /// 还要继续可变借用 runtime（`prepare_replacement` 是 `&self`，但 `persist_pending`
 /// 要 `&mut`）。用 `RefCell` 在窗口内借出、在 `Drop` 里再借一次，借用期不重叠。
+///
+/// **暂存扫描诊断的复位也归 `Drop` 管**（P1-1）：窗口内为了让 live 诊断刷新能读到
+/// 「本轮即将提交的那份 entries」，会先
+/// [`GraphRuntime::stage_pending_scanner_entries`] 暂存一份快照。清除动作若只写在
+/// 正常出口，窗口里任何一个 `?` 早退都会把**过期快照**永久留在 runtime 上——之后
+/// 每次 `status()` / `query()` 都拿这份快照覆盖 durable 诊断，直到进程重启。
+/// 与「装回句柄」同一条理由：写成 `Drop` 就不可能漏，也不需要靠人工纪律。
 struct GraphLockReleaseGuard {
     runtime: std::rc::Rc<std::cell::RefCell<GraphRuntime>>,
 }
@@ -169,7 +181,7 @@ impl GraphLockReleaseGuard {
     /// 入参是 `Rc` 而不是 `&RefCell`：guard 要在 `Drop` 里可变借用 runtime，
     /// 而 `refresh_once` 在同一作用域内还要把真 runtime 换回 `self.runtime`
     /// （那同样要可变借用）。用共享所有权把借用期解耦开——`Drop` 时用
-    /// `try_borrow_mut`，冲突就留诊断，而不是在借用检查上过不去。
+    /// `try_borrow_mut`，冲突就放弃复位且**不 panic**（panic 会盖掉真正的错误）。
     fn acquire(runtime: std::rc::Rc<std::cell::RefCell<GraphRuntime>>) -> Self {
         runtime.borrow_mut().release_graph_lock();
         Self { runtime }
@@ -178,12 +190,29 @@ impl GraphLockReleaseGuard {
 
 impl Drop for GraphLockReleaseGuard {
     fn drop(&mut self) {
+        // 步骤 1：无条件撤掉窗口内的 scanner 诊断暂存。
+        //
+        // **顺序要先想清楚**：暂存只在「图句柄已被取走」时有意义，而下面的
+        // `reopen_graph_backend()` 恰好会装回一个能读 durable 的句柄。一旦句柄
+        // 回来了，暂存就不再是「唯一能读到的源」，留着它只会让后续读取拿旧快照
+        // 覆盖 durable。因此先复位暂存，再决定句柄装不装回去。
+        //
+        // 这里是**无条件**执行（不挂在任何 Result 上）：无论本轮是正常 install、
+        // 还是从哪个 `?` 早退，只要窗口关了，暂存就必须消失。
+        //
         // 借用冲突只可能来自「guard 在借用期内被 drop」——本模块的顺序保证不会
-        // 发生；真发生时 `try_borrow_mut` 失败也不能 panic（那会盖掉真正的错误），
-        // 改为留下诊断由调用方在下一轮看见。
+        // 发生。真发生时 `try_borrow_mut` 返回 Err，此时指针一定还被别的借用
+        // 占着，复位与重开都做不了；直接返回，**不写任何诊断**（写了也挂不到
+        // 那个被借走的 runtime 上），下一次借用方释放后由
+        // `refresh_live_scanner_diagnostics_on` 按「durable ∪ 暂存」口径自行收敛。
         let Ok(mut runtime) = self.runtime.try_borrow_mut() else {
             return;
         };
+        runtime.stage_pending_scanner_entries(None);
+
+        // 步骤 2：句柄装回去。正常路径上 install 已经装好新句柄（这里 no-op）；
+        // 异常路径上还停在 `Closed`，从磁盘重开——失败则留稳定 warning 由
+        // status/query 透出。
         if let Err(error) = runtime.reopen_graph_backend() {
             runtime.mark_graph_backend_reopen_failed(&error);
         }
@@ -494,8 +523,10 @@ impl DiffRefreshOrchestrator {
                         scanner_entries: Vec::new(),
                         scanner_deleted_paths: Vec::new(),
                     };
+                    // P1-4：提交契约吃 owned `IndexCommit`，这里把刚拼好的 commit
+                    // 直接交出去（此前是借一份，grafeo 侧因此每轮深拷贝一次）。
                     let persist_report =
-                        (self.persist_fn)(self.runtime.graph.commit_store_mut()?, &commit)
+                        (self.persist_fn)(self.runtime.graph.commit_store_mut()?, commit)
                             .context("persist bootstrap checkpoint")?;
                     timing.commit_ms = stage.elapsed().as_millis();
                     (Some(bootstrap_checkpoint), Some(persist_report), false, 0)
@@ -712,7 +743,15 @@ impl DiffRefreshOrchestrator {
                     // 句柄——活图因此与 durable 真实内容一致，失败轮同时**不推进
                     // checkpoint**，下一轮同一批事件重新投递把差补齐。这与 `prepare` /
                     // `prepare_replacement` 失败的恢复路径是同一条。
-                    let report = match (self.persist_fn)(candidate.commit_store_mut(), &commit) {
+                    // P1-4：`commit` 在这里是最后一次使用（后面只读
+                    // `commit.scanner_entries`，见下面的暂存），因此先取好暂存
+                    // 需要的那份 clone，再把 `commit` 整份交出去。
+                    //
+                    // 为什么暂存还要 clone：窗口内 live 诊断刷新要读「本轮即将提交
+                    // 的 entries」，那是**另一份所有权**（runtime 的暂存槽），与提交
+                    // 载荷不是同一条命。这份 clone 是必要的，与后端实现无关。
+                    let staged_entries = commit.scanner_entries.clone();
+                    let report = match (self.persist_fn)(candidate.commit_store_mut(), commit) {
                         Ok(report) => report,
                         Err(error) => {
                             drop(candidate);
@@ -732,7 +771,7 @@ impl DiffRefreshOrchestrator {
                     // 先暂存给窗口内的读取出口，刷新完立刻清回「读图」。
                     runtime_cell
                         .borrow_mut()
-                        .stage_pending_scanner_entries(Some(commit.scanner_entries.clone()));
+                        .stage_pending_scanner_entries(Some(staged_entries));
                     runtime_cell
                         .borrow_mut()
                         .install_replacement(candidate, replacement);
@@ -963,9 +1002,17 @@ impl DiffRefreshOrchestrator {
         &mut self,
         runtime: &std::cell::RefCell<GraphRuntime>,
     ) -> Result<PersistReport> {
-        let commit = self
+        // P1-4：提交契约按所有权接收 `IndexCommit`，于是这里**必须把 pending
+        // commit 取出来**（`take`）再交出去，而不是像早先那样借一份。
+        //
+        // 代价是「提交失败后 pending 还要留着重试」这条不变式要自己维护：本函数
+        // 因此写成「取出 → 挂载载荷 → 提交 → 失败放回 / 成功保持已清空」。
+        // 放回时必须把（可能已被改写的）commit 塞回去，否则下一轮
+        // `persist_pending` 会在 `missing pending commit` 上直接失败，而那颗
+        // 脏数据其实还在内存活图里、只是再也没机会落库了。
+        let mut commit = self
             .pending_commit
-            .as_mut()
+            .take()
             .context("missing pending commit for persistence")?;
         // M58.3 复核返修：跨轮累积的 scanner 诊断 entries 挂到 pending commit
         // 载荷上，与图/checkpoint 同一事务原子落库；失败则 pending 状态
@@ -974,15 +1021,40 @@ impl DiffRefreshOrchestrator {
         commit.scanner_deleted_paths = self.pending_scanner_deleted_paths.clone();
         // deferred 路径写的是**运行时活图**（candidate 早已 install 成 live），
         // 所以这里取的是 runtime 持有的后端而不是候选图句柄。
-        let report = (self.persist_fn)(
-            runtime
-                .borrow_mut()
+        // 提交成败都要能收敛，所以「提交用那份」与「失败后留着重试的那份」必须
+        // 分开持有：契约吃 owned，于是这里先留一份备份再移交。
+        //
+        // 为什么这里**允许**一次 clone：`persist_pending` 的语义是「drop 之前
+        // 必须还有一份能重试的 commit」，而 owned 契约把它交出去了。这份拷贝是
+        // 语义要求的，不是实现偷懒——P1-4 要消掉的是 grafeo 实现里那条「纯粹为
+        // 了借一个引用而复制整份」的 clone，它此前**每轮提交**都发生一次。
+        //
+        // 借用拆分：`persist_fn` 是 `&mut self` 字段，`store` 借的是调用方传入的
+        // `runtime`（不是 `self.runtime`），两者是不同对象，先取 store 再取
+        // `persist_fn` 不会撞借用冲突。
+        let retry_copy = commit.clone();
+        let result = {
+            let mut runtime_guard = runtime.borrow_mut();
+            let store = runtime_guard
                 .graph
                 .commit_store_mut()
-                .context("graph backend unavailable while persisting pending changes")?,
-            commit,
-        )
-        .context("persist pending graph and checkpoint")?;
+                .context("graph backend unavailable while persisting pending changes")?;
+            (self.persist_fn)(store, commit)
+        };
+        let report = match result {
+            Ok(report) => report,
+            Err(error) => {
+                // 失败出口：把载荷完备的 commit 放回 pending。下一轮重试不必再等
+                // 一次 prepare——脏节点 id 与水位都还在原处，活图（deferred 已
+                // install）也还是这一份内容。
+                //
+                // 不放回会让下一轮 `persist_pending` 直接以
+                // `missing pending commit` 失败：脏数据还在活图里，却再也没有
+                // 落库的机会，只能等进程重启后从 durable（旧内容）重来。
+                self.pending_commit = Some(retry_copy);
+                return Err(error).context("persist pending graph and checkpoint");
+            }
+        };
         self.clear_pending_state();
         // durable 已更新且 overlay 清空，live 缓存直接反映最新持久化口径。
         // 刷到调用方给的这份 runtime（窗口内是 `runtime_cell` 里的真句柄；

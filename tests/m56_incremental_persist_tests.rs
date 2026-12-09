@@ -273,7 +273,7 @@ fn m56_incremental_persist_checkpoint_and_delta_commit_atomically() {
     commit.checkpoint = Some(checkpoint.clone());
     let mut candidate = prepared.graph;
     candidate
-        .persist_commit(&commit)
+        .persist_commit(commit)
         .expect("persist delta+checkpoint");
 
     let reopened = GraphDB::open(&db_path).expect("reopen");

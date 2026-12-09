@@ -831,7 +831,7 @@ fn prepare_for_project_on_grafeo_runs_and_persists_ledgers() {
     // 候选快照一致。
     prepared
         .graph
-        .persist_commit(&prepared.commit)
+        .persist_commit(prepared.commit)
         .expect("persist grafeo ownership candidate");
     let expected_snapshot = graph_lines(prepared.graph.as_read_store());
     prepared

@@ -1470,16 +1470,25 @@ impl IndexStateStore for GrafeoGraphStore {
 /// 口径报**当前图的边总数**，与 redb 收到 `delta = None` 时的分支一致——
 /// 不谎称 0 条边受影响。
 impl crate::graph_store::PersistCommitStore for GrafeoGraphStore {
+    /// 入参 owned（P1-4）：早先这里只能 `commit.clone()` 喂给
+    /// `IndexStateStore::persist_index`——**每轮提交整份深拷贝**（file_states 整个
+    /// `HashMap`、dirty/deleted 节点 id 列表、scanner 诊断 entry 的 bytes）。
+    /// 那些成本全部来自「先借后复制」，而 `persist_index` 本来就吃 owned；改成
+    /// 直接移交所有权后，这条 clone 不再存在。
+    ///
+    /// 成本口径（`dirty_nodes` / `dirty_edges` / `changed_file_states` /
+    /// `full_rewrite`）必须在移交**之前**取：`commit` 一旦 move 走就读不到了。
+    /// 这不是「顺手提前」，是唯一的合法时机。
     fn persist_commit(
         &mut self,
-        commit: &crate::graph_store::IndexCommit,
+        commit: crate::graph_store::IndexCommit,
     ) -> GraphStoreResult<crate::graph_store::PersistReport> {
         let started = std::time::Instant::now();
         let dirty_nodes = commit.dirty_nodes.len() + commit.deleted_nodes.len();
         let dirty_edges = GraphReadStore::edge_count(self)?;
         let changed_file_states = commit.file_states.len();
         let full_rewrite = commit.delta.is_none();
-        IndexStateStore::persist_index(self, commit.clone())?;
+        IndexStateStore::persist_index(self, commit)?;
         Ok(crate::graph_store::PersistReport::without_backend_facts(
             dirty_nodes,
             dirty_edges,

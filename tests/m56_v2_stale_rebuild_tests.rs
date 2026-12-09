@@ -154,14 +154,14 @@ fn m56_v2_stale_rebuild_small_dirty_does_not_rebuild() {
     let (root, db_path, node_ids, baseline_db) = build_chain_baseline("small");
 
     let (mut graph, commit) = prepare_delta_commit(&db_path, &baseline_db, &node_ids, 10);
-    let report = graph.persist_commit(&commit).expect("first delta");
+    let report = graph.persist_commit(commit).expect("first delta");
     assert_eq!(v2_state_of(&report), V2ShadowState::Stale);
     assert_eq!(read_v2_stale_dirty_nodes(&db_path).expect("counter"), 10);
 
     // 不 restore（restore 会把 Stale 计数清零），在当前 db 上继续累计
     let graph = GraphDB::open(&db_path).expect("open graph for second delta");
     let (mut graph, commit) = mutate_and_build_commit(graph, &node_ids[..10]);
-    let report = graph.persist_commit(&commit).expect("second delta");
+    let report = graph.persist_commit(commit).expect("second delta");
     assert_eq!(v2_state_of(&report), V2ShadowState::Stale);
     assert_eq!(
         read_v2_stale_dirty_nodes(&db_path).expect("counter"),
@@ -188,7 +188,7 @@ fn m56_v2_stale_rebuild_threshold_triggers_rebuild_and_current() {
 
     // 先累计 30（低于 1024）
     let (mut graph, commit) = prepare_delta_commit(&db_path, &baseline_db, &node_ids, 30);
-    let report = graph.persist_commit(&commit).expect("small delta");
+    let report = graph.persist_commit(commit).expect("small delta");
     assert_eq!(v2_state_of(&report), V2ShadowState::Stale);
 
     // 再 dirty 1100：累计 1130 >= 1024 → 触发重建
@@ -196,7 +196,7 @@ fn m56_v2_stale_rebuild_threshold_triggers_rebuild_and_current() {
     // 必须在当前（Stale）db 上继续，保持累计语义。
     let graph = GraphDB::open(&db_path).expect("open graph");
     let (mut graph, commit) = mutate_and_build_commit(graph, &node_ids[..1100]);
-    let report = graph.persist_commit(&commit).expect("threshold delta");
+    let report = graph.persist_commit(commit).expect("threshold delta");
 
     assert_eq!(
         v2_state_of(&report),
@@ -243,7 +243,7 @@ fn m56_v2_stale_rebuild_failure_keeps_stale() {
 
     // 先一次小 delta 置 Stale + 计数 10
     let (mut graph, commit) = prepare_delta_commit(&db_path, &baseline_db, &node_ids, 10);
-    graph.persist_commit(&commit).expect("first delta");
+    graph.persist_commit(commit).expect("first delta");
     assert_eq!(read_v2_stale_dirty_nodes(&db_path).expect("counter"), 10);
 
     // 第二次 delta（足以超阈值）被外部 redb 阻塞 → 整次提交失败。
@@ -252,7 +252,7 @@ fn m56_v2_stale_rebuild_failure_keeps_stale() {
     let (mut graph, commit) = mutate_and_build_commit(graph, &node_ids[..1100]);
     {
         let _blocker = redb::Database::create(&db_path).expect("hold redb blocker");
-        let result = graph.persist_commit(&commit);
+        let result = graph.persist_commit(commit);
         assert!(result.is_err(), "persist should fail while redb is blocked");
     }
 

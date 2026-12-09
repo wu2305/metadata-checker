@@ -2358,11 +2358,14 @@ impl IndexStateStore for GraphDB {
 /// v2 shadow 翻转、锁粒度）全在 `persist_internal` 里，本 trait 不为 redb 引入
 /// 第二条提交路径。
 impl crate::graph_store::PersistCommitStore for GraphDB {
+    /// 入参 owned（P1-4）：redb 侧本来就要从 commit 里读四份引用传给
+    /// `persist_internal`，改按所有权接收不增加任何复制——只是把「谁拥有」
+    /// 从调用方移到本函数，函数体里的 `&commit.*` 照旧。
     fn persist_commit(
         &mut self,
-        commit: &crate::graph_store::IndexCommit,
+        commit: crate::graph_store::IndexCommit,
     ) -> GraphStoreResult<crate::graph_store::PersistReport> {
-        GraphDB::persist_commit(self, commit).map_err(persist_error_to_store_error)
+        GraphDB::persist_commit(self, &commit).map_err(persist_error_to_store_error)
     }
 }
 
@@ -2376,27 +2379,69 @@ impl crate::graph_store::PersistCommitStore for GraphDB {
 ///   方式不对（没带绑定 / 带错绑定），换个入口就好，库本身没坏。
 ///
 /// 把这三类压成「写失败」会让上层失去可执行的下一步：既没法提示「用绑定入口
-/// 重开」，也分不清「库坏了」与「入口错了」。因此这里先按稳定前缀还原成
-/// `InvalidArgument`（message 原样保留错误码前缀，下游按前缀分流的口径不变），
-/// 其余的才落 `WriteFailed`。
+/// 重开」，也分不清「库坏了」与「入口错了」。因此这里按稳定前缀还原成
+/// [`GraphStoreError::StableCode`]（码与 message 原样保留，下游按码分流的口径
+/// 不变），其余的才落 `WriteFailed`。
+///
+/// **P1-4 的两处修正**：
+/// 1. 不再映射到 `InvalidArgument`。那个变体的 `code()` 是 `INVALID_ARGUMENT`，
+///    经 `ToolErrorCode` 出口会把这四类失败统一说成「参数非法」——重传同样的参数
+///    永远不会好。改用 `StableCode` 后 `code()` 与 `From<..> for ToolError` 都按
+///    原码分流。
+/// 2. 补上 `GRAPH_SCHEMA_STALE`。它和上面三类是同一层级的前提失败（`persist_internal`
+///    的 `ensure!(version == Some(FACT_SCHEMA_VERSION))` 直接产出它），早先只有
+///    另外三个在名单里，这一类因此一直落到 `WriteFailed`。
 ///
 /// 前缀判定而不是 `downcast`：这几类错误来自 `anyhow::bail!` / `ensure!`
 /// 的字符串，没有可 downcast 的具体类型；而前缀是两后端共用的稳定契约
 /// （`graph_grafeo` 的 `ownership_stale` 同口径）。
 fn persist_error_to_store_error(error: anyhow::Error) -> GraphStoreError {
     let message = format!("{error:#}");
-    const STABLE_PREFIXES: [&str; 3] = [
+    // 顺序敏感：`GRAPH_SCHEMA_STALE` 不是任何其它码的前缀，但反过来
+    // `GRAPH_OWNERSHIP_SCHEMA_STALE` **含** `SCHEMA_STALE` 子串。按「整串匹配
+    // 完整码边界」而不是 `contains` 会过于复杂，这里改成先按最长/最具体匹配：
+    // 未命中专用码时再退回 `GRAPH_SCHEMA_STALE`。
+    const STABLE_CODES: [&str; 4] = [
         "GRAPH_OWNERSHIP_SCHEMA_STALE",
         "GRAPH_PROJECT_BINDING_REQUIRED",
         "GRAPH_PROJECT_BINDING_MISMATCH",
+        "GRAPH_SCHEMA_STALE",
     ];
-    if STABLE_PREFIXES
+    if let Some(code) = STABLE_CODES
         .iter()
-        .any(|prefix| message.contains(prefix))
+        .find(|code| stable_code_appears_in(&message, code))
     {
-        return GraphStoreError::InvalidArgument { message };
+        return GraphStoreError::StableCode {
+            code: (*code).to_string(),
+            message,
+        };
     }
     GraphStoreError::WriteFailed { reason: message }
+}
+
+/// 稳定码是否**作为完整码**出现在文本里。
+///
+/// 不能裸 `contains`：`GRAPH_OWNERSHIP_SCHEMA_STALE` 的后缀就是 `SCHEMA_STALE`，
+/// 裸包含会让 `GRAPH_SCHEMA_STALE` 这个码同时命中 ownership 那串——虽然当前
+/// 两个码都进同一个变体、后果只是 message 里的码没变，但「查 A 命中 B」这件事
+/// 本身会让后来的人不敢往名单里加码。这里按码字符边界判定，与
+/// [`crate::graph_store::GraphStoreError::reason_code_is`] 同一套规则。
+fn stable_code_appears_in(text: &str, code: &str) -> bool {
+    text.match_indices(code).any(|(start, _)| {
+        let left_ok = start == 0
+            || !text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(is_stable_code_char);
+        let rest = &text[start + code.len()..];
+        let right_ok = !rest.chars().next().is_some_and(is_stable_code_char);
+        left_ok && right_ok
+    })
+}
+
+/// 稳定码允许出现的字符：大写字母、数字、下划线（与 `graph_store` 同规则）。
+fn is_stable_code_char(ch: char) -> bool {
+    ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_'
 }
 
 // M59-3 C2：redb 与 grafeo 共享同一条非 ownership 扫描编排，

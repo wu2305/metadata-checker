@@ -383,3 +383,108 @@ fn binding_deserialization_and_diagnostic_contract() {
         );
     }
 }
+
+/// P1-4：persist 提交路径上的稳定码必须**原样存活**，不得退化成 `INVALID_ARGUMENT`。
+///
+/// 早先 `persist_error_to_store_error` 把这四类码压成
+/// `GraphStoreError::InvalidArgument`，经 `code()` → `ToolErrorCode::InvalidArgument`
+/// 出去就变成「参数非法」——调用方会以为「重传同样的参数可能有救」，而实际上
+/// 只有重建库或换绑定入口才管用。这条用例钉住两条出口：
+/// 1. `GraphStoreError::code()` 原样给出稳定码；
+/// 2. `ToolError::code` 是 `GraphSchemaStale`，不是 `InvalidArgument`。
+///
+/// 触发方式是真实提交失败：句柄按 A 绑定打开、库文件里的 `project_binding`
+/// 随后被改成 B，`persist_internal` 的 `validate_project_markers` 会在同一个
+/// write transaction 里以 `GRAPH_PROJECT_BINDING_MISMATCH` 拒写。
+///
+/// 同一份映射表覆盖 `GRAPH_OWNERSHIP_SCHEMA_STALE`：它是「库的 marker 残缺、
+/// 只能从源重建」那一类，早先也在这条错误路径上，最容易被人顺手和其它三类
+/// 一起塌成参数错误。
+#[test]
+fn persist_stable_code_survives_store_and_tool_error_exit() {
+    use metadata_checker::graph_store::{GraphStoreError, IndexCommit, PersistCommitStore};
+    use metadata_checker::tool_contract::ToolErrorCode;
+    use redb::{ReadableDatabase, ReadableTable};
+
+    const META_TABLE: redb::TableDefinition<&str, Vec<u8>> = redb::TableDefinition::new("meta");
+    const PROJECT_BINDING_KEY: &str = "project_binding";
+
+    let path = temp_db("persist-stale-code");
+    let _ = std::fs::remove_file(&path);
+    let binding = ProjectBinding::new("project-a").expect("valid binding");
+
+    let mut graph = GraphDB::open_with_ownership(&path, &binding).expect("init ownership store");
+    let commit = || IndexCommit {
+        file_states: HashMap::new(),
+        dirty_nodes: Vec::new(),
+        deleted_nodes: Vec::new(),
+        checkpoint: None,
+        delta: None,
+        scanner_entries: Vec::new(),
+        scanner_deleted_paths: Vec::new(),
+    };
+    graph
+        .persist_commit(commit())
+        .expect("initial ownership commit");
+
+    // 把库里的绑定改成另一个项目：句柄仍声称自己是 project-a，落库时就会撞上
+    // `validate_project_markers` 的 MISMATCH 分支。
+    {
+        let db = redb::Database::create(&path).expect("open raw db");
+        let write_txn = db.begin_write().expect("begin write");
+        {
+            let mut meta = write_txn.open_table(META_TABLE).expect("open meta");
+            meta.insert(PROJECT_BINDING_KEY, b"project-b".to_vec())
+                .expect("rewrite binding");
+        }
+        write_txn.commit().expect("commit binding rewrite");
+    }
+
+    let error = graph
+        .persist_commit(commit())
+        .expect_err("绑定被改写后落库必须失败");
+
+    assert_eq!(
+        error.code(),
+        "GRAPH_PROJECT_BINDING_MISMATCH",
+        "`GraphStoreError::code()` 必须原样给出稳定码，实际：{error:?}"
+    );
+    // 文本形态也要保住前缀：下游（诊断层、`reason_code_is`）按前缀分流。
+    assert!(
+        format!("{error}").contains("GRAPH_PROJECT_BINDING_MISMATCH"),
+        "错误文本必须保留稳定码前缀，实际：{error}"
+    );
+
+    // 出口映射：不得退化成 `INVALID_ARGUMENT`。
+    let tool_error: metadata_checker::tool_contract::ToolError = error.into();
+    assert_eq!(
+        tool_error.code,
+        ToolErrorCode::GraphSchemaStale,
+        "稳定码走 `ToolErrorCode` 出口不得塌成 INVALID_ARGUMENT，实际：{:?}",
+        tool_error.code
+    );
+    assert_ne!(tool_error.code, ToolErrorCode::InvalidArgument);
+
+    // 同一条映射规则覆盖 GRAPH_OWNERSHIP_SCHEMA_STALE：直接验变体本身，
+    // 因为它在 persist 链路上与 MISMATCH 共用同一个翻译出口。
+    let stale = GraphStoreError::StableCode {
+        code: "GRAPH_OWNERSHIP_SCHEMA_STALE".to_string(),
+        message: "GRAPH_OWNERSHIP_SCHEMA_STALE: unsupported ownership schema".to_string(),
+    };
+    assert_eq!(stale.code(), "GRAPH_OWNERSHIP_SCHEMA_STALE");
+    let stale_tool: metadata_checker::tool_contract::ToolError = stale.into();
+    assert_eq!(stale_tool.code, ToolErrorCode::GraphSchemaStale);
+    assert_ne!(stale_tool.code, ToolErrorCode::InvalidArgument);
+
+    // GRAPH_SCHEMA_STALE 同样不得漏网（它是 P1-4 补进名单的那一个）。
+    let fact_stale = GraphStoreError::StableCode {
+        code: "GRAPH_SCHEMA_STALE".to_string(),
+        message: "GRAPH_SCHEMA_STALE: refusing to write incompatible fact storage".to_string(),
+    };
+    assert_eq!(fact_stale.code(), "GRAPH_SCHEMA_STALE");
+    let fact_tool: metadata_checker::tool_contract::ToolError = fact_stale.into();
+    assert_eq!(fact_tool.code, ToolErrorCode::GraphSchemaStale);
+
+    drop(graph);
+    let _ = std::fs::remove_file(path);
+}

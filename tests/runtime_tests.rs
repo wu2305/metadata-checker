@@ -882,3 +882,80 @@ fn test_runtime_status_does_not_disguise_closed_backend_as_empty_graph() {
         "已可用的后端上 reopen 必须是 no-op（否则会多开一个句柄）"
     );
 }
+
+/// M59 S2 P2-3 复核 P1-2：重开成功必须摘掉 `GRAPH_BACKEND_REOPEN_FAILED` 僵尸诊断。
+///
+/// 那条诊断的语义是「当下装不回句柄」。它一旦留在 `load_diagnostics` 上，就会
+/// 被 `status()` 和每一次 `query()` 当成现行 warning 返回——调用方据此以为库仍
+/// 不可用，而实际上早就恢复了。这条用例把「失败 → 恢复」整条路径走一遍：
+/// 1. 制造一次真实的重开失败（把库路径换到一个不存在的位置），此时必须有诊断；
+/// 2. 把路径换回来重开成功，此时诊断必须消失，且 status/query 都不再带它。
+#[test]
+fn test_runtime_reopen_success_clears_reopen_failed_diagnostic() {
+    const CODE: &str = "GRAPH_BACKEND_REOPEN_FAILED";
+    let (_temp_dir, db_path) = common::build_fixture_graphdb();
+    let mut runtime = GraphRuntime::load(&db_path).expect("load must succeed");
+
+    // 前置：句柄换成 `Closed`，等同于 diff-refresh 释放窗口里的那个状态。
+    runtime.graph = metadata_checker::runtime::RuntimeGraphBackend::Closed;
+
+    // 1. 制造真实失败：指向一个根本不存在的库路径，重开必然打不开。
+    let healthy_path = runtime.graph_db_path.clone();
+    runtime.graph_db_path = healthy_path
+        .parent()
+        .expect("graph db parent")
+        .join("must-not-exist-for-reopen/absent.graphdb");
+    let failure = runtime
+        .reopen_graph_backend()
+        .expect_err("指向不存在的库时重开必须失败");
+    runtime.mark_graph_backend_reopen_failed(&failure);
+    assert!(
+        runtime
+            .status()
+            .load_diagnostics
+            .iter()
+            .any(|diag| diag.code == CODE),
+        "重开失败必须留下 {CODE} 诊断"
+    );
+
+    // 2. 路径换回来，重开成功 ⇒ 诊断必须被摘掉。
+    runtime.graph_db_path = healthy_path;
+    assert!(
+        runtime.reopen_graph_backend().expect("reopen must succeed"),
+        "路径恢复后重开必须真的装回一个句柄"
+    );
+    let status = runtime.status();
+    assert!(
+        !status
+            .load_diagnostics
+            .iter()
+            .any(|diag| diag.code == CODE),
+        "重开成功后不得再返回已消失的 {CODE} 诊断：{:?}",
+        status.load_diagnostics
+    );
+    assert!(
+        status.node_count > 0,
+        "重开后 status 必须读到真实规模（实际 {}）",
+        status.node_count
+    );
+
+    // 查询出口同样不得再透出它：`query()` 会把 `load_diagnostics` 合并进响应
+    // 的 diagnostics 列表，所以这条断言走的是与 status() 不同的那条管道。
+    let response = runtime
+        .query(RuntimeQueryRequest {
+            command: RuntimeQueryCommand::Status,
+            target: String::new(),
+            budget: "normal".to_string(),
+            human: false,
+            intent: None,
+            page_scope: None,
+            depth: None,
+            check_reload: false,
+        })
+        .expect("status query must succeed after reopen");
+    assert!(
+        !response.diagnostics.iter().any(|line| line.contains(CODE)),
+        "恢复后的查询响应不得携带 {CODE}：{:?}",
+        response.diagnostics
+    );
+}

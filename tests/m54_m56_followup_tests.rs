@@ -462,7 +462,7 @@ fn followup_v2_threshold_exact_1024_triggers_rebuild() {
         scanner_entries: Vec::new(),
         scanner_deleted_paths: Vec::new(),
     };
-    let report = graph.persist_commit(&commit).expect("delta persist");
+    let report = graph.persist_commit(commit).expect("delta persist");
 
     assert_eq!(
         report
@@ -559,7 +559,7 @@ fn followup_v2_threshold_below_1024_stays_stale() {
         scanner_entries: Vec::new(),
         scanner_deleted_paths: Vec::new(),
     };
-    let report = graph.persist_commit(&commit).expect("delta persist");
+    let report = graph.persist_commit(commit).expect("delta persist");
 
     assert_eq!(
         report

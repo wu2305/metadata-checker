@@ -177,7 +177,7 @@ fn m54_diff_refresh_runtime_replacement_preserves_unaffected_warm_cache() {
     // （与 diff-refresh 编排器同一条契约），install 直接吃枚举。
     let mut candidate = prepared.graph;
     candidate
-        .persist_commit(&prepared.commit)
+        .persist_commit(prepared.commit)
         .expect("persist candidate");
     runtime.install_replacement(candidate, replacement);
 
@@ -288,9 +288,14 @@ fn m54_diff_refresh_commit_failure_keeps_old_graph_and_checkpoint() {
     let mut candidate = prepared.graph;
 
     // 注入失败：外部持有 redb Database，使 persist 的 Database::create 失败
+    //
+    // P1-4：`persist_commit` 吃 owned `IndexCommit`，而这条用例要在失败后拿
+    // **同一份载荷**再提交一次。既然失败路径上提交并没有成功，这里先把载荷留
+    // 一份备份给「解除阻塞后的重试」——测试自身的需要，不是实现里的隐式拷贝。
+    let retry_commit = commit.clone();
     {
         let _blocker = redb::Database::create(&db_path).expect("hold redb blocker");
-        let result = candidate.persist_commit(&commit);
+        let result = candidate.persist_commit(commit);
         assert!(result.is_err(), "persist should fail while redb is blocked");
     }
 
@@ -310,9 +315,9 @@ fn m54_diff_refresh_commit_failure_keeps_old_graph_and_checkpoint() {
     );
     drop(graph_after_failure);
 
-    // 解除阻塞后同一 candidate 提交成功，reopen 同时看到新图与新 checkpoint
+    // 解除阻塞后同一 candidate 用同一份载荷提交成功，reopen 同时看到新图与新 checkpoint
     candidate
-        .persist_commit(&commit)
+        .persist_commit(retry_commit)
         .expect("persist after unblock");
     let reopened = GraphDB::open(&db_path).expect("reopen after successful commit");
     assert_eq!(

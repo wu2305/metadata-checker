@@ -530,7 +530,7 @@ fn prepare_on_grafeo_path_builds_candidate_and_persists() {
     let expected_states = prepared.commit.file_states.clone();
     prepared
         .graph
-        .persist_commit(&prepared.commit)
+        .persist_commit(prepared.commit)
         .expect("persist grafeo candidate");
     prepared
         .graph

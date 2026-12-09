@@ -293,7 +293,7 @@ impl Fixture {
             };
             let states = IndexStateStore::load_file_states(&store).expect("states");
             store
-                .persist_commit(&with_checkpoint(states))
+                .persist_commit(with_checkpoint(states))
                 .expect("seed grafeo checkpoint");
             // 关句柄：grafeo 独占用文件锁，后续 runtime 若在同一路径开新句柄会撞锁。
             store.close().expect("close grafeo after seed");
@@ -308,7 +308,7 @@ impl Fixture {
             };
             let states = graph.load_file_states().expect("states");
             graph
-                .persist_commit(&with_checkpoint(states))
+                .persist_commit(with_checkpoint(states))
                 .expect("seed redb checkpoint");
         }
     }
@@ -588,13 +588,36 @@ fn refresh_once(fixture: &Fixture, events: &str, provider: StubProvider) -> Outc
         .query(page_query_request(PAGE_B))
         .expect("query page_b")
         .result;
-    // page_c 只在「新增文件」轮之后存在；查不到页面时按 None 处理，
-    // 两侧（redb / grafeo）必须同时拿到同样的结果。
-    let page_c = orchestrator
-        .runtime_mut()
-        .query(page_query_request(PAGE_C))
-        .ok()
-        .map(|response| response.result);
+    // page_c 只在「新增文件」轮之后存在。
+    //
+    // 这里**不用 `.ok()` 吞错**：`query()` 返回 Err 意味着查询真的失败了
+    // （`GRAPH_BACKEND_CLOSED` / 表损坏等），而「页面还没进图」在 page logic
+    // 查询里根本不是错误——`build_query_page_logic_output_inner` 查不到目标节点
+    // 会走 `build_target_not_found_output` 返回一个 `resolved_count = 0` 的正常
+    // 响应。把 Err 折成 `None` 就等于承认「后端挂了」和「页面还不存在」是同一件
+    // 事，判据随之变成永真的假绿。
+    //
+    // 因此这里只有两条出口：成功响应按 `resolved_count` 判是否存在；Err 一律让
+    // 用例失败并带出原始错误。
+    let page_c = {
+        let response = orchestrator
+            .runtime_mut()
+            .query(page_query_request(PAGE_C))
+            .unwrap_or_else(|error| {
+                panic!("page_c 查询必须以成功响应结束（不存在页面由 resolved_count 表达），实际 Err：{error:#}")
+            });
+        let resolved = response
+            .result
+            .get("summary")
+            .and_then(|summary| summary.get("resolved_count"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_else(|| panic!("page_c 查询响应缺少 summary.resolved_count：{:?}", response.result));
+        if resolved == 0 {
+            None
+        } else {
+            Some(response.result)
+        }
+    };
 
     let runtime = orchestrator.runtime();
     let graph = graph_lines(&runtime.graph);
@@ -623,6 +646,21 @@ fn refresh_once(fixture: &Fixture, events: &str, provider: StubProvider) -> Outc
         persisted,
         checkpoint,
     }
+}
+
+/// 库文件的字节级指纹：`(长度, 内容哈希)`。
+///
+/// 用 FNV-1a 而不是引一个哈希 crate：这段只在测试里做「文件是否被换过」的判据，
+/// 不需要抗碰撞——真正要防的是「打开动作把库重写了一遍」，那种情况下长度或内容
+/// 总会在某处不同，64 位哈希足够，且不给 dev-dependencies 添负担。
+fn graph_file_fingerprint(path: &Path) -> (u64, u64) {
+    let bytes = std::fs::read(path).expect("read graph db file for fingerprint");
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in &bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (bytes.len() as u64, hash)
 }
 
 /// 把 live runtime 持有的 grafeo 句柄交出来关闭（`install_replacement` 之后的
@@ -926,12 +964,22 @@ fn grafeo_ownership_runtime_still_rejects_wrong_or_missing_binding() {
     let fixture = Fixture::new("gate", true, Some(binding.clone()));
     let mirror = fixture.mirror();
 
-    // B-P1-3：拒载前后逐项比对持久事实快照，证明**零污染**。
+    // B-P1-3：拒载前后逐项比对持久事实快照，证明**零业务/逻辑语义写入**。
     //
     // 「被拒了」只是必要条件。真正要证明的是：一次失败的打开没有改动图、账本、
-    // file states、scanner 诊断 entry 与 checkpoint 中的任何一个字节。打开侧若
-    // 在拒载之前先写入了什么（比如回放 WAL 时补写 marker），这里就会现形。
+    // file states、scanner 诊断 entry 与 checkpoint 这些**逻辑事实**。打开侧若在
+    // 拒载之前先写入了什么（比如回放 WAL 时补写 marker），上面这几组快照就会现形。
+    //
+    // **口径收窄的证据**（不能只靠注释承诺，所以两条都写在这里）：
+    // - 逻辑层：`persisted()` 的 graph/side/ledgers/checkpoint 四组快照逐项相等；
+    // - 文件层：额外比对整份库文件的 `(len, 内容哈希)`。这一层不对 grafeo 打开
+    //   路径作「一个字节都不动」的承诺——单文件引擎在 open/close 时会碰 WAL 与
+    //   文件头（甚至空载 checkpoint 就会改写它们），把它断言成「字节级等同」会
+    //   造出一条依赖实现内部细节、随时可能变红的用例。文件层这条断言因此只证明
+    //   **文件没有被换成另一份内容**（长度与内容哈希都与打开前一致）；一旦引擎真
+    //   改了字节，它会如实失败，那时该收窄的是这条注释而不是断言。
     let before = fixture.persisted();
+    let before_file = graph_file_fingerprint(&fixture.db_path);
 
     let intruder = ProjectBinding::new("another-project").expect("binding");
     let mismatch = GraphRuntime::load_with_project_dir_and_mode_for_project(
@@ -962,19 +1010,26 @@ fn grafeo_ownership_runtime_still_rejects_wrong_or_missing_binding() {
     let after = fixture.persisted();
     assert_eq!(
         after.graph, before.graph,
-        "错绑定/未绑定拒载前后图必须逐项相同（零污染）"
+        "错绑定/未绑定拒载前后图必须逐项相同（零业务语义写入）"
     );
     assert_eq!(
         after.side, before.side,
-        "拒载前后 file states 与 scanner 诊断 entry 必须逐项相同（零污染）"
+        "拒载前后 file states 与 scanner 诊断 entry 必须逐项相同（零业务语义写入）"
     );
     assert_eq!(
         after.ledgers, before.ledgers,
-        "拒载前后来源账本必须逐项相同（零污染）"
+        "拒载前后来源账本必须逐项相同（零业务语义写入）"
     );
     assert_eq!(
         after.checkpoint, before.checkpoint,
-        "拒载前后 checkpoint 必须相同（零污染）"
+        "拒载前后 checkpoint 必须相同（零业务语义写入）"
+    );
+    // 文件层：库文件不得被换成另一份内容。见上面那段关于「为什么不对 grafeo
+    // 打开路径承诺字节不变」的说明。
+    let after_file = graph_file_fingerprint(&fixture.db_path);
+    assert_eq!(
+        after_file, before_file,
+        "拒载前后库文件的 (len, 内容哈希) 必须一致（零污染）：before={before_file:?} after={after_file:?}"
     );
 
     // 正确绑定必须能加载（这条是闸门的另一半：不能把所有入口都拒掉）。
@@ -1096,7 +1151,7 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
     )?;
     assert!(
         second.persisted,
-        "阈值 0 的空 ChangeSet 轮必须把 pending 落盘：{second:?}"
+        "本轮次回退（max_pending_rounds = 1）必须把 pending 落盘：{second:?}"
     );
     assert!(
         second.persist_report.is_some(),
@@ -1250,6 +1305,26 @@ fn grafeo_persist_failure_does_not_strand_runtime_in_closed() -> Result<()> {
 
     let first = orchestrator.refresh_once();
     assert!(first.is_err(), "注入的持久化失败必须让本轮以 Err 结束");
+
+    // 0. P1-1：失败出口必须把窗口内的 scanner 诊断暂存复位。
+    //
+    // 窗口内暂存的那份快照是「本轮即将提交的 entries」。同步路径在 persist 之前
+    // 没有暂存动作，但 persist 失败后 guard 的 `Drop` 会统一清一次——不清的话，
+    // 任何一处 `?` 早退留下的过期快照都会在之后每一轮覆盖 durable 诊断
+    // （`refresh_live_scanner_diagnostics_on` 优先用暂存覆盖同名条目）。
+    // 断言用 `is_none()` 而不是「等于空」：语义是「没有暂存，回到读图」，
+    // `Some(vec![])` 仍会走暂存分支、把 durable 整段掩成空。
+    assert!(
+        orchestrator
+            .runtime()
+            .staged_scanner_entries()
+            .is_none(),
+        "窗口失败退出后必须复位 scanner 诊断暂存，实际仍残留：{:?}",
+        orchestrator
+            .runtime()
+            .staged_scanner_entries()
+            .map(<[_]>::len)
+    );
 
     // 1. 查询立刻可用：卡死在 `Closed` 时这里会拿到 GRAPH_BACKEND_CLOSED。
     let hot = orchestrator

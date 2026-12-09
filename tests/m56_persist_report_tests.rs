@@ -72,7 +72,7 @@ fn m56_persist_report_small_topology_dirty_uses_delta() {
 
     let mut candidate = prepared.graph;
     let report = candidate
-        .persist_commit(&prepared.commit)
+        .persist_commit(prepared.commit)
         .expect("persist commit");
 
     assert_eq!(
@@ -242,7 +242,7 @@ fn m56_persist_report_curve_snapshot() {
             scanner_entries: Vec::new(),
             scanner_deleted_paths: Vec::new(),
         };
-        let report = graph.persist_commit(&commit).expect("delta persist");
+        let report = graph.persist_commit(commit).expect("delta persist");
 
         assert_eq!(report.full_rewrite, false);
         // M56 P1 阈值策略：累计受影响节点 keys >= 1024 时本轮同事务重建 v2 置 Current；
@@ -291,7 +291,7 @@ fn m56_persist_report_curve_snapshot() {
             scanner_entries: Vec::new(),
             scanner_deleted_paths: Vec::new(),
         };
-        graph.persist_commit(&commit).expect("mark stale");
+        graph.persist_commit(commit).expect("mark stale");
     }
     let stale_start = std::time::Instant::now();
     let graph = GraphDB::open(&db_path).expect("open stale db");

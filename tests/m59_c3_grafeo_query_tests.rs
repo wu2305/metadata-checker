@@ -503,7 +503,7 @@ fn grafeo_runtime_rejects_redb_handle_but_exposes_persist_contract() {
         .graph
         .commit_store_mut()
         .expect("commit store")
-        .persist_commit(&commit)
+        .persist_commit(commit)
         .expect("grafeo 提交契约必须真的能提交");
     assert_eq!(
         report.changed_file_states,
