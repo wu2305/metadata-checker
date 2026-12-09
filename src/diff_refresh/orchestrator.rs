@@ -415,15 +415,20 @@ impl DiffRefreshOrchestrator {
                     // 空 ChangeSet 分支不在「释放窗口」里：runtime 就是 self 持有的
                     // 那一个，临时裹一层 `RefCell` 以满足 `persist_pending` 的签名，
                     // 用完立即换回。窗口内那条路径传的是 guard 持有的 cell。
-                    let runtime_cell = std::cell::RefCell::new(std::mem::replace(
-                        &mut self.runtime,
-                        GraphRuntime::placeholder_for_release_window(&self.graph_db_path),
+                    let runtime_cell = std::rc::Rc::new(std::cell::RefCell::new(
+                        std::mem::replace(
+                            &mut self.runtime,
+                            GraphRuntime::placeholder_for_release_window(&self.graph_db_path),
+                        ),
                     ));
                     let persisted_pending = self.persist_pending(&runtime_cell);
                     // 真 runtime 直接装回 `self.runtime`。这个分支不持有
                     // `GraphLockReleaseGuard`（那是第 4 步释放窗口才有），
-                    // `into_inner()` 取所有权时没有借用冲突。
-                    self.runtime = runtime_cell.into_inner();
+                    // 取出内部值再赋值即可，没有借用冲突。
+                    self.runtime = std::mem::replace(
+                        &mut *runtime_cell.borrow_mut(),
+                        GraphRuntime::placeholder_for_release_window(&self.graph_db_path),
+                    );
                     let persist_report =
                         persisted_pending.context("persist pending graph and checkpoint")?;
                     timing.commit_ms = stage.elapsed().as_millis();
@@ -738,7 +743,7 @@ impl DiffRefreshOrchestrator {
                     // 一致，否则会把一次**已经成功**的提交留在半途（旧图配新 checkpoint）。
                     self.commit_indexed_hashes()?;
                     // M58.3 PR2：durable 已含本轮诊断，刷新 live 缓存使 status/query 立即反映
-                    self.refresh_live_scanner_diagnostics();
+                    self.refresh_live_scanner_diagnostics(&runtime_cell);
                 } else {
                     let mut stage = Instant::now();
                     runtime_cell
@@ -765,7 +770,7 @@ impl DiffRefreshOrchestrator {
                     );
                     // M58.3 PR2：durable 尚未写入本轮诊断，但 live 缓存必须立即反映——
                     // 以「durable entries + pending overlay」口径刷新
-                    self.refresh_live_scanner_diagnostics();
+                    self.refresh_live_scanner_diagnostics(&runtime_cell);
                     if self.should_persist_pending() {
                         stage = Instant::now();
                         // deferred 提交写的是**运行时活图**（候选图已在上面 install），
@@ -922,7 +927,7 @@ impl DiffRefreshOrchestrator {
     /// 在 `self` 之外/之内分不开，只能按需借。
     fn persist_pending(
         &mut self,
-        runtime: &std::cell::RefCell<GraphRuntime>,
+        runtime: &std::rc::Rc<std::cell::RefCell<GraphRuntime>>,
     ) -> Result<PersistReport> {
         let commit = self
             .pending_commit
@@ -946,7 +951,7 @@ impl DiffRefreshOrchestrator {
         .context("persist pending graph and checkpoint")?;
         self.clear_pending_state();
         // durable 已更新且 overlay 清空，live 缓存直接反映最新持久化口径
-        self.refresh_live_scanner_diagnostics();
+        self.refresh_live_scanner_diagnostics(runtime);
         Ok(report)
     }
 
@@ -1015,10 +1020,19 @@ impl DiffRefreshOrchestrator {
     /// 在诊断缓存留一条稳定的 `SCANNER_DIAGNOSTICS_REFRESH_FAILED` warning，
     /// 让 status/query 能透出「scanner 诊断缓存可能陈旧」（M58.3 复核返修）；
     /// 成功刷新时由 `replace_scanner_diagnostics` 一并清除该 warning。
-    fn refresh_live_scanner_diagnostics(&mut self) {
+    ///
+    /// `runtime` 由调用方给出而不是读 `self.runtime`：与
+    /// [`Self::persist_pending`] 同一条理由——deferred 路径在「图后端释放窗口」
+    /// 里调用它，那时 `self.runtime` 只是一份占位值。读占位值的结果是
+    /// `GRAPH_BACKEND_CLOSED` → 走失败分支 → 旧（空）缓存被留下，于是 live 诊断
+    /// 在整轮里是空的：这正是「窗口内读 `self.runtime`」那类静默 bug。
+    fn refresh_live_scanner_diagnostics(
+        &mut self,
+        runtime: &std::rc::Rc<std::cell::RefCell<GraphRuntime>>,
+    ) {
         let result = (|| -> Result<Vec<crate::output::Diagnostic>> {
-            let mut entries = self
-                .runtime
+            let mut entries = runtime
+                .borrow()
                 .graph
                 .load_scanner_diagnostic_entries()
                 .context("load durable scanner diagnostic entries")?;
@@ -1041,10 +1055,11 @@ impl DiffRefreshOrchestrator {
             ProjectIndexer::merge_scanner_diagnostic_entries(&entries)
                 .context("merge live scanner diagnostic entries")
         })();
+        let mut runtime = runtime.borrow_mut();
         match result {
-            Ok(diagnostics) => self.runtime.replace_scanner_diagnostics(diagnostics),
+            Ok(diagnostics) => runtime.replace_scanner_diagnostics(diagnostics),
             // 失败不静默：保留旧缓存的同时追加稳定 warning（同 code 不堆叠）
-            Err(error) => self.runtime.mark_scanner_diagnostics_refresh_failed(&error),
+            Err(error) => runtime.mark_scanner_diagnostics_refresh_failed(&error),
         }
     }
 
