@@ -1106,9 +1106,13 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
         second.pending_dirty_total, 0,
         "落盘后 pending 必须清空：{second:?}"
     );
-    let report = second.persist_report.clone().expect("persist report");
     assert!(
-        report.backend_facts.is_none(),
+        second
+            .persist_report
+            .as_ref()
+            .expect("persist report")
+            .backend_facts
+            .is_none(),
         "grafeo 的 persist_report.backend_facts 必须是 None（不是零值占位）"
     );
 
