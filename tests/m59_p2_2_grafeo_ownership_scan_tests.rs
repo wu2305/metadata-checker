@@ -20,8 +20,10 @@
 use metadata_checker::graph::{Edge, Node};
 use metadata_checker::graph_grafeo::GrafeoGraphStore;
 use metadata_checker::graph_redb::GraphDB;
+// `IndexStateStore` 只在注释里被提到（`IndexScanStore` 已把它收成 supertrait），
+// 不需要作为名字进入作用域——留着只会得到一个 unused_import 警告。
 use metadata_checker::graph_store::{
-    GraphReadStore, GraphWriteStore, IndexStateStore, IndexedGraph, OwnershipStore,
+    GraphReadStore, GraphWriteStore, IndexedGraph, OwnershipStore,
 };
 use metadata_checker::ownership::{FileContributionLedger, ProjectBinding};
 use metadata_checker::scanner::IndexReportWithDiagnostics;
