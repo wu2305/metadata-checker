@@ -617,14 +617,26 @@ impl DiffRefreshOrchestrator {
                 }
                 // read model 只基于 warm cache + 候选图，不需要 runtime 的图句柄——
                 // 窗口内读 `Closed` 的 runtime 图正是 P0-1 之前最隐蔽的那类 bug。
-                let replacement = runtime_cell
-                    .borrow()
-                    .prepare_replacement(prepared.graph.as_read_store(), &invalidation_ids)
-                    .context("prepare replacement read model")?;
+                let replacement = {
+                    // 临时值必须落成 `let` 再继续用：写
+                    // `runtime_cell.borrow().prepare_replacement(..)` 会在语句末析构
+                    // `Ref`，后面的 `borrow_mut()`（install / persist）就与它叠加成
+                    // 运行时 panic——即使 `?` 提前返回，`Ref` 也活到语句末才释放。
+                    let runtime = runtime_cell.borrow();
+                    runtime
+                        .prepare_replacement(prepared.graph.as_read_store(), &invalidation_ids)
+                        .context("prepare replacement read model")?
+                };
                 // re-warm 目标：当前 warm cache 中受影响页面的 (page_id, budget) 条目；
-                // 只保留仍存在于候选图中的页面——被删页/改名旧路径页不应被重建 cache
+                // 只保留仍存在于候选图中的页面——被删页/改名旧路径页不应被重建 cache。
+                //
+                // **取自 `replacement.read_model` 而不是当前 runtime 的 `read_model`**：
+                // 受影响页面恰恰是被 `prepare_replacement` 从 warm cache 里剔掉的，
+                // 在旧 read model 上筛「受影响的、仍缓存的页面」恒为空——正是会
+                // 被判空而永久不重建 cache 的那批页。候选 read model 的副本口径是
+                // 「旧命中 − 失效页」，正好等于「新旧都得重算」的起点。
                 let mut rewarm_targets = Self::collect_rewarm_targets(
-                    runtime_cell.borrow().read_model.as_deref(),
+                    &replacement.read_model,
                     &replacement.invalidated_pages,
                 );
                 rewarm_targets.retain(|(page_id, _)| {
@@ -1031,11 +1043,16 @@ impl DiffRefreshOrchestrator {
         runtime: &Rc<RefCell<GraphRuntime>>,
     ) {
         let result = (|| -> Result<Vec<crate::output::Diagnostic>> {
-            let mut entries = runtime
-                .borrow()
-                .graph
-                .load_scanner_diagnostic_entries()
-                .context("load durable scanner diagnostic entries")?;
+            // `Ref` 必须落成 `let`：写成 `runtime.borrow().graph...` 时它活到语句末，
+            // 而同一条语句的 `?` 提前返回会让 `Ref` 在返回途中才释放——外层随后
+            // 的 `borrow_mut()` 仍会撞上它。这里显式限定读借用的作用域。
+            let mut entries = {
+                let runtime = runtime.borrow();
+                runtime
+                    .graph
+                    .load_scanner_diagnostic_entries()
+                    .context("load durable scanner diagnostic entries")?
+            };
             if !self.pending_scanner_entries.is_empty()
                 || !self.pending_scanner_deleted_paths.is_empty()
             {
@@ -1055,6 +1072,8 @@ impl DiffRefreshOrchestrator {
             ProjectIndexer::merge_scanner_diagnostic_entries(&entries)
                 .context("merge live scanner diagnostic entries")
         })();
+        // 写回也单独限定作用域：读借用已在上面结束，否则同一轮里读后写会撞
+        // 同一个 `RefCell`（即使逻辑上顺序执行）。
         let mut runtime = runtime.borrow_mut();
         match result {
             Ok(diagnostics) => runtime.replace_scanner_diagnostics(diagnostics),
@@ -1086,23 +1105,21 @@ impl DiffRefreshOrchestrator {
         )
     }
 
-    /// 收集 re-warm 目标：当前 warm cache 中受影响页面的 (page_id, budget)。
+    /// 收集 re-warm 目标：`read_model` 的 warm cache 中落在 `invalidated_pages`
+    /// 里的 (page_id, budget)。
     ///
     /// `read_model` 由调用方给出而不是读 `self.runtime`：这个函数在「图后端释放
     /// 窗口」里被调用，而窗口内 `self.runtime` 是一份占位值（真 runtime 在
     /// `Rc<RefCell<..>>` 里）。用它读出的 targets 永远是空集——warm 会静默变成
     /// 什么都不做，而 `warm_failures` 也会随之永远为空。
     ///
-    /// 入参只取 `Option<&RuntimeReadModel>`，不挂 `Arc`：调用方在
-    /// `borrow()` 临时值的生命周期内借用即可，写 `&Arc<..>` 只会多一层指针
-    /// 解引用，并让签名依赖 `std::sync::Arc`。
+    /// 入参取 `&RuntimeReadModel`，不挂 `Arc`：调用方按引用借出
+    /// `replacement.read_model` 即可，写 `&Arc<..>` 只会多一层指针解引用，
+    /// 并让签名依赖 `std::sync::Arc`。
     fn collect_rewarm_targets(
-        read_model: Option<&crate::runtime::RuntimeReadModel>,
+        read_model: &crate::runtime::RuntimeReadModel,
         invalidated_pages: &[String],
     ) -> Vec<(String, String)> {
-        let Some(read_model) = read_model else {
-            return Vec::new();
-        };
         let mut targets: Vec<(String, String)> = read_model
             .page_logic_availability
             .keys()

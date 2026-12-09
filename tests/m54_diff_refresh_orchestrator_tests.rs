@@ -1269,6 +1269,151 @@ fn m57_phase3_persist_failure_keeps_runtime_and_retries() {
     let _ = fs::remove_dir_all(root_for_session(&session_dir));
 }
 
+/// 刷新窗口内的借用不会叠加：`prepare_replacement` 的读借用必须在
+/// `install_replacement` 的写借用之前结束。
+///
+/// 触发条件是「读借用跨语句活着」——`runtime_cell.borrow().prepare_replacement(..)`
+/// 写成一句时，`Ref` 活到语句末才释放，随后同步路径的 `borrow_mut()` 与之重叠，
+/// `RefCell` 直接 panic（borrow/borrow_mut 都成功返回过）。
+#[test]
+fn m59_p2_3_refresh_window_borrow_does_not_overlap_install() {
+    let (manager, session_dir, manifest, db_path) = setup_session("p2-3-borrow-overlap");
+    seed_checkpoint(
+        &db_path,
+        DiffRefreshCheckpoint {
+            active: SourceCursor::new(500, Vec::new()),
+            deleted: SourceCursor::new(0, Vec::new()),
+        },
+    );
+
+    let mut provider = StubProvider::new();
+    provider.register(
+        "app/page_a.spg",
+        "file-a",
+        "2",
+        &spg_variant(PAGE_A_V1, "borrow-overlap"),
+    );
+    let source = FixtureMetaFilesChangeSource::from_json_str(&page_a_event_fixture())
+        .expect("fixture source");
+    let runtime = GraphRuntime::load_with_project_dir_and_mode(
+        &db_path,
+        Some(project_mirror_root(&session_dir)),
+        RuntimeMode::LongLived,
+    )
+    .expect("load long-lived runtime");
+
+    let mut orchestrator = DiffRefreshOrchestrator::new(
+        manager,
+        session_dir.clone(),
+        manifest,
+        Box::new(source),
+        Box::new(provider),
+        runtime,
+    );
+    orchestrator.set_one_shot_mode(true);
+    // 有变更 ⇒ 必然走完 prepare_replacement → persist → install_replacement。
+    let report = orchestrator
+        .refresh_once()
+        .expect("refresh must not panic on overlapping runtime borrows");
+    assert_eq!(report.change_count, 1);
+    assert!(report.persisted, "synchronous mode persists in-window");
+
+    // 窗口收尾后 runtime 必须是可用的活图，而不是停在 Closed 的占位句柄。
+    orchestrator
+        .runtime_mut()
+        .query(page_query_request(PAGE_A))
+        .expect("runtime query must work after install");
+
+    let _ = fs::remove_dir_all(root_for_session(&session_dir));
+}
+
+/// re-warm 目标取自**候选** read model 的 warm cache，不是刷新前的 runtime。
+///
+/// 受影响页面恰好是被 `prepare_replacement` 从 warm cache 里剔掉的那批：
+/// 在旧 read model 上筛「受影响的、仍缓存的页面」恒为空，warm 会静默变成
+/// 空操作——不报失败也不重建 cache。
+#[test]
+fn m59_p2_3_rewarm_targets_come_from_candidate_read_model() {
+    let (manager, session_dir, manifest, db_path) = setup_session("p2-3-rewarm-targets");
+    seed_checkpoint(
+        &db_path,
+        DiffRefreshCheckpoint {
+            active: SourceCursor::new(500, Vec::new()),
+            deleted: SourceCursor::new(0, Vec::new()),
+        },
+    );
+
+    let mut provider = StubProvider::new();
+    provider.register(
+        "app/page_a.spg",
+        "file-a",
+        "2",
+        &spg_variant(PAGE_A_V1, "rewarm-1"),
+    );
+    let source = FixtureMetaFilesChangeSource::from_json_str(&page_a_event_fixture())
+        .expect("fixture source");
+    let mut runtime = GraphRuntime::load_with_project_dir_and_mode(
+        &db_path,
+        Some(project_mirror_root(&session_dir)),
+        RuntimeMode::LongLived,
+    )
+    .expect("load long-lived runtime");
+    // 刷新前 warm cache 里**同时**有 page_a（受影响）与 page_b（不受影响）。
+    runtime
+        .warm_page_logic_availability(PAGE_A, BUDGET)
+        .expect("warm page_a");
+    runtime
+        .warm_page_logic_availability(PAGE_B, BUDGET)
+        .expect("warm page_b");
+
+    let mut orchestrator = DiffRefreshOrchestrator::new(
+        manager,
+        session_dir.clone(),
+        manifest,
+        Box::new(source),
+        Box::new(provider),
+        runtime,
+    );
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let recorder = std::sync::Arc::clone(&seen);
+    orchestrator.set_warm_fn(Box::new(move |_runtime, targets| {
+        recorder
+            .lock()
+            .expect("lock warm target recorder")
+            .extend(targets.iter().cloned());
+        Ok(BatchWarmReport {
+            pages: targets
+                .iter()
+                .map(|(page_id, budget)| BatchWarmPageResult {
+                    page_id: page_id.clone(),
+                    budget: budget.clone(),
+                    success: true,
+                    warm_ms: 0,
+                    error: None,
+                })
+                .collect(),
+            total_ms: 0,
+            structural_writes: 0,
+        })
+    }));
+
+    let report = orchestrator.refresh_once().expect("refresh once");
+    assert_eq!(report.change_count, 1);
+    assert!(
+        report.invalidated_pages.iter().any(|page| page == PAGE_A),
+        "page_a should be invalidated"
+    );
+
+    let warmed = seen.lock().expect("lock warm target recorder").clone();
+    assert_eq!(
+        warmed,
+        vec![(PAGE_A.to_string(), BUDGET.to_string())],
+        "re-warm must target the invalidated page, not an empty set"
+    );
+
+    let _ = fs::remove_dir_all(root_for_session(&session_dir));
+}
+
 /// 从 orchestrator 关联的 session 根目录取测试清理路径。
 fn root_for_session(session_dir: &Path) -> PathBuf {
     session_dir
