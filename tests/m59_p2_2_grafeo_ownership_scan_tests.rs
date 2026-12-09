@@ -20,9 +20,10 @@
 use metadata_checker::graph::{Edge, Node};
 use metadata_checker::graph_grafeo::GrafeoGraphStore;
 use metadata_checker::graph_redb::GraphDB;
-use metadata_checker::graph_store::{GraphReadStore, OwnershipStore};
+use metadata_checker::graph_store::{GraphReadStore, IndexStateStore, OwnershipStore};
 use metadata_checker::ownership::{FileContributionLedger, ProjectBinding};
 use metadata_checker::scanner::indexer::ProjectIndexer;
+use metadata_checker::scanner::IndexReportWithDiagnostics;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -116,17 +117,25 @@ fn seed_corpus(project: &Path) {
 
 // ------------------------------------------------------------------ 快照
 
-/// 一个后端的可观测全貌：图 + 账本。
-#[derive(Debug, PartialEq)]
+/// 一个后端的可观测全貌：图 + 账本 + 侧状态。
+///
+/// `file_states` 与 `scanner_entries` 是**增量扫描的唯一输入**：两个后端都记错
+/// 同一份文件状态时，上面的图比对依然「一致」，但下一轮 diff 会在两个后端上
+/// 一起错下去。只比图与账本堵不住这个洞，所以侧状态也进比对。
+#[derive(Debug)]
 struct StoreFacts {
     nodes: Vec<String>,
     edges: Vec<String>,
     ledgers: Vec<String>,
+    file_states: Vec<String>,
+    scanner_entries: Vec<String>,
 }
 
-fn collect(
-    store: &(impl GraphReadStore + OwnershipStore),
-) -> (Vec<String>, Vec<String>, Vec<String>) {
+/// 图的逐项快照（节点 + 出边），两个入口共用。
+///
+/// 边只从「节点视角」收集：`collect` 与 `facts_of_plain` 用的是同一份逻辑，
+/// 写两遍早晚会漂。
+fn graph_lines(store: &impl GraphReadStore) -> (Vec<String>, Vec<String>) {
     let mut nodes: Vec<Node> = store.iter_nodes().expect("iter_nodes").collect();
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
     let mut node_lines = Vec::new();
@@ -159,6 +168,56 @@ fn collect(
         }
     }
     edge_lines.sort();
+    (node_lines, edge_lines)
+}
+
+/// 侧状态快照（file states + scanner 诊断 entry），两个入口共用。
+fn side_state_lines(store: &impl IndexStateStore) -> (Vec<String>, Vec<String>) {
+    // file_state 逐字段展开：`node_ids` 也要比——只比 hash/size 的话，
+    // 「两个后端都把 node_ids 记成空」这类一致地错不会被发现。
+    let mut file_state_lines: Vec<String> = store
+        .load_file_states()
+        .expect("load_file_states")
+        .into_iter()
+        .map(|(logical_path, state)| {
+            let mut node_ids = state.node_ids;
+            node_ids.sort();
+            format!(
+                "F|{}|{}|{}|{}|node_ids=[{}]",
+                logical_path,
+                state.file_path,
+                state.file_hash,
+                state.size,
+                node_ids.join(",")
+            )
+        })
+        .collect();
+    file_state_lines.sort();
+
+    let mut scanner_entries: Vec<(String, String)> = store
+        .load_scanner_diagnostic_entries()
+        .expect("load_scanner_diagnostic_entries")
+        .into_iter()
+        .map(|(logical_path, bytes)| (logical_path, String::from_utf8_lossy(&bytes).to_string()))
+        .collect();
+    scanner_entries.sort();
+    let scanner_entry_lines = scanner_entries
+        .into_iter()
+        .map(|(logical_path, payload)| format!("S|{logical_path}|{payload}"))
+        .collect();
+    (file_state_lines, scanner_entry_lines)
+}
+
+fn collect(
+    store: &(impl GraphReadStore + OwnershipStore + IndexStateStore),
+) -> (
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+) {
+    let (node_lines, edge_lines) = graph_lines(store);
 
     let ledgers: &BTreeMap<String, FileContributionLedger> =
         store.ownership_ledgers().expect("ownership 库必须有账本");
@@ -200,16 +259,43 @@ fn collect(
         })
         .collect();
     ledger_lines.sort();
-    (node_lines, edge_lines, ledger_lines)
+
+    let (file_state_lines, scanner_entry_lines) = side_state_lines(store);
+    (
+        node_lines,
+        edge_lines,
+        ledger_lines,
+        file_state_lines,
+        scanner_entry_lines,
+    )
 }
 
-/// 一个后端的全貌（图 + 账本），两后端走同一份 [`collect`]。
-fn facts_of(store: &(impl GraphReadStore + OwnershipStore)) -> StoreFacts {
-    let (nodes, edges, ledgers) = collect(store);
+/// 未启用 ownership 的普通库的可观测事实：只收图与侧状态。
+///
+/// `ledgers` 恒为空——`facts_of` 要求 `ownership_ledgers()` 存在，普通库返回
+/// `None` 会 panic，所以不能直接复用它。结构体复用是为了让「被拒前后」的比对
+/// 直接复用同一批断言口径。
+fn facts_of_plain(store: &(impl GraphReadStore + IndexStateStore)) -> StoreFacts {
+    let (nodes, edges) = graph_lines(store);
+    let (file_states, scanner_entries) = side_state_lines(store);
+    StoreFacts {
+        nodes,
+        edges,
+        ledgers: Vec::new(),
+        file_states,
+        scanner_entries,
+    }
+}
+
+/// 一个后端的全部可观测事实，两后端走同一份 [`collect`]。
+fn facts_of(store: &(impl GraphReadStore + OwnershipStore + IndexStateStore)) -> StoreFacts {
+    let (nodes, edges, ledgers, file_states, scanner_entries) = collect(store);
     StoreFacts {
         nodes,
         edges,
         ledgers,
+        file_states,
+        scanner_entries,
     }
 }
 
@@ -244,20 +330,28 @@ impl Pair {
         std::fs::remove_file(self.project.join(rel)).expect("remove fixture");
     }
 
-    /// 两个后端各扫一轮，返回诊断码集合（用于比对冲突结论）与报告口径。
-    fn scan_both(&self) -> (Vec<String>, Vec<String>) {
-        let redb = ProjectIndexer::scan_with_diagnostics_for_project(
+    fn redb_scan_with_diagnostics(&self) -> IndexReportWithDiagnostics {
+        ProjectIndexer::scan_with_diagnostics_for_project(
             &self.project,
             &self.redb_path,
             &self.binding,
         )
-        .expect("redb ownership scan");
-        let grafeo = ProjectIndexer::scan_with_diagnostics_for_project(
+        .expect("redb ownership scan")
+    }
+
+    fn grafeo_scan_with_diagnostics(&self) -> IndexReportWithDiagnostics {
+        ProjectIndexer::scan_with_diagnostics_for_project(
             &self.project,
             &self.grafeo_path,
             &self.binding,
         )
-        .expect("grafeo ownership scan");
+        .expect("grafeo ownership scan")
+    }
+
+    /// 两个后端各扫一轮，返回诊断码集合（用于比对冲突结论）与报告口径。
+    fn scan_both(&self) -> (Vec<String>, Vec<String>) {
+        let redb = self.redb_scan_with_diagnostics();
+        let grafeo = self.grafeo_scan_with_diagnostics();
 
         assert_eq!(
             redb.report.indexed, grafeo.report.indexed,
@@ -271,15 +365,21 @@ impl Pair {
         (diagnostic_codes(&redb), diagnostic_codes(&grafeo))
     }
 
-    /// 重开两个库并比对全貌（图 + 账本）。
+    /// 重开两个库并比对全貌（图 + 账本 + 侧状态）。
+    ///
+    /// 比对前显式 `close()` 掉 grafeo 句柄：不关就等于在同一进程里复用上一次的
+    /// 内存缓存，落盘 / 关闭边界根本没被穿过——「写进去没落盘」这类问题会被
+    /// 缓存掩盖成通过。redb 每个入口自己开事务、没有常驻句柄，不需要这一步。
     fn assert_identical_after_reopen(&self, step: &str) {
+        let grafeo = GrafeoGraphStore::open_read_only_with_ownership(&self.grafeo_path, &self.binding)
+            .expect("reopen grafeo bound");
+        let grafeo_facts = facts_of(&grafeo);
+        grafeo.close().expect("close grafeo handle");
+
         let redb = GraphDB::open_readonly_with_ownership(&self.redb_path, &self.binding)
             .expect("reopen redb bound");
-        let grafeo =
-            GrafeoGraphStore::open_read_only_with_ownership(&self.grafeo_path, &self.binding)
-                .expect("reopen grafeo bound");
         let redb_facts = facts_of(&redb);
-        let grafeo_facts = facts_of(&grafeo);
+
         assert_eq!(
             redb_facts.nodes, grafeo_facts.nodes,
             "[{step}] 节点集合（含 meta/origin_file）必须一致"
@@ -292,14 +392,26 @@ impl Pair {
             redb_facts.ledgers, grafeo_facts.ledgers,
             "[{step}] 账本记录（entities/edges/revision）必须一致"
         );
+        assert_eq!(
+            redb_facts.file_states, grafeo_facts.file_states,
+            "[{step}] file states（含 node_ids）必须一致"
+        );
+        assert_eq!(
+            redb_facts.scanner_entries, grafeo_facts.scanner_entries,
+            "[{step}] scanner 诊断侧状态必须一致"
+        );
         assert!(
             !redb_facts.nodes.is_empty(),
             "[{step}] 扫描必须产出节点，空图上的「一致」没有意义"
         );
+        assert!(
+            !redb_facts.file_states.is_empty(),
+            "[{step}] file states 必须落盘，空侧状态上的「一致」没有意义"
+        );
     }
 }
 
-fn diagnostic_codes(with: &metadata_checker::scanner::IndexReportWithDiagnostics) -> Vec<String> {
+fn diagnostic_codes(with: &IndexReportWithDiagnostics) -> Vec<String> {
     let mut codes: Vec<String> = with
         .diagnostics
         .iter()
@@ -308,6 +420,29 @@ fn diagnostic_codes(with: &metadata_checker::scanner::IndexReportWithDiagnostics
     codes.sort();
     codes.dedup();
     codes
+}
+
+/// 冲突诊断的逐项指纹：`(code, node_id, count)`。
+///
+/// 只比裸 `code` 太弱——冲突落在**哪个**节点、聚合了**几个**来源，恰恰是
+/// 择一规则要不要报警的判据。两后端在计数或节点上分叉时，裸 code 集合依然
+/// 一致，比对就白做了。
+fn conflict_fingerprints(with: &IndexReportWithDiagnostics) -> Vec<String> {
+    let mut prints: Vec<String> = with
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "GRAPH_OWNERSHIP_CONFLICT")
+        .map(|diagnostic| {
+            format!(
+                "{}|{}|{}",
+                diagnostic.code,
+                diagnostic.location.node_id.as_deref().unwrap_or("<none>"),
+                diagnostic.count.unwrap_or(0)
+            )
+        })
+        .collect();
+    prints.sort();
+    prints
 }
 
 // ------------------------------------------------------------------ 用例
@@ -468,6 +603,19 @@ fn ownership_conflict_is_reported_on_both_backends_and_persists() {
             .any(|code| code == "GRAPH_OWNERSHIP_CONFLICT"),
         "grafeo 必须报来源冲突，实际：{grafeo_codes:?}"
     );
+    // 逐项比对 (code, node_id, count)：冲突落在 model:dup 上、聚合 2 个来源，
+    // 两后端都必须给出同一份结论。裸 code 集合对不上这个粒度。
+    let expected = vec!["GRAPH_OWNERSHIP_CONFLICT|model:dup|2".to_string()];
+    assert_eq!(
+        conflict_fingerprints(&pair.redb_scan_with_diagnostics()),
+        expected,
+        "redb 冲突指纹必须精确到 (code, node_id, count)"
+    );
+    assert_eq!(
+        conflict_fingerprints(&pair.grafeo_scan_with_diagnostics()),
+        expected,
+        "grafeo 冲突指纹必须精确到 (code, node_id, count)"
+    );
     pair.assert_identical_after_reopen("冲突场景");
 
     // no-op 轮：文件没动，冲突仍然在——只报「本轮重建产出的冲突」会在这里丢。
@@ -513,13 +661,111 @@ fn ownership_scan_keeps_binding_gate_on_grafeo() {
     );
 
     // 拒载之后库内容一个字节没动：重开仍与原绑定一致，且图非空。
-    let reopened =
-        GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding)
+    // 只比节点数不够——「图没清、但账本被改写」同样是通过不了的损坏。
+    let before = {
+        let opened = GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding)
             .expect("reopen bound");
-    assert!(
-        reopened.node_count().expect("node count") > 0,
-        "被拒载的扫描不得清空库"
+        let facts = facts_of(&opened);
+        opened.close().expect("close grafeo handle");
+        facts
+    };
+    assert!(!before.nodes.is_empty(), "被拒载的扫描不得清空库");
+    // 再拒一次，然后逐项比对内容没变。
+    let _ = ProjectIndexer::scan_with_diagnostics(&pair.project, &pair.grafeo_path)
+        .expect_err("未绑定入口必须拒载");
+    let after = {
+        let opened = GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding)
+            .expect("reopen bound");
+        let facts = facts_of(&opened);
+        opened.close().expect("close grafeo handle");
+        facts
+    };
+    assert_eq!(before.nodes, after.nodes, "拒载不得改动节点");
+    assert_eq!(before.edges, after.edges, "拒载不得改动边");
+    assert_eq!(before.ledgers, after.ledgers, "拒载不得改动账本");
+    assert_eq!(before.file_states, after.file_states, "拒载不得改动 file states");
+    assert_eq!(
+        before.scanner_entries, after.scanner_entries,
+        "拒载不得改动 scanner 诊断侧状态"
     );
+}
+
+/// 扫描入口级回归：所有权扫描拒载**未带 marker 的非空普通 `.grafeo` 库**。
+///
+/// 为什么非要在入口层验：落盘层（P2-1）与扫描入口（P2-2）是两段代码，
+/// 前者拒绝不代表后者不会绕过。这里先造一个「有节点、但一个 ownership marker
+/// 都没有」的普通库，再用 `scan_with_diagnostics_for_project` 走真正的扫描入口，
+/// 断言：
+/// 1. 返回错误带 `GRAPH_OWNERSHIP_SCHEMA_STALE`（不是别的失败，也不是静默通过）；
+/// 2. 原库内容逐项完好（节点 / 边 / file states 一条不少、一条没变）；
+/// 3. 没有写入任何 ownership marker——被拒的扫描不得把普通库「就地认领」成
+///    自己的项目库。
+#[test]
+fn scan_entry_rejects_non_empty_plain_grafeo_library() {
+    let pair = Pair::new("no-marker");
+    seed_corpus(&pair.project);
+
+    // 普通未绑定入口打开（空库会初始化，但**不写**任何 ownership marker），
+    // 写两个节点进去，做成「非空且无 marker」的库。
+    let plain_node = metadata_checker::graph::Node {
+        id: "plain:component".to_string(),
+        node_type: metadata_checker::graph::NodeType::Component,
+        path: "plain/component".to_string(),
+        name: "plain".to_string(),
+        meta: None,
+        origin_file: None,
+    };
+    {
+        let mut store = GrafeoGraphStore::open(&pair.grafeo_path).expect("open plain grafeo");
+        store
+            .upsert_node(plain_node.clone())
+            .expect("upsert plain node");
+        store.close().expect("close plain grafeo");
+    }
+    let before = {
+        let opened = GrafeoGraphStore::open(&pair.grafeo_path).expect("reopen plain grafeo");
+        let facts = facts_of_plain(&opened);
+        opened.close().expect("close plain grafeo");
+        facts
+    };
+    assert_eq!(before.nodes.len(), 1, "普通库必须先是非空的，才有拒绝的意义");
+
+    let error = ProjectIndexer::scan_with_diagnostics_for_project(
+        &pair.project,
+        &pair.grafeo_path,
+        &pair.binding,
+    )
+    .expect_err("ownership 扫描必须拒载无 marker 的普通库");
+    assert!(
+        format!("{error:#}").contains("GRAPH_OWNERSHIP_SCHEMA_STALE"),
+        "期望 GRAPH_OWNERSHIP_SCHEMA_STALE，实际：{error:#}"
+    );
+
+    // 原库完好：逐项比对（节点含 meta / origin_file，边、file states 全数）。
+    let after = {
+        let opened = GrafeoGraphStore::open(&pair.grafeo_path).expect("reopen plain grafeo");
+        let facts = facts_of_plain(&opened);
+        opened.close().expect("close plain grafeo");
+        facts
+    };
+    assert_eq!(before.nodes, after.nodes, "拒载不得改动普通库的节点");
+    assert_eq!(before.edges, after.edges, "拒载不得改动普通库的边");
+    assert_eq!(
+        before.file_states, after.file_states,
+        "拒载不得改动普通库的 file states"
+    );
+
+    // 用既有 ownership 入口再开一次：能开成功就说明 marker 被写进去了。
+    match GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding) {
+        Ok(store) => {
+            store.close().expect("close");
+            panic!("被拒的扫描不得给普通库写入 ownership marker");
+        }
+        Err(error) => assert!(
+            format!("{error:#}").contains("GRAPH_OWNERSHIP_SCHEMA_STALE"),
+            "期望仍无 marker，实际：{error:#}"
+        ),
+    }
 }
 
 /// `prepare` 在 `.grafeo` 上仍 fail-closed（P2-3 的范围，本包不碰）。

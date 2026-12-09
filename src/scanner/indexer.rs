@@ -230,9 +230,14 @@ fn ledger_from_parsed_content(
 /// 与孤儿参数清理（见那里的注释）。
 ///
 /// 无事务边界（grafeo）：`edge + storage` 特性集下没有 `begin_transaction`，
-/// 清图与重建之间崩溃会留下「图空/半新」而账本未动。下一轮 `delta = None`
-/// 的全量重建会把两者一起收敛（账本是重建的唯一输入，重放幂等）。按
-/// `origin_file` 的孤儿 GC 与事务补偿不在本包范围（P2-4）。
+/// 清图与重建之间崩溃会留下「图空/半新」而账本未动。
+///
+/// 这里**没有**自动收敛保证，边界要写清楚：`file_states` 是在重建之后才随
+/// `persist_index` 落盘的。若清图/重建中途失败、或 `persist_index` 失败，
+/// 而源文件自上次成功扫描以来没有再变，下一轮 `diff_file_states` 会对全部
+/// 文件走 no-op 出口（既不进重建分支、也不重算账本），因此**不会**自动重建；
+/// 只有源文件再次变脏、或走强制重建，图与账本才会收敛。彻底的崩溃恢复与按
+/// `origin_file` 的孤儿 GC 不在本包范围（P2-4）。
 fn apply_ownership_changes(
     store: &mut dyn IndexScanStore,
     ledgers: &mut BTreeMap<String, FileContributionLedger>,
@@ -253,9 +258,11 @@ fn apply_ownership_changes(
         ledgers.remove(logical_path);
     }
     let conflicts = crate::ownership::rebuild_graph_from_ledgers(store, ledgers)?;
-    // 账本回写必须在图重建之后：重建失败时账本保持旧值，下一轮 `delta = None`
-    // 的全量重建会把两份状态一起收敛（redb 有事务、grafeo 无事务，但两条路径
-    // 的收敛方式相同，不需要各写一套补偿逻辑）。
+    // 账本回写必须在图重建之后：重建失败时账本保持旧值，不会出现「账本新、
+    // 图旧」。但**不要**把这里读成「下一轮会自动修好」：见函数文档的无事务边界
+    // 一节——源文件不再变脏时下一轮是 no-op，图可能一直停在半新状态，直到
+    // 源文件再次变脏或强制重建。redb 有事务、grafeo 没有，这条差异本包不动；
+    // 崩溃恢复与补偿留给 P2-4。
     store.replace_ownership_ledgers(ledgers.clone())?;
     let node_ids = updates
         .iter()
@@ -1292,20 +1299,26 @@ impl ProjectIndexer {
         if crate::graph_store::is_grafeo_db_path(db_path) {
             #[cfg(feature = "grafeo-store")]
             {
-                // M59 S2 P2-2：ownership 扫描已接线。入口与 redb 同口径分流：
-                // 带绑定且启用 ownership 走 `open_with_ownership`（校验 marker
-                // 与绑定），其余走未绑定 `open`（其未绑定拒载闸会挡住已绑定库）。
-                // 少了这条分流，`.grafeo` 库会在 P2-1 闸门之外被普通 `open`
-                // 打开并写入——等于绕开项目绑定。
+                // M59 S2 P2-2：ownership 扫描已接线。入口按 (绑定, ownership)
+                // 分两路，**不是**三路：
+                // - 带绑定：无论是否启用 ownership 都走 `open_with_ownership`
+                //   ——它是唯一会校验 marker 与绑定、并给句柄装上账本的入口；
+                // - 无绑定 + 未启用 ownership：走未绑定 `open`，其未绑定拒载闸
+                //   会挡住已绑定库，普通扫描进不来别人的项目库；
+                // - 无绑定 + 启用 ownership：拒绝（见下，账本无从校验归属）。
+                // `(Some(binding), false)` 是与 redb 侧的**已知差异**：redb 那条
+                // 组合按字面走「有绑定但不启用账本」，而 grafeo 只有
+                // `open_with_ownership` 会校验绑定，走未绑定 `open` 会被自己的
+                // 拒载闸挡下。这条组合在 grafeo 上显式拒绝：允许它会写出一个
+                // 「4 个 marker 齐备却不带账本」的库，打开方式与库语义直接错配。
                 let store = match (project_binding, ownership_enabled) {
                     (Some(binding), true) => {
                         crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(db_path, binding)
                             .map_err(|err| anyhow!("打开 grafeo ownership 图库失败：{err}"))?
                     }
-                    (Some(binding), false) => {
-                        crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(db_path, binding)
-                            .map_err(|err| anyhow!("打开 grafeo 图库失败：{err}"))?
-                    }
+                    (Some(_binding), false) => anyhow::bail!(
+                        "GRAPH_BACKEND_UNSUPPORTED: grafeo 不支持仅绑定不启用账本的扫描入口"
+                    ),
                     (None, false) => crate::graph_grafeo::GrafeoGraphStore::open(db_path)
                         .map_err(|err| anyhow!("打开 grafeo 图库失败：{err}"))?,
                     // 与 redb 侧同一道拦：ownership 语义必须有绑定，否则账本
@@ -1434,7 +1447,19 @@ impl ProjectIndexer {
                 // 账本的读与写共用扫描后端这一次借用：重建要在同一个句柄上
                 // 「先清图、再回写账本」，拆成两个 trait 对象会变成二次可变借用。
                 let store = backend.store();
-                let mut ledgers = store.ownership_ledgers().cloned().unwrap_or_default();
+                // `ownership_enabled == true` 时账本是**必需**的：拿到 `None`
+                // 说明句柄的 ownership 状态与调用方判断不一致（句柄被降级、
+                // 或换成了不带账本的后端）。此时若按 `unwrap_or_default()`
+                // 当成空账本往下走，本轮的「全量重建」会拿一份空账本把整张图
+                // 派生为空——静默清库。宁可显式报错。
+                let mut ledgers = store
+                    .ownership_ledgers()
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership 扫描要求句柄持有来源账本，但当前后端未启用 ownership"
+                        )
+                    })?
+                    .clone();
                 let (parsed_nodes, conflicts) = apply_ownership_changes(
                     store,
                     &mut ledgers,
@@ -1599,15 +1624,17 @@ impl ProjectIndexer {
         // no-op 轮也要如实报告当前账本状态中仍然存在的来源冲突。
         // 冲突是**持久状态**（随账本落库），不会因为这一轮没有文件变化而消失；
         // 只报「本轮重建产出的冲突」会让重启后的第一轮 no-op 扫描把冲突丢掉。
-        // M59 S2 P2-2：改走 `ledger_store()`，两个后端同一条代码。
+        // M59 S2 P2-2：`ownership_ledgers()` 在两个后端上同名同义，这里只读借用
+        // 一次——`ledger_definition_conflicts` 只算不写，整表 `cloned()` 是纯浪费。
         if ownership_enabled {
-            let ledgers = backend
-                .store()
-                .ownership_ledgers()
-                .cloned()
-                .unwrap_or_default();
+            let store = backend.store();
+            let ledgers = store.ownership_ledgers().ok_or_else(|| {
+                anyhow!(
+                    "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership 扫描要求句柄持有来源账本，但当前后端未启用 ownership"
+                )
+            })?;
             diagnostics.extend(ownership_conflict_diagnostics(
-                &crate::ownership::ledger_definition_conflicts(&ledgers),
+                &crate::ownership::ledger_definition_conflicts(ledgers),
             ));
         }
         Ok(crate::scanner::IndexReportWithDiagnostics {
@@ -1731,7 +1758,16 @@ impl ProjectIndexer {
         }
         let mut prepare_conflicts: Vec<crate::ownership::OwnershipConflict> = Vec::new();
         let (parsed_nodes, removed_edge_keys, dirty_edges) = if ownership_enabled {
-            let mut ledgers = graph.ownership_ledgers().cloned().unwrap_or_default();
+            // 与 `scan_store_body` 同一道判据：ownership 开启而没有账本是状态
+            // 异常，按空账本往下走会把候选图重建为空（见那边的注释）。
+            let mut ledgers = graph
+                .ownership_ledgers()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership 扫描要求句柄持有来源账本，但当前后端未启用 ownership"
+                    )
+                })?
+                .clone();
             // M59-2：来源冲突随候选更新透出（不再丢弃）——调用方（diff-refresh
             // 编排器）据此把冲突写进诊断与 runtime 状态，使冲突在查询侧可见。
             // prepare 分支同样走账本契约（`OwnershipStore`），只是候选图是
