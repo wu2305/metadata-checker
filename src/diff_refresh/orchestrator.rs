@@ -183,14 +183,27 @@ impl Drop for GraphLockReleaseGuard {
         let Ok(mut runtime) = self.runtime.try_borrow_mut() else {
             return;
         };
-        eprintln!("DEBUG-GUARD-DROP started");
         if let Err(error) = runtime.reopen_graph_backend() {
-            eprintln!("DEBUG-GUARD-DROP reopen failed: {error:#}");
             runtime.mark_graph_backend_reopen_failed(&error);
-        } else {
-            eprintln!("DEBUG-GUARD-DROP reopened ok");
         }
     }
+}
+
+/// 「图后端释放窗口」内产出的本轮结果（窗口体在 closure 里跑，结果带出来）。
+///
+/// 为什么要单独一个结构体：窗口体里的每一处 `?` 都必须先让 guard 把句柄装回去、
+/// 把真 runtime 换回 `self.runtime`，再向上传播错误。用 closure 把窗口体包起来，
+/// `?` 就只返回到 closure 边界，外面那段收尾代码一定能执行——这是「不靠人工
+/// 纪律保证恢复」的关键。
+struct WindowOutput {
+    invalidated_pages: Vec<String>,
+    rewarm_targets: Vec<(String, String)>,
+    prepare_failures: Vec<String>,
+    reported_checkpoint: Option<DiffRefreshCheckpoint>,
+    page_dep_index_coverage: crate::query::PageDependencyIndexCoverage,
+    persist_report: Option<PersistReport>,
+    persisted: bool,
+    pending_dirty_total: usize,
 }
 
 /// 差量刷新编排器（持有方见模块注释的生命周期假设）。
@@ -549,6 +562,17 @@ impl DiffRefreshOrchestrator {
         ));
         std::mem::swap(&mut self.runtime, &mut runtime_cell.borrow_mut());
         let lock_guard = GraphLockReleaseGuard::acquire(std::rc::Rc::clone(&runtime_cell));
+        // 窗口体的每一处 `?` 都在这里被接住：先让 guard 的 `Drop` 把句柄装回去，
+        // 再把真 runtime 换回 `self.runtime`，最后才向上传播错误。
+        //
+        // 顺序不能反：`Drop` 只改 cell 里的 runtime（那是 guard 自己那份），
+        // 不 swap 回来 `self.runtime` 就还是占位值——这正是「修了恢复逻辑但
+        // 调用方依然看到 `Closed`」的那个坑。
+        //
+        // 闭包显式接收 `&mut timing`：窗口体要写分阶段耗时，而它是本次调用的
+        // 局部可变量。写成参数而不是捕获，是为了让「窗口结束后 timing 才回到
+        // 调用方」这件事在签名上就能看见。
+        let window: Result<WindowOutput> = (|timing: &mut DiffRefreshTiming| -> Result<WindowOutput> {
         let stage = Instant::now();
         let prepared = {
             let runtime = runtime_cell.borrow();
@@ -758,33 +782,44 @@ impl DiffRefreshOrchestrator {
             }
         }
 
-        // 窗口关闭：此处之后 `self.runtime` 才是那个真的 runtime。
-        //
-        // `std::mem::swap` 之后 guard 的 `Drop` 看到的是 runtime 里的真实句柄，
-        // 正常路径（两种 persist 模式都已 install）下它是 no-op；异常提前返回时
-        // （`Drop` 先于下一行执行）它负责从磁盘重开。
+        Ok(WindowOutput {
+            invalidated_pages,
+            rewarm_targets,
+            prepare_failures,
+            reported_checkpoint,
+            page_dep_index_coverage,
+            persist_report,
+            persisted,
+            pending_dirty_total,
+        })
+        })(&mut timing);
+
+        // 窗口关闭：先让 guard 的 `Drop` 把句柄装回来（正常路径上它是 no-op，
+        // 因为两种 persist 模式都已经 install 了新句柄；异常路径上它从磁盘重开），
+        // 再把真 runtime 换回 `self.runtime`，最后才传播窗口内的错误。
         drop(lock_guard);
         std::mem::swap(&mut self.runtime, &mut runtime_cell.borrow_mut());
+        let window = window?;
 
         // 7. best-effort batch warm：失败只记 warm_failures，不影响已推进的 checkpoint
         let stage = Instant::now();
-        let warm_failures = self.rewarm_best_effort(&rewarm_targets);
+        let warm_failures = self.rewarm_best_effort(&window.rewarm_targets);
         timing.rewarm_ms = stage.elapsed().as_millis();
 
         Ok(Self::new_machine_report(
             changeset.change_count,
-            invalidated_pages,
+            window.invalidated_pages,
             warm_failures,
-            prepare_failures,
+            window.prepare_failures,
             self.runtime.ownership_conflict_node_ids(),
             // 部分失败时报告里也必须是**未推进**的水位，不能报一个没落库的值
-            reported_checkpoint,
+            window.reported_checkpoint,
             last_poll_at,
-            page_dep_index_coverage,
+            window.page_dep_index_coverage,
             timing,
-            persist_report,
-            persisted,
-            pending_dirty_total,
+            window.persist_report,
+            window.persisted,
+            window.pending_dirty_total,
         ))
     }
 
