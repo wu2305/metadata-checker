@@ -12,11 +12,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use metadata_checker::diff_refresh::{DiffRefreshCheckpoint, SourceCursor};
 use metadata_checker::graph::GraphDB;
-use metadata_checker::graph_store::{GraphReadStore, IndexStateStore};
+use metadata_checker::graph_store::GraphReadStore;
 use metadata_checker::scanner::indexer::ProjectIndexer;
-// `begin_read` / `open_table` 走的是 `&Database` 的固有方法，不需要 trait 导入——
-// 早先这两个 trait 被 import 但从未使用（`unused_import` 警告）。
-use redb::ReadableTable;
+// `begin_read` 由 `ReadableDatabase` 提供，`open_table` 由 `ReadableTable` 提供，
+// 都是 trait 方法，必须显式导入才能调用。
+use redb::{ReadableDatabase, ReadableTable};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
