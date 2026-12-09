@@ -20,7 +20,7 @@ use metadata_checker::diff_refresh::{
 };
 use metadata_checker::graph::{Edge, EdgeType, GraphDB, Node, NodeType};
 use metadata_checker::graph_store::{
-    GraphReadStore, GraphWriteStore, IndexCommit, IndexDelta, V2ShadowState,
+    GraphReadStore, GraphWriteStore, IndexCommit, IndexDelta, PersistCommitStore, V2ShadowState,
 };
 use metadata_checker::remote_metadata::{
     MetadataContentType, RemoteFileContent, RemoteFileInfo, RemoteFileRef,
@@ -462,7 +462,11 @@ fn followup_v2_threshold_exact_1024_triggers_rebuild() {
         scanner_entries: Vec::new(),
         scanner_deleted_paths: Vec::new(),
     };
-    let report = graph.persist_commit(commit).expect("delta persist");
+    // 走 `PersistCommitStore` 契约（owned `IndexCommit`），与生产侧
+    // `diff_refresh` 的唯一提交入口同签名，不再依赖 redb 的固有方法。
+    let report = PersistCommitStore::persist_commit(&mut graph, commit)
+        .map_err(|error| anyhow!("persist failed: {error}"))
+        .expect("delta persist");
 
     assert_eq!(
         report
@@ -559,7 +563,11 @@ fn followup_v2_threshold_below_1024_stays_stale() {
         scanner_entries: Vec::new(),
         scanner_deleted_paths: Vec::new(),
     };
-    let report = graph.persist_commit(commit).expect("delta persist");
+    // 走 `PersistCommitStore` 契约（owned `IndexCommit`），与生产侧
+    // `diff_refresh` 的唯一提交入口同签名，不再依赖 redb 的固有方法。
+    let report = PersistCommitStore::persist_commit(&mut graph, commit)
+        .map_err(|error| anyhow!("persist failed: {error}"))
+        .expect("delta persist");
 
     assert_eq!(
         report
