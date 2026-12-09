@@ -19,10 +19,9 @@
 //!   **绝不**允许返回 Err 时 runtime 还停在 `RuntimeGraphBackend::Closed`——
 //!   那会让之后每一轮 refresh 与每一次查询都只报 `GRAPH_BACKEND_CLOSED`。
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
@@ -33,7 +32,7 @@ use super::tick::run_tick_loop_with_hooks;
 use super::types::{DiffRefreshCheckpoint, MetaFilesWatermark, SourceCursor};
 use crate::diff_refresh::DiffRefreshTickReport;
 use crate::graph_store::{IndexCommit, PersistCommitStore, PersistReport};
-use crate::runtime::{BatchWarmReport, GraphRuntime, RuntimeMode};
+use crate::runtime::{BatchWarmReport, GraphRuntime, RuntimeMode, RuntimeReadModel};
 use crate::scanner::indexer::ProjectIndexer;
 use crate::session::RefreshScope;
 use crate::session::SessionManager;
@@ -161,7 +160,7 @@ type PersistFn = Box<dyn FnMut(&mut dyn PersistCommitStore, &IndexCommit) -> Res
 /// 还要继续可变借用 runtime（`prepare_replacement` 是 `&self`，但 `persist_pending`
 /// 要 `&mut`）。用 `RefCell` 在窗口内借出、在 `Drop` 里再借一次，借用期不重叠。
 struct GraphLockReleaseGuard {
-    runtime: Rc<RefCell<GraphRuntime>>,
+    runtime: std::rc::Rc<std::cell::RefCell<GraphRuntime>>,
 }
 
 impl GraphLockReleaseGuard {
@@ -171,7 +170,7 @@ impl GraphLockReleaseGuard {
     /// 而 `refresh_once` 在同一作用域内还要把真 runtime 换回 `self.runtime`
     /// （那同样要可变借用）。用共享所有权把借用期解耦开——`Drop` 时用
     /// `try_borrow_mut`，冲突就留诊断，而不是在借用检查上过不去。
-    fn acquire(runtime: Rc<RefCell<GraphRuntime>>) -> Self {
+    fn acquire(runtime: std::rc::Rc<std::cell::RefCell<GraphRuntime>>) -> Self {
         runtime.borrow_mut().release_graph_lock();
         Self { runtime }
     }
@@ -417,18 +416,15 @@ impl DiffRefreshOrchestrator {
                     // 空 ChangeSet 分支不在「释放窗口」里：runtime 就是 self 持有的
                     // 那一个，临时裹一层 `RefCell` 以满足 `persist_pending` 的签名，
                     // 用完立即换回。窗口内那条路径传的是 guard 持有的 cell。
-                    let runtime_cell = Rc::new(RefCell::new(std::mem::replace(
+                    let runtime_cell = std::cell::RefCell::new(std::mem::replace(
                         &mut self.runtime,
                         GraphRuntime::placeholder_for_release_window(&self.graph_db_path),
-                    )));
+                    ));
                     let persisted_pending = self.persist_pending(&runtime_cell);
                     // 真 runtime 直接装回 `self.runtime`。这个分支不持有
                     // `GraphLockReleaseGuard`（那是第 4 步释放窗口才有），
-                    // 取出内部值再赋值即可，没有借用冲突。
-                    self.runtime = std::mem::replace(
-                        &mut *runtime_cell.borrow_mut(),
-                        GraphRuntime::placeholder_for_release_window(&self.graph_db_path),
-                    );
+                    // `into_inner()` 取所有权时没有借用冲突。
+                    self.runtime = runtime_cell.into_inner();
                     let persist_report =
                         persisted_pending.context("persist pending graph and checkpoint")?;
                     timing.commit_ms = stage.elapsed().as_millis();
@@ -562,11 +558,11 @@ impl DiffRefreshOrchestrator {
         // 异常 `Drop`）用 `std::mem::replace` 把真 runtime 换回 `self.runtime`，
         // `Drop` 之后再访问 `self.runtime` 才是安全的。因此下面每一处
         // `self.runtime` 的用法都必须在窗口关闭之后。
-        let runtime_cell = Rc::new(RefCell::new(GraphRuntime::placeholder_for_release_window(
-            &self.graph_db_path,
-        )));
+        let runtime_cell = std::rc::Rc::new(std::cell::RefCell::new(
+            GraphRuntime::placeholder_for_release_window(&self.graph_db_path),
+        ));
         std::mem::swap(&mut self.runtime, &mut runtime_cell.borrow_mut());
-        let lock_guard = GraphLockReleaseGuard::acquire(Rc::clone(&runtime_cell));
+        let lock_guard = GraphLockReleaseGuard::acquire(std::rc::Rc::clone(&runtime_cell));
         // 窗口体的每一处 `?` 都在这里被接住：先让 guard 的 `Drop` 把句柄装回去，
         // 再把真 runtime 换回 `self.runtime`，最后才向上传播错误。
         //
@@ -617,38 +613,16 @@ impl DiffRefreshOrchestrator {
                 }
                 // read model 只基于 warm cache + 候选图，不需要 runtime 的图句柄——
                 // 窗口内读 `Closed` 的 runtime 图正是 P0-1 之前最隐蔽的那类 bug。
-                let replacement = {
-                    // 临时值必须落成 `let` 再继续用：写
-                    // `runtime_cell.borrow().prepare_replacement(..)` 会在语句末析构
-                    // `Ref`，后面的 `borrow_mut()`（install / persist）就与它叠加成
-                    // 运行时 panic——即使 `?` 提前返回，`Ref` 也活到语句末才释放。
-                    let runtime = runtime_cell.borrow();
-                    runtime
-                        .prepare_replacement(prepared.graph.as_read_store(), &invalidation_ids)
-                        .context("prepare replacement read model")?
-                };
-                // re-warm 目标：刷新前 warm cache 中受影响页面的 (page_id, budget)。
-                //
-                // **必须取刷新前的 read model**，且必须是窗口内那份真 runtime 的：
-                // - 取 `replacement.read_model` 恒为空——`prepare_replacement` 的候选
-                //   read model 口径是「旧命中 − 失效页」，受影响页已被剔掉，再按
-                //   `invalidated_pages` 筛选的结果结构性为空，warm 失败永远记不上；
-                // - 取 `self.runtime.read_model` 也恒为空——窗口内它是占位句柄
-                //   （`read_model = None`），真 runtime 此刻在 `runtime_cell` 里。
-                //
-                // 所以这里读 cell 的 read model：`prepare_replacement` 是 `&self`
-                // 纯函数，不改当前 runtime，借用期间读到的仍是刷新前那份缓存。
-                let mut rewarm_targets = {
-                    let runtime = runtime_cell.borrow();
-                    match runtime.read_model.as_ref() {
-                        // `prepare_replacement` 已经证明 read model 存在，这里只是
-                        // 拒绝在它消失时臆造目标：算不出就报空，由 cold 查询兜底。
-                        Some(read_model) => {
-                            Self::collect_rewarm_targets(read_model, &replacement.invalidated_pages)
-                        }
-                        None => Vec::new(),
-                    }
-                };
+                let replacement = runtime_cell
+                    .borrow()
+                    .prepare_replacement(prepared.graph.as_read_store(), &invalidation_ids)
+                    .context("prepare replacement read model")?;
+                // re-warm 目标：当前 warm cache 中受影响页面的 (page_id, budget) 条目；
+                // 只保留仍存在于候选图中的页面——被删页/改名旧路径页不应被重建 cache
+                let mut rewarm_targets = Self::collect_rewarm_targets(
+                    runtime_cell.borrow().read_model.as_ref(),
+                    &replacement.invalidated_pages,
+                );
                 rewarm_targets.retain(|(page_id, _)| {
                     matches!(
                         prepared.graph.as_read_store().get_node(page_id),
@@ -751,6 +725,14 @@ impl DiffRefreshOrchestrator {
                     stage = Instant::now();
                     // 同步路径在窗口内就把候选图装回 runtime，guard 的 `Drop` 因此
                     // 无事可做（发现挂的是候选图而不是占位句柄）。
+                    // M59 S2 P2-3 复核 P0-2：释放窗口里 `graph` 句柄已被取走，
+                    // 紧接着的 `refresh_live_scanner_diagnostics` 若去读 durable
+                    // 表必然撞 `GRAPH_BACKEND_CLOSED`，整段诊断刷新失败、解析失败
+                    // 文件从 status/query 里消失。本轮提交的 entries 就在手上，
+                    // 先暂存给窗口内的读取出口，刷新完立刻清回「读图」。
+                    runtime_cell
+                        .borrow_mut()
+                        .stage_pending_scanner_entries(Some(commit.scanner_entries.clone()));
                     runtime_cell
                         .borrow_mut()
                         .install_replacement(candidate, replacement);
@@ -765,9 +747,19 @@ impl DiffRefreshOrchestrator {
                     // 一致，否则会把一次**已经成功**的提交留在半途（旧图配新 checkpoint）。
                     self.commit_indexed_hashes()?;
                     // M58.3 PR2：durable 已含本轮诊断，刷新 live 缓存使 status/query 立即反映
-                    self.refresh_live_scanner_diagnostics(&runtime_cell);
+                    self.refresh_live_scanner_diagnostics();
+                    runtime_cell
+                        .borrow_mut()
+                        .stage_pending_scanner_entries(None);
                 } else {
                     let mut stage = Instant::now();
+                    // 同上（P0-2）：窗口里读不到 durable，只能先暂存 pending 侧
+                    // （本轮 + 此前 deferred 轮累积）。它的覆盖语义与下面
+                    // `refresh_live_scanner_diagnostics` 完全一致：pending 覆盖同名的
+                    // durable 条目，因此刷新前后各算一次，结果与「一次算全」相同。
+                    runtime_cell
+                        .borrow_mut()
+                        .stage_pending_scanner_entries(Some(self.pending_scanner_entries.clone()));
                     runtime_cell
                         .borrow_mut()
                         .install_replacement(candidate, replacement);
@@ -792,7 +784,10 @@ impl DiffRefreshOrchestrator {
                     );
                     // M58.3 PR2：durable 尚未写入本轮诊断，但 live 缓存必须立即反映——
                     // 以「durable entries + pending overlay」口径刷新
-                    self.refresh_live_scanner_diagnostics(&runtime_cell);
+                    self.refresh_live_scanner_diagnostics();
+                    runtime_cell
+                        .borrow_mut()
+                        .stage_pending_scanner_entries(None);
                     if self.should_persist_pending() {
                         stage = Instant::now();
                         // deferred 提交写的是**运行时活图**（候选图已在上面 install），
@@ -808,6 +803,13 @@ impl DiffRefreshOrchestrator {
                         // M59-2 B：pending 已落库，登记本轮（含此前 deferred 轮累积的）
                         // 成功解析文件为「已索引」。
                         self.commit_indexed_hashes()?;
+                        // 提交后 durable 已含本轮诊断，用它的口径刷新一次，让
+                        // 「durable + overlay」与落库内容对齐（overlay 此刻已落库，
+                        // 重复合并是幂等的）。
+                        self.refresh_live_scanner_diagnostics();
+                        runtime_cell
+                            .borrow_mut()
+                            .stage_pending_scanner_entries(None);
                     } else {
                         pending_dirty_total = self.pending_dirty_node_ids.len();
                     }
@@ -947,7 +949,10 @@ impl DiffRefreshOrchestrator {
     /// 只是一份占位值。写成 `&RefCell<GraphRuntime>` 而不是 `&mut GraphRuntime`：
     /// pending commit 是 `&mut self` 的借用，同时还要可变借用 runtime，两者都
     /// 在 `self` 之外/之内分不开，只能按需借。
-    fn persist_pending(&mut self, runtime: &Rc<RefCell<GraphRuntime>>) -> Result<PersistReport> {
+    fn persist_pending(
+        &mut self,
+        runtime: &std::cell::RefCell<GraphRuntime>,
+    ) -> Result<PersistReport> {
         let commit = self
             .pending_commit
             .as_mut()
@@ -970,7 +975,7 @@ impl DiffRefreshOrchestrator {
         .context("persist pending graph and checkpoint")?;
         self.clear_pending_state();
         // durable 已更新且 overlay 清空，live 缓存直接反映最新持久化口径
-        self.refresh_live_scanner_diagnostics(runtime);
+        self.refresh_live_scanner_diagnostics();
         Ok(report)
     }
 
@@ -1039,50 +1044,63 @@ impl DiffRefreshOrchestrator {
     /// 在诊断缓存留一条稳定的 `SCANNER_DIAGNOSTICS_REFRESH_FAILED` warning，
     /// 让 status/query 能透出「scanner 诊断缓存可能陈旧」（M58.3 复核返修）；
     /// 成功刷新时由 `replace_scanner_diagnostics` 一并清除该 warning。
+    /// 把 durable entries 与 pending overlay 合成一份诊断 entry 集合。
     ///
-    /// `runtime` 由调用方给出而不是读 `self.runtime`：与
-    /// [`Self::persist_pending`] 同一条理由——deferred 路径在「图后端释放窗口」
-    /// 里调用它，那时 `self.runtime` 只是一份占位值。读占位值的结果是
-    /// `GRAPH_BACKEND_CLOSED` → 走失败分支 → 旧（空）缓存被留下，于是 live 诊断
-    /// 在整轮里是空的：这正是「窗口内读 `self.runtime`」那类静默 bug。
-    fn refresh_live_scanner_diagnostics(&mut self, runtime: &Rc<RefCell<GraphRuntime>>) {
+    /// overlay 语义（与 `scan` 报告同源，M58.3 PR2）：脏文件/已删路径从 durable
+    /// 中剔除，再附加 pending entries——否则同一个文件会同时以「旧诊断」和
+    /// 「本轮诊断」两份身份参与合并。
+    ///
+    /// 抽成不接受 `&self` 的纯函数，是为了让释放窗口内也能算出这份集合：那一段
+    /// 读不到 durable（图句柄已交还），只能把 pending 侧算好后暂存进 runtime
+    /// （见 `GraphRuntime::stage_pending_scanner_entries`）。
+    fn merge_scanner_diagnostic_sources(
+        durable: &[(String, Vec<u8>)],
+        pending: &[(String, Vec<u8>)],
+        deleted_paths: &[String],
+    ) -> Vec<(String, Vec<u8>)> {
+        if pending.is_empty() && deleted_paths.is_empty() {
+            return durable.to_vec();
+        }
+        let overlay_paths: HashSet<&str> = pending
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .chain(deleted_paths.iter().map(|path| path.as_str()))
+            .collect();
+        let mut entries: Vec<(String, Vec<u8>)> = durable
+            .iter()
+            .filter(|(path, _)| !overlay_paths.contains(path.as_str()))
+            .cloned()
+            .collect();
+        entries.extend(pending.iter().cloned());
+        entries
+    }
+
+    fn refresh_live_scanner_diagnostics(&mut self) {
         let result = (|| -> Result<Vec<crate::output::Diagnostic>> {
-            // `Ref` 必须落成 `let`：写成 `runtime.borrow().graph...` 时它活到语句末，
-            // 而同一条语句的 `?` 提前返回会让 `Ref` 在返回途中才释放——外层随后
-            // 的 `borrow_mut()` 仍会撞上它。这里显式限定读借用的作用域。
-            let mut entries = {
-                let runtime = runtime.borrow();
-                runtime
+            // 释放窗口内 `graph` 句柄已被取走，读它只会得到 `GRAPH_BACKEND_CLOSED`。
+            // 那一段的 durable 侧由 `stage_pending_scanner_entries` 交棒：暂存本来就是
+            // 「本轮要提交的那份」，这里再叠 overlay 与直接读图同口径。
+            let durable = match self.runtime.staged_scanner_entries() {
+                Some(staged) => staged.to_vec(),
+                None => self
+                    .runtime
                     .graph
                     .load_scanner_diagnostic_entries()
-                    .context("load durable scanner diagnostic entries")?
+                    .context("load durable scanner diagnostic entries")?,
             };
-            if !self.pending_scanner_entries.is_empty()
-                || !self.pending_scanner_deleted_paths.is_empty()
-            {
-                let overlay_paths: HashSet<&str> = self
-                    .pending_scanner_entries
-                    .iter()
-                    .map(|(path, _)| path.as_str())
-                    .chain(
-                        self.pending_scanner_deleted_paths
-                            .iter()
-                            .map(|path| path.as_str()),
-                    )
-                    .collect();
-                entries.retain(|(path, _)| !overlay_paths.contains(path.as_str()));
-                entries.extend(self.pending_scanner_entries.iter().cloned());
-            }
-            ProjectIndexer::merge_scanner_diagnostic_entries(&entries)
-                .context("merge live scanner diagnostic entries")
+            let entries = Self::merge_scanner_diagnostic_sources(
+                &durable,
+                &self.pending_scanner_entries,
+                &self.pending_scanner_deleted_paths,
+            );
+            let out = ProjectIndexer::merge_scanner_diagnostic_entries(&entries)
+                .context("merge live scanner diagnostic entries");
+            out
         })();
-        // 写回也单独限定作用域：读借用已在上面结束，否则同一轮里读后写会撞
-        // 同一个 `RefCell`（即使逻辑上顺序执行）。
-        let mut runtime = runtime.borrow_mut();
         match result {
-            Ok(diagnostics) => runtime.replace_scanner_diagnostics(diagnostics),
+            Ok(diagnostics) => self.runtime.replace_scanner_diagnostics(diagnostics),
             // 失败不静默：保留旧缓存的同时追加稳定 warning（同 code 不堆叠）
-            Err(error) => runtime.mark_scanner_diagnostics_refresh_failed(&error),
+            Err(error) => self.runtime.mark_scanner_diagnostics_refresh_failed(&error),
         }
     }
 
@@ -1109,21 +1127,19 @@ impl DiffRefreshOrchestrator {
         )
     }
 
-    /// 收集 re-warm 目标：`read_model` 的 warm cache 中落在 `invalidated_pages`
-    /// 里的 (page_id, budget)。
+    /// 收集 re-warm 目标：当前 warm cache 中受影响页面的 (page_id, budget)。
     ///
     /// `read_model` 由调用方给出而不是读 `self.runtime`：这个函数在「图后端释放
     /// 窗口」里被调用，而窗口内 `self.runtime` 是一份占位值（真 runtime 在
     /// `Rc<RefCell<..>>` 里）。用它读出的 targets 永远是空集——warm 会静默变成
     /// 什么都不做，而 `warm_failures` 也会随之永远为空。
-    ///
-    /// 入参取 `&RuntimeReadModel`，不挂 `Arc`：调用方按引用借出
-    /// `replacement.read_model` 即可，写 `&Arc<..>` 只会多一层指针解引用，
-    /// 并让签名依赖 `std::sync::Arc`。
     fn collect_rewarm_targets(
-        read_model: &crate::runtime::RuntimeReadModel,
+        read_model: Option<&Arc<RuntimeReadModel>>,
         invalidated_pages: &[String],
     ) -> Vec<(String, String)> {
+        let Some(read_model) = read_model else {
+            return Vec::new();
+        };
         let mut targets: Vec<(String, String)> = read_model
             .page_logic_availability
             .keys()

@@ -490,6 +490,17 @@ pub struct GraphRuntime {
     /// 与图/账本同库持久化，因此重启后仍可见；冲突修复后随账本重算而消失。
     /// 它进入 `status.load_diagnostics` 与查询响应，不是只在扫描报告里出现一次。
     pub ownership_conflicts: Vec<crate::ownership::OwnershipConflict>,
+    /// 释放窗口内暂存的 per-file scanner 诊断 entry（M59 S2 P2-3 复核 P0-2）。
+    ///
+    /// 窗口里 `graph` 句柄已被 `release_graph_lock()` 取走（grafeo 上物理必要），
+    /// 此刻去读 durable 的 `SCANNER_*` 表必然撞 `GRAPH_BACKEND_CLOSED`，
+    /// live 缓存刷新随之失败，status/query 只剩一条「缓存刷新失败」的 warning，
+    /// 解析失败文件反而在诊断里消失。窗口内需要这份数据的调用方因此改读本字段；
+    /// 它为 `Some` 时 [`Self::load_scanner_diagnostic_entries`] 直接返回暂存值，
+    /// 不碰图句柄——「窗口里不得读 runtime 图」这条不变式因此仍然成立。
+    ///
+    /// 出了窗口必须清回 `None`：否则后续轮次会一直读到这一份过期快照。
+    pending_scanner_entries: Option<Vec<(String, Vec<u8>)>>,
 }
 
 /// Runtime 查询命令枚举
@@ -991,6 +1002,7 @@ impl GraphRuntime {
             read_model_build_ms,
             load_diagnostics,
             ownership_conflicts,
+            pending_scanner_entries: None,
         })
     }
 
@@ -1040,6 +1052,7 @@ impl GraphRuntime {
             read_model_build_ms: 0,
             load_diagnostics: Vec::new(),
             ownership_conflicts: Vec::new(),
+            pending_scanner_entries: None,
         }
     }
 
@@ -1498,6 +1511,23 @@ impl GraphRuntime {
         scanner_diagnostics: Vec<crate::output::Diagnostic>,
     ) {
         replace_scanner_diagnostics_segment(&mut self.load_diagnostics, scanner_diagnostics);
+    }
+
+    /// 释放窗口内暂存「本轮即将提交的 durable scanner 诊断 entry」。
+    ///
+    /// 只该由 diff-refresh 在 `release_graph_lock()` 之后、`install_replacement`
+    /// 之间调用：那一段 runtime 图是 `Closed`，读它没有结论。传 `None` 清除暂存，
+    /// 恢复「读图」语义（窗口结束时必须清，否则之后一直读这份过期快照）。
+    pub fn stage_pending_scanner_entries(&mut self, entries: Option<Vec<(String, Vec<u8>)>>) {
+        self.pending_scanner_entries = entries;
+    }
+
+    /// 释放窗口内暂存的 per-file scanner 诊断 entry（`None` 表示没有暂存）。
+    ///
+    /// 与 [`Self::stage_pending_scanner_entries`] 成对使用：窗口内的调用方读它，
+    /// 而不是去读已被取走图句柄的 `graph`。
+    pub fn staged_scanner_entries(&self) -> Option<&[(String, Vec<u8>)]> {
+        self.pending_scanner_entries.as_deref()
     }
 
     /// M59 S2 P2-3 复核（P0-1）：重开读侧句柄失败时记录稳定 warning。
