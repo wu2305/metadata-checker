@@ -293,7 +293,7 @@ impl Fixture {
             };
             let states = IndexStateStore::load_file_states(&store).expect("states");
             store
-                .persist_commit(with_checkpoint(states))
+                .persist_commit(&with_checkpoint(states))
                 .expect("seed grafeo checkpoint");
             // 关句柄：grafeo 独占用文件锁，后续 runtime 若在同一路径开新句柄会撞锁。
             store.close().expect("close grafeo after seed");
@@ -308,7 +308,7 @@ impl Fixture {
             };
             let states = graph.load_file_states().expect("states");
             graph
-                .persist_commit(with_checkpoint(states))
+                .persist_commit(&with_checkpoint(states))
                 .expect("seed redb checkpoint");
         }
     }
