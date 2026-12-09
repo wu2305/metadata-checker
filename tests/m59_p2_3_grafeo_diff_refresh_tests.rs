@@ -309,9 +309,10 @@ impl Fixture {
                 None => GraphDB::open(&self.db_path).expect("open redb"),
             };
             let states = graph.load_file_states().expect("states");
-            // 同上：trait 方法收 owned，不要借。
-            graph
-                .persist_commit(&with_checkpoint(states))
+            // 走 `PersistCommitStore` 契约（owned `IndexCommit`）。本文件导入了该
+            // trait，但 `GraphDB` 自有方法同名且收 `&IndexCommit`，方法解析优先
+            // 命中固有方法——所以必须用 fully-qualified 形式点明调哪一条。
+            PersistCommitStore::persist_commit(&mut graph, with_checkpoint(states))
                 .expect("seed redb checkpoint");
         }
     }
