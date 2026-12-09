@@ -1152,7 +1152,14 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
     );
     assert!(!after.ledgers.is_empty(), "ownership 库落盘后账本必须还在");
 
-    // 与 redb 的 deferred 闭环逐项一致：同一份语料、同一串事件。
+    // 与 redb 的 deferred 闭环对照：同一份语料、同一串事件、同一套策略。
+    //
+    // **比的是时序与水位，不是图快照**。grafeo 夹具带 `ProjectBinding`（走
+    // ownership 路径），redb 夹具不带——两条路径产出的节点 id 形态与
+    // `origin_file` 本来就不同（`field:table1.id` vs `field:field:table1.id` 之类），
+    // 硬比图等于在比「ownership 与非 ownership 是否等价」，那是 P2-2 那套用例
+    // （同 binding 双后端）的职责，不是这条。这条要钉的是 deferred 的
+    // 「什么时候落盘、落盘后水位到哪」。
     let redb_fixture = Fixture::new("deferred-redb", false, None);
     redb_fixture.seed_checkpoint();
     let mut redb_orchestrator = DiffRefreshOrchestrator::new(
@@ -1188,16 +1195,15 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
     drop(redb_orchestrator);
     let redb_after = redb_fixture.persisted();
     assert_eq!(
-        after.graph, redb_after.graph,
-        "deferred 落盘重开后两后端的图必须一致"
-    );
-    assert_eq!(
-        after.side, redb_after.side,
-        "deferred 落盘重开后两后端的 file states 必须一致"
-    );
-    assert_eq!(
         after.checkpoint, redb_after.checkpoint,
         "deferred 落盘重开后两后端的 checkpoint 必须一致"
+    );
+    assert_eq!(
+        after.side.len(),
+        redb_after.side.len(),
+        "两后端落盘的是同一批文件 ⇒ 侧状态条目数必须相同：grafeo={:?} redb={:?}",
+        after.side,
+        redb_after.side
     );
     Ok(())
 }
