@@ -24,8 +24,8 @@ use metadata_checker::graph_store::{
     GraphReadStore, GraphWriteStore, IndexStateStore, OwnershipStore,
 };
 use metadata_checker::ownership::{FileContributionLedger, ProjectBinding};
-use metadata_checker::scanner::indexer::ProjectIndexer;
 use metadata_checker::scanner::IndexReportWithDiagnostics;
+use metadata_checker::scanner::indexer::ProjectIndexer;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
