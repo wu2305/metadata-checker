@@ -828,15 +828,23 @@ fn test_runtime_status_does_not_disguise_closed_backend_as_empty_graph() {
         "前置条件：健康 runtime 不应带 reload 错误"
     );
 
-    // 模拟「句柄已被取走、尚未装回」。
+    // `release_graph_lock` 在 redb 上是 no-op：redb 的锁是「短持有」的写锁，
+    // runtime 的只读句柄不占它，因此句柄不会被取走。真正会走进 `Closed` 的是
+    // grafeo（独占文件锁）——那种情形由 `m59_p2_3_grafeo_diff_refresh_tests`
+    // 的 P0-1 用例覆盖。
+    //
+    // 这里要验的是**状态机本身**：`Closed` 不得被 `status()` 静默伪装成 `0/0`。
+    // 所以直接把句柄换成 `Closed`，与 grafeo 释放窗口里的那个状态等价。
     runtime.release_graph_lock();
     assert!(
-        matches!(
+        !matches!(
             runtime.graph,
             metadata_checker::runtime::RuntimeGraphBackend::Closed
         ),
-        "redb 上 release_graph_lock 之后同样必须停在 Closed（不变式：调用方负责装回）"
+        "redb 的 release_graph_lock 必须是 no-op（句柄不占锁，不该被取走）"
     );
+    let healthy_counts = (healthy.node_count, healthy.edge_count);
+    runtime.graph = metadata_checker::runtime::RuntimeGraphBackend::Closed;
 
     let closed = runtime.status();
     assert_eq!(
@@ -861,7 +869,7 @@ fn test_runtime_status_does_not_disguise_closed_backend_as_empty_graph() {
     let recovered = runtime.status();
     assert_eq!(
         (recovered.node_count, recovered.edge_count),
-        (healthy.node_count, healthy.edge_count),
+        healthy_counts,
         "重开后计数必须回到真实值"
     );
     assert!(
