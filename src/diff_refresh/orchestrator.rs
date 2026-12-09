@@ -624,7 +624,7 @@ impl DiffRefreshOrchestrator {
                 // re-warm 目标：当前 warm cache 中受影响页面的 (page_id, budget) 条目；
                 // 只保留仍存在于候选图中的页面——被删页/改名旧路径页不应被重建 cache
                 let mut rewarm_targets = Self::collect_rewarm_targets(
-                    runtime_cell.borrow().read_model.as_ref(),
+                    runtime_cell.borrow().read_model.as_deref(),
                     &replacement.invalidated_pages,
                 );
                 rewarm_targets.retain(|(page_id, _)| {
