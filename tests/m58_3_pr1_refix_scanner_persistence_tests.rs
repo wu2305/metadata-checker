@@ -264,7 +264,10 @@ fn scanner_payload_persists_atomically_with_commit() -> anyhow::Result<()> {
         scanner_entries: vec![("virtual/c.spg".to_string(), payload_bytes)],
         scanner_deleted_paths: vec!["a.spg".to_string()],
     };
-    graph.persist_commit(commit)?;
+    // 调的是 `GraphDB::persist_commit`（redb 固有方法，入参 `&IndexCommit`）；
+    // P1-4 只把 **trait** `PersistCommitStore::persist_commit` 改成 owned，
+    // 固有方法保持借用形态——两个后端各有各的提交入口，这里要验的是 redb 那条。
+    graph.persist_commit(&commit)?;
 
     let entries = graph.load_scanner_diagnostic_entries()?;
     let keys: Vec<&str> = entries.iter().map(|(path, _)| path.as_str()).collect();
