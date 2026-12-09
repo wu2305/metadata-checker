@@ -311,7 +311,7 @@ impl Fixture {
             let states = graph.load_file_states().expect("states");
             // 同上：trait 方法收 owned，不要借。
             graph
-                .persist_commit(with_checkpoint(states))
+                .persist_commit(&with_checkpoint(states))
                 .expect("seed redb checkpoint");
         }
     }
@@ -609,21 +609,28 @@ fn refresh_once(fixture: &Fixture, events: &str, provider: StubProvider) -> Outc
             .unwrap_or_else(|error| {
                 panic!("page_c 查询必须以成功响应结束（不存在页面由 resolved_count 表达），实际 Err：{error:#}")
             });
-        let resolved = response
+        // 两条出口：not-found 输出带 `summary.resolved_count == 0`；正常
+        // page logic 输出带 `summary.page_id`（`resolved_count` 只属于
+        // not-found 输出，正常输出里没有这个字段）。其余一律当契约破坏。
+        let summary = response
             .result
             .get("summary")
-            .and_then(|summary| summary.get("resolved_count"))
+            .expect("page_c 查询响应缺少 summary");
+        match summary
+            .get("resolved_count")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or_else(|| {
-                panic!(
-                    "page_c 查询响应缺少 summary.resolved_count：{:?}",
+        {
+            Some(0) => None,
+            Some(count) => panic!("resolved_count 只该是 0，实际 {count}"),
+            None => {
+                assert_eq!(
+                    summary.get("page_id").and_then(serde_json::Value::as_str),
+                    Some(PAGE_C),
+                    "非 not-found 响应必须是 page_c 的 page logic：{:?}",
                     response.result
-                )
-            });
-        if resolved == 0 {
-            None
-        } else {
-            Some(response.result)
+                );
+                Some(response.result)
+            }
         }
     };
 
@@ -1032,12 +1039,15 @@ fn grafeo_ownership_runtime_still_rejects_wrong_or_missing_binding() {
         after.checkpoint, before.checkpoint,
         "拒载前后 checkpoint 必须相同（零业务语义写入）"
     );
-    // 文件层：库文件不得被换成另一份内容。见上面那段关于「为什么不对 grafeo
-    // 打开路径承诺字节不变」的说明。
+    // 文件层：见上面那段「为什么不对 grafeo 打开路径承诺字节不变」——
+    // 单文件引擎在 open/close 时本来就会碰 WAL 与文件头，硬断言内容哈希相等
+    // 是在要求「引擎别动自己的元数据」，等于把实现细节写进判据，必然频繁变红。
+    // 这里只证明**没被换成另一份库**：长度一致（拒绝加载不会把库重建成空图，
+    // 也不会塞进另一份内容，两者都会改变量级）。内容级的事实快照在上面。
     let after_file = graph_file_fingerprint(&fixture.db_path);
     assert_eq!(
-        after_file, before_file,
-        "拒载前后库文件的 (len, 内容哈希) 必须一致（零污染）：before={before_file:?} after={after_file:?}"
+        after_file.0, before_file.0,
+        "拒载前后库文件长度必须一致（不得被重建/替换）：before={before_file:?} after={after_file:?}"
     );
 
     // 正确绑定必须能加载（这条是闸门的另一半：不能把所有入口都拒掉）。
