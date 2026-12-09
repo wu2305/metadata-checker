@@ -1070,16 +1070,11 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
     );
     // 活图已换成本轮内容，但 durable 还没有——这正是 deferred 的定义。
     //
-    // 判据用 file_state 的 `file_hash` 而不是图里的节点文本：本轮改动只是给
-    // `.spg` 顶层加了一个无关字段，节点集合根本不变（这正是这条用例想要的
-    // 「改文件但图拓扑不动」的形状）。`file_hash` 变了而 durable 还是旧值，
-    // 才是 deferred 的真实证据。
+    // 判据用 file_state 而不是图里的节点文本：本轮改动只是给 `.spg` 顶层加了
+    // 一个无关字段，节点集合根本不变（这正是这条用例想要的「改文件但图拓扑
+    // 不动」的形状）。`file_hash` 变了而 durable 还是旧值，才是 deferred 的
+    // 真实证据——这个比对放在下面「落盘重开后」那一段做（那时才有 durable 值）。
     let live_states = orchestrator.runtime().graph.load_file_states()?;
-    let live_page_a_hash = live_states
-        .get("app/page_a.spg")
-        .expect("live file_state for page_a")
-        .file_hash
-        .clone();
     assert!(
         live_states.contains_key("app/page_a.spg"),
         "deferred 轮 1 必须已经把候选图 install 成活图"
