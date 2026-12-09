@@ -1085,12 +1085,18 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
         "deferred 轮 1 必须已经把候选图 install 成活图"
     );
 
-    // 轮 2：阈值 0 ⇒ 任何脏节点都触发 persist_pending，提交的是**活图**。
+    // 轮 2：轮次回退（`max_pending_rounds = 1`）触发 persist_pending。
+    //
+    // 不能用「阈值 0 + 空事件」来触发：fixture source 的 `poll` 会过滤掉已被
+    // 水位消费的事件，所以第二轮拿到的是 0 条事件 ⇒ 走空 ChangeSet 分支；而
+    // 那个分支里 `pending_rounds` 只有**加过 1 之后**才判阈值，阈值 0 时脏节点
+    // 确实非空、能触发——但这条用例要验的是「deferred 攒够轮次后一次性把活图
+    // 提交」，用轮次回退更贴近生产里的 long-lived 行为，也不依赖空轮细节。
     let second = refresh_once_deferred(
         &mut orchestrator,
         LongLivedPersistPolicy {
-            dirty_node_threshold: 0,
-            max_pending_rounds: 10,
+            dirty_node_threshold: usize::MAX,
+            max_pending_rounds: 1,
         },
     )?;
     assert!(
@@ -1168,8 +1174,8 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
     let redb_second = refresh_once_deferred(
         &mut redb_orchestrator,
         LongLivedPersistPolicy {
-            dirty_node_threshold: 0,
-            max_pending_rounds: 10,
+            dirty_node_threshold: usize::MAX,
+            max_pending_rounds: 1,
         },
     )?;
     assert!(redb_second.persisted, "redb deferred 轮 2 必须落盘");
@@ -1208,7 +1214,6 @@ fn grafeo_persist_failure_does_not_strand_runtime_in_closed() -> Result<()> {
     let binding = ProjectBinding::new("m59-p2-3-p0-1-persist").expect("binding");
     let fixture = Fixture::new("p0-1-persist", true, Some(binding));
     fixture.seed_checkpoint();
-    let mirror = fixture.mirror();
 
     let source = FixtureMetaFilesChangeSource::from_json_str(&dirty_page_a_events())?;
     let runtime = fixture.load_runtime();
@@ -1245,13 +1250,20 @@ fn grafeo_persist_failure_does_not_strand_runtime_in_closed() -> Result<()> {
         "查询结果必须可序列化（说明读路径真的走通了）"
     );
     // 失败轮的活图必须等于 durable：重开读回的那一份才是活图的来源。
-    let live_page_a_hash = orchestrator
+    // 用 checkpoint 判断比用节点文本可靠——本轮改动只是给 `.spg` 加了个无关
+    // 顶层字段，图拓扑不变，真正能区分「有没有把本轮提交落盘」的是侧状态。
+    let failed_checkpoint = orchestrator
         .runtime()
         .graph
-        .load_file_states()?
-        .get("app/page_a.spg")
-        .map(|state| state.file_hash.clone())
-        .expect("活图里必须有 page_a 的 file_state");
+        .load_diff_refresh_checkpoint()?;
+    assert_eq!(
+        failed_checkpoint,
+        Some(DiffRefreshCheckpoint {
+            active: SourceCursor::new(500, Vec::new()),
+            deleted: SourceCursor::new(0, Vec::new()),
+        }),
+        "失败轮的活图必须停在 durable 的旧水位（seed 的那个），而不是本轮候选态"
+    );
 
     // 2. status 报真实计数，且不得把不可用伪装成空库。
     let status = orchestrator.runtime().status();
@@ -1294,19 +1306,26 @@ fn grafeo_persist_failure_does_not_strand_runtime_in_closed() -> Result<()> {
         live_checkpoint, second.checkpoint,
         "恢复轮后活图上的 checkpoint 必须与报告一致"
     );
+    let live_side = side_state_lines(
+        &orchestrator.runtime().graph.load_file_states()?,
+        &orchestrator
+            .runtime()
+            .graph
+            .load_scanner_diagnostic_entries()?,
+    );
     // 判据全部取完再放掉 orchestrator：它还持着 grafeo 的独占文件锁，不先 drop
     // 就重开同一个文件会撞锁（`Fixture::persisted` 会开新句柄）。
     drop(orchestrator);
-    let _ = mirror;
 
     // 重开确认恢复轮真的落进 durable（不是只在内存里）。
     let persisted = fixture.persisted();
-    assert!(
-        persisted
-            .side
-            .iter()
-            .any(|line| line.contains(&live_page_a_hash)),
-        "恢复轮的内容必须已经落进 durable：{live_page_a_hash}"
+    assert_eq!(
+        persisted.checkpoint, second.checkpoint,
+        "恢复轮的水位必须已经落进 durable"
+    );
+    assert_eq!(
+        persisted.side, live_side,
+        "恢复轮落盘后 durable 的 file states 必须与活图一致"
     );
     Ok(())
 }
@@ -1374,7 +1393,12 @@ fn grafeo_prepare_failure_does_not_strand_runtime_in_closed() -> Result<()> {
         "查询结果必须可序列化（说明读路径真的走通了）"
     );
 
-    // 修回正确绑定后，下一轮必须正常完成。
+    // 先放掉第一个 orchestrator：它还持着 grafeo 的独占文件锁，
+    // 不释放就 `fixture.load_runtime()` 会撞锁。
+    drop(orchestrator);
+    let _ = mirror;
+
+    // 修回正确绑定后，下一轮必须正常完成（新 runtime 用夹具里正确的绑定加载）。
     let mut orchestrator = DiffRefreshOrchestrator::new(
         fixture.manager.clone(),
         fixture.session_dir.clone(),
@@ -1394,10 +1418,12 @@ fn grafeo_prepare_failure_does_not_strand_runtime_in_closed() -> Result<()> {
         recovered.persisted,
         "绑定修回后下一轮必须正常落库：{recovered:?}"
     );
+    let recovered_checkpoint = recovered.checkpoint.clone();
+    drop(orchestrator);
     let persisted = fixture.persisted();
-    assert!(
-        persisted.graph.iter().any(|line| line.contains("p2-3-a1")),
-        "恢复轮的内容必须落进 durable 图"
+    assert_eq!(
+        persisted.checkpoint, recovered_checkpoint,
+        "恢复轮的水位必须已经落进 durable"
     );
     Ok(())
 }
