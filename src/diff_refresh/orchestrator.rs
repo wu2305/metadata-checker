@@ -574,7 +574,7 @@ impl DiffRefreshOrchestrator {
         // 调用方」这件事在签名上就能看见。
         let window: Result<WindowOutput> =
             (|timing: &mut DiffRefreshTiming| -> Result<WindowOutput> {
-            let stage = Instant::now();
+                let stage = Instant::now();
             let prepared = {
                 let runtime = runtime_cell.borrow();
                 if let Some(project_binding) = runtime.project_binding.as_ref() {
@@ -792,6 +792,7 @@ impl DiffRefreshOrchestrator {
                 persist_report,
                 persisted,
                 pending_dirty_total,
+            })
             })(&mut timing);
 
         // 窗口关闭：先让 guard 的 `Drop` 把句柄装回来（正常路径上它是 no-op，
