@@ -393,12 +393,15 @@ impl DiffRefreshOrchestrator {
                     // 空 ChangeSet 分支不在「释放窗口」里：runtime 就是 self 持有的
                     // 那一个，临时裹一层 `RefCell` 以满足 `persist_pending` 的签名，
                     // 用完立即换回。窗口内那条路径传的是 guard 持有的 cell。
-                    let mut runtime_cell = std::cell::RefCell::new(std::mem::replace(
+                    let runtime_cell = std::cell::RefCell::new(std::mem::replace(
                         &mut self.runtime,
                         GraphRuntime::placeholder_for_release_window(&self.graph_db_path),
                     ));
                     let persisted_pending = self.persist_pending(&runtime_cell);
-                    std::mem::swap(&mut self.runtime, runtime_cell.get_mut());
+                    // 真 runtime 直接装回 `self.runtime`。这个分支不持有
+                    // `GraphLockReleaseGuard`（那是第 4 步释放窗口才有），
+                    // `into_inner()` 取所有权时没有借用冲突。
+                    self.runtime = runtime_cell.into_inner();
                     let persist_report =
                         persisted_pending.context("persist pending graph and checkpoint")?;
                     timing.commit_ms = stage.elapsed().as_millis();
