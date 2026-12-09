@@ -627,18 +627,31 @@ impl DiffRefreshOrchestrator {
                         .prepare_replacement(prepared.graph.as_read_store(), &invalidation_ids)
                         .context("prepare replacement read model")?
                 };
-                // re-warm 目标：当前 warm cache 中受影响页面的 (page_id, budget) 条目；
-                // 只保留仍存在于候选图中的页面——被删页/改名旧路径页不应被重建 cache。
+                // re-warm 目标：刷新前 warm cache 中受影响页面的 (page_id, budget)。
                 //
-                // **取自 `replacement.read_model` 而不是当前 runtime 的 `read_model`**：
-                // 受影响页面恰恰是被 `prepare_replacement` 从 warm cache 里剔掉的，
-                // 在旧 read model 上筛「受影响的、仍缓存的页面」恒为空——正是会
-                // 被判空而永久不重建 cache 的那批页。候选 read model 的副本口径是
-                // 「旧命中 − 失效页」，正好等于「新旧都得重算」的起点。
-                let mut rewarm_targets = Self::collect_rewarm_targets(
-                    &replacement.read_model,
-                    &replacement.invalidated_pages,
-                );
+                // **必须取刷新前的 read model**，且必须是窗口内那份真 runtime 的：
+                // - 取 `replacement.read_model` 恒为空——`prepare_replacement` 的候选
+                //   read model 口径是「旧命中 − 失效页」，受影响页已被剔掉，再按
+                //   `invalidated_pages` 筛选的结果结构性为空，warm 失败永远记不上；
+                // - 取 `self.runtime.read_model` 也恒为空——窗口内它是占位句柄
+                //   （`read_model = None`），真 runtime 此刻在 `runtime_cell` 里。
+                //
+                // 所以这里读 cell 的 read model：`prepare_replacement` 是 `&self`
+                // 纯函数，不改当前 runtime，借用期间读到的仍是刷新前那份缓存。
+                let mut rewarm_targets = {
+                    let runtime = runtime_cell.borrow();
+                    match runtime.read_model.as_ref() {
+                        // `prepare_replacement` 已经证明 read model 存在，这里只是
+                        // 拒绝在它消失时臆造目标：算不出就报空，由 cold 查询兜底。
+                        Some(read_model) => {
+                            Self::collect_rewarm_targets(
+                                read_model,
+                                &replacement.invalidated_pages,
+                            )
+                        }
+                        None => Vec::new(),
+                    }
+                };
                 rewarm_targets.retain(|(page_id, _)| {
                     matches!(
                         prepared.graph.as_read_store().get_node(page_id),
