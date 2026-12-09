@@ -611,7 +611,12 @@ fn refresh_once(fixture: &Fixture, events: &str, provider: StubProvider) -> Outc
             .get("summary")
             .and_then(|summary| summary.get("resolved_count"))
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or_else(|| panic!("page_c 查询响应缺少 summary.resolved_count：{:?}", response.result));
+            .unwrap_or_else(|| {
+                panic!(
+                    "page_c 查询响应缺少 summary.resolved_count：{:?}",
+                    response.result
+                )
+            });
         if resolved == 0 {
             None
         } else {
@@ -1315,10 +1320,7 @@ fn grafeo_persist_failure_does_not_strand_runtime_in_closed() -> Result<()> {
     // 断言用 `is_none()` 而不是「等于空」：语义是「没有暂存，回到读图」，
     // `Some(vec![])` 仍会走暂存分支、把 durable 整段掩成空。
     assert!(
-        orchestrator
-            .runtime()
-            .staged_scanner_entries()
-            .is_none(),
+        orchestrator.runtime().staged_scanner_entries().is_none(),
         "窗口失败退出后必须复位 scanner 诊断暂存，实际仍残留：{:?}",
         orchestrator
             .runtime()

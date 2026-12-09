@@ -926,10 +926,7 @@ fn test_runtime_reopen_success_clears_reopen_failed_diagnostic() {
     );
     let status = runtime.status();
     assert!(
-        !status
-            .load_diagnostics
-            .iter()
-            .any(|diag| diag.code == CODE),
+        !status.load_diagnostics.iter().any(|diag| diag.code == CODE),
         "重开成功后不得再返回已消失的 {CODE} 诊断：{:?}",
         status.load_diagnostics
     );
