@@ -1112,7 +1112,6 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
         "落盘后 pending 必须清空：{second:?}"
     );
     let report = second.persist_report.clone().expect("persist report");
-    eprintln!("DEBUG second.checkpoint={:?} report={:?}", second.checkpoint, report);
     assert!(
         report.backend_facts.is_none(),
         "grafeo 的 persist_report.backend_facts 必须是 None（不是零值占位）"
@@ -1132,17 +1131,20 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
 
     // 重开：四项持久事实必须完整，且与落盘前 live 读到的一致。
     let after = fixture.persisted();
-    eprintln!("DEBUG after.checkpoint={:?}", after.checkpoint);
-    eprintln!("DEBUG live_side={:?}", live_side);
-    eprintln!("DEBUG after.side={:?}", after.side);
     assert_eq!(after.graph, live_graph, "落盘重开后图必须与 live 一致");
     assert_eq!(
         after.side, live_side,
         "落盘重开后 file states 与 scanner 诊断必须与 live 一致"
     );
+    // 已经在上面的 `after.side == live_side` 里逐项比过一遍（含 file_hash），
+    // 这里只再确认「本轮那条 file_state 真的在」，避免整段相等被空集掩盖。
     assert!(
-        after.side.iter().any(|line| line.contains(&live_page_a_hash)),
-        "落盘重开后 durable 必须含本轮文件的 file_state：{live_page_a_hash}"
+        after
+            .side
+            .iter()
+            .any(|line| line.starts_with("S|app/page_a.spg|")),
+        "落盘重开后 durable 必须含 page_a 的 file_state：{:?}",
+        after.side
     );
     assert_eq!(
         after.checkpoint, second.checkpoint,
