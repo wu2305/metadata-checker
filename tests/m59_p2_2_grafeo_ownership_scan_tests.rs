@@ -22,8 +22,8 @@ use metadata_checker::graph_grafeo::GrafeoGraphStore;
 use metadata_checker::graph_redb::GraphDB;
 use metadata_checker::graph_store::{GraphReadStore, IndexStateStore, OwnershipStore};
 use metadata_checker::ownership::{FileContributionLedger, ProjectBinding};
-use metadata_checker::scanner::indexer::ProjectIndexer;
 use metadata_checker::scanner::IndexReportWithDiagnostics;
+use metadata_checker::scanner::indexer::ProjectIndexer;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -371,8 +371,9 @@ impl Pair {
     /// 内存缓存，落盘 / 关闭边界根本没被穿过——「写进去没落盘」这类问题会被
     /// 缓存掩盖成通过。redb 每个入口自己开事务、没有常驻句柄，不需要这一步。
     fn assert_identical_after_reopen(&self, step: &str) {
-        let grafeo = GrafeoGraphStore::open_read_only_with_ownership(&self.grafeo_path, &self.binding)
-            .expect("reopen grafeo bound");
+        let grafeo =
+            GrafeoGraphStore::open_read_only_with_ownership(&self.grafeo_path, &self.binding)
+                .expect("reopen grafeo bound");
         let grafeo_facts = facts_of(&grafeo);
         grafeo.close().expect("close grafeo handle");
 
@@ -663,8 +664,9 @@ fn ownership_scan_keeps_binding_gate_on_grafeo() {
     // 拒载之后库内容一个字节没动：重开仍与原绑定一致，且图非空。
     // 只比节点数不够——「图没清、但账本被改写」同样是通过不了的损坏。
     let before = {
-        let opened = GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding)
-            .expect("reopen bound");
+        let opened =
+            GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding)
+                .expect("reopen bound");
         let facts = facts_of(&opened);
         opened.close().expect("close grafeo handle");
         facts
@@ -674,8 +676,9 @@ fn ownership_scan_keeps_binding_gate_on_grafeo() {
     let _ = ProjectIndexer::scan_with_diagnostics(&pair.project, &pair.grafeo_path)
         .expect_err("未绑定入口必须拒载");
     let after = {
-        let opened = GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding)
-            .expect("reopen bound");
+        let opened =
+            GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding)
+                .expect("reopen bound");
         let facts = facts_of(&opened);
         opened.close().expect("close grafeo handle");
         facts
@@ -683,7 +686,10 @@ fn ownership_scan_keeps_binding_gate_on_grafeo() {
     assert_eq!(before.nodes, after.nodes, "拒载不得改动节点");
     assert_eq!(before.edges, after.edges, "拒载不得改动边");
     assert_eq!(before.ledgers, after.ledgers, "拒载不得改动账本");
-    assert_eq!(before.file_states, after.file_states, "拒载不得改动 file states");
+    assert_eq!(
+        before.file_states, after.file_states,
+        "拒载不得改动 file states"
+    );
     assert_eq!(
         before.scanner_entries, after.scanner_entries,
         "拒载不得改动 scanner 诊断侧状态"
@@ -728,7 +734,11 @@ fn scan_entry_rejects_non_empty_plain_grafeo_library() {
         opened.close().expect("close plain grafeo");
         facts
     };
-    assert_eq!(before.nodes.len(), 1, "普通库必须先是非空的，才有拒绝的意义");
+    assert_eq!(
+        before.nodes.len(),
+        1,
+        "普通库必须先是非空的，才有拒绝的意义"
+    );
 
     let error = ProjectIndexer::scan_with_diagnostics_for_project(
         &pair.project,

@@ -811,11 +811,10 @@ impl GrafeoGraphStore {
                 continue;
             };
             let key = ownership_ledger_key(&origin_file);
-            let text = serde_json::to_string(ledger).map_err(|err| {
-                GraphStoreError::SerializeFailed {
+            let text =
+                serde_json::to_string(ledger).map_err(|err| GraphStoreError::SerializeFailed {
                     reason: format!("序列化来源账本 {origin_file} 失败：{err}"),
-                }
-            })?;
+                })?;
             self.put_state(&key, &text)?;
         }
 
