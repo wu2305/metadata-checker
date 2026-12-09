@@ -404,7 +404,6 @@ fn binding_deserialization_and_diagnostic_contract() {
 fn persist_stable_code_survives_store_and_tool_error_exit() {
     use metadata_checker::graph_store::{GraphStoreError, IndexCommit, PersistCommitStore};
     use metadata_checker::tool_contract::ToolErrorCode;
-    use redb::ReadableDatabase;
 
     const META_TABLE: redb::TableDefinition<&str, Vec<u8>> = redb::TableDefinition::new("meta");
     const PROJECT_BINDING_KEY: &str = "project_binding";
