@@ -326,24 +326,6 @@ fn durable_scanner_diagnostics(db_path: &Path) -> Result<Vec<Diagnostic>> {
     )
 }
 
-/// 从 runtime **真实图句柄**上取全库 scanner 诊断并合并。
-///
-/// 为什么不直接读 `orchestrator.runtime().load_diagnostics`：那是 runtime 的
-/// **缓存**，由 `refresh_live_scanner_diagnostics` 写回，属于「缓存跟没跟上」
-/// 这一独立问题。本文件要证明的是「install 装进来的图里到底有没有这枚诊断」，
-/// 直读图句柄才能把两件事解耦——M59 S2 P2-3 把 refresh 窗口改成先把 runtime
-/// 图挪进 `Rc<RefCell>`（grafeo 要先放锁），缓存刷新挂到了 install 之后，
-/// 两条断言混在一起就会让「图对不对」被「缓存何时刷新」带偏。
-fn live_graph_scanner_diagnostics(runtime: &GraphRuntime) -> Vec<Diagnostic> {
-    ProjectIndexer::merge_scanner_diagnostic_entries(
-        &runtime
-            .graph
-            .load_scanner_diagnostic_entries()
-            .expect("load live scanner entries"),
-    )
-    .expect("merge live scanner entries")
-}
-
 fn cleanup(session_dir: &Path) {
     let _ = fs::remove_dir_all(
         session_dir
@@ -416,15 +398,15 @@ fn sync_mode_scanner_diagnostics_follow_fix_and_break() -> Result<()> {
     );
     assert_eq!(durable_dup[0].count, Some(1), "{durable:?}");
 
-    // live runtime 图：install 装进来的候选图必须已带本轮诊断
-    let live = live_graph_scanner_diagnostics(orchestrator.runtime());
+    // live runtime：load_diagnostics 与 status 口径一致
+    let live = &orchestrator.runtime().load_diagnostics;
     assert_eq!(
-        code_hits(&live, CODE_UNRECOGNIZED).len(),
+        code_hits(live, CODE_UNRECOGNIZED).len(),
         0,
         "install 后 live unrec 必须消失: {live:?}"
     );
     assert_eq!(
-        code_hits(&live, CODE_DUPLICATE).len(),
+        code_hits(live, CODE_DUPLICATE).len(),
         1,
         "install 后 live dup 必须出现: {live:?}"
     );
@@ -478,10 +460,10 @@ fn deferred_mode_live_updates_before_persist_and_durable_after() -> Result<()> {
         1,
         "deferred 未持久化时 durable 必须保留旧诊断: {durable_before:?}"
     );
-    // live 图已反映修复：install 装进来的是本轮候选图（deferred 尚未落 durable）
-    let live = live_graph_scanner_diagnostics(orchestrator.runtime());
+    // live 已反映修复（durable entries + pending overlay 口径）
+    let live = &orchestrator.runtime().load_diagnostics;
     assert_eq!(
-        code_hits(&live, CODE_UNRECOGNIZED).len(),
+        code_hits(live, CODE_UNRECOGNIZED).len(),
         0,
         "install 后 live 必须立即反映修复: {live:?}"
     );

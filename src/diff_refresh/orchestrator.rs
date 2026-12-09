@@ -726,7 +726,7 @@ impl DiffRefreshOrchestrator {
                     // 同步路径在窗口内就把候选图装回 runtime，guard 的 `Drop` 因此
                     // 无事可做（发现挂的是候选图而不是占位句柄）。
                     // M59 S2 P2-3 复核 P0-2：释放窗口里 `graph` 句柄已被取走，
-                    // 紧接着的 `refresh_live_scanner_diagnostics` 若去读 durable
+                    // 紧接着的 live 诊断刷新若去读 durable
                     // 表必然撞 `GRAPH_BACKEND_CLOSED`，整段诊断刷新失败、解析失败
                     // 文件从 status/query 里消失。本轮提交的 entries 就在手上，
                     // 先暂存给窗口内的读取出口，刷新完立刻清回「读图」。
@@ -746,16 +746,22 @@ impl DiffRefreshOrchestrator {
                     // 才是事实来源。写 manifest 失败时本进程的 runtime 与 durable 必须已经
                     // 一致，否则会把一次**已经成功**的提交留在半途（旧图配新 checkpoint）。
                     self.commit_indexed_hashes()?;
-                    // M58.3 PR2：durable 已含本轮诊断，刷新 live 缓存使 status/query 立即反映
-                    self.refresh_live_scanner_diagnostics();
-                    runtime_cell
-                        .borrow_mut()
-                        .stage_pending_scanner_entries(None);
+                    // M58.3 PR2：durable 已含本轮诊断，刷新 live 缓存使 status/query 立即反映。
+                    // 必须刷到窗口里的真 runtime：`self.runtime` 这一段是占位句柄。
+                    {
+                        let mut runtime = runtime_cell.borrow_mut();
+                        Self::refresh_live_scanner_diagnostics_on(
+                            &mut runtime,
+                            &self.pending_scanner_entries,
+                            &self.pending_scanner_deleted_paths,
+                        );
+                        runtime.stage_pending_scanner_entries(None);
+                    }
                 } else {
                     let mut stage = Instant::now();
                     // 同上（P0-2）：窗口里读不到 durable，只能先暂存 pending 侧
                     // （本轮 + 此前 deferred 轮累积）。它的覆盖语义与下面
-                    // `refresh_live_scanner_diagnostics` 完全一致：pending 覆盖同名的
+                    // 诊断刷新完全一致：pending 覆盖同名的
                     // durable 条目，因此刷新前后各算一次，结果与「一次算全」相同。
                     runtime_cell
                         .borrow_mut()
@@ -783,11 +789,17 @@ impl DiffRefreshOrchestrator {
                         prepared.scanner_deleted_paths,
                     );
                     // M58.3 PR2：durable 尚未写入本轮诊断，但 live 缓存必须立即反映——
-                    // 以「durable entries + pending overlay」口径刷新
-                    self.refresh_live_scanner_diagnostics();
-                    runtime_cell
-                        .borrow_mut()
-                        .stage_pending_scanner_entries(None);
+                    // 以「durable entries + pending overlay」口径刷新，同样刷到窗口
+                    // 里的真 runtime（`self.runtime` 是占位句柄）。
+                    {
+                        let mut runtime = runtime_cell.borrow_mut();
+                        Self::refresh_live_scanner_diagnostics_on(
+                            &mut runtime,
+                            &self.pending_scanner_entries,
+                            &self.pending_scanner_deleted_paths,
+                        );
+                        runtime.stage_pending_scanner_entries(None);
+                    }
                     if self.should_persist_pending() {
                         stage = Instant::now();
                         // deferred 提交写的是**运行时活图**（候选图已在上面 install），
@@ -803,10 +815,8 @@ impl DiffRefreshOrchestrator {
                         // M59-2 B：pending 已落库，登记本轮（含此前 deferred 轮累积的）
                         // 成功解析文件为「已索引」。
                         self.commit_indexed_hashes()?;
-                        // 提交后 durable 已含本轮诊断，用它的口径刷新一次，让
-                        // 「durable + overlay」与落库内容对齐（overlay 此刻已落库，
-                        // 重复合并是幂等的）。
-                        self.refresh_live_scanner_diagnostics();
+                        // `persist_pending` 已按落库口径把 live 缓存刷到真 runtime，
+                        // 这里只需撤掉窗口内的暂存，恢复「读 durable」语义。
                         runtime_cell
                             .borrow_mut()
                             .stage_pending_scanner_entries(None);
@@ -974,8 +984,14 @@ impl DiffRefreshOrchestrator {
         )
         .context("persist pending graph and checkpoint")?;
         self.clear_pending_state();
-        // durable 已更新且 overlay 清空，live 缓存直接反映最新持久化口径
-        self.refresh_live_scanner_diagnostics();
+        // durable 已更新且 overlay 清空，live 缓存直接反映最新持久化口径。
+        // 刷到调用方给的这份 runtime（窗口内是 `runtime_cell` 里的真句柄；
+        // `self.runtime` 那一段是占位值，刷进去等于白刷）。
+        Self::refresh_live_scanner_diagnostics_on(
+            &mut runtime.borrow_mut(),
+            &self.pending_scanner_entries,
+            &self.pending_scanner_deleted_paths,
+        );
         Ok(report)
     }
 
@@ -1075,32 +1091,36 @@ impl DiffRefreshOrchestrator {
         entries
     }
 
-    fn refresh_live_scanner_diagnostics(&mut self) {
+    /// 把 live scanner 诊断缓存刷到**指定** runtime。
+    ///
+    /// 释放窗口内必须直接传窗口自己持有的那份 runtime：`self.runtime` 那一段是
+    /// 占位句柄，刷进去的缓存会在窗口收尾被整体丢弃——live/status 于是停在旧
+    /// 诊断上，这正是 `m58_3_pr2` 那批判失败用例的口径。
+    fn refresh_live_scanner_diagnostics_on(
+        runtime: &mut GraphRuntime,
+        pending: &[(String, Vec<u8>)],
+        pending_deleted: &[String],
+    ) {
         let result = (|| -> Result<Vec<crate::output::Diagnostic>> {
             // 释放窗口内 `graph` 句柄已被取走，读它只会得到 `GRAPH_BACKEND_CLOSED`。
             // 那一段的 durable 侧由 `stage_pending_scanner_entries` 交棒：暂存本来就是
             // 「本轮要提交的那份」，这里再叠 overlay 与直接读图同口径。
-            let durable = match self.runtime.staged_scanner_entries() {
+            let durable = match runtime.staged_scanner_entries() {
                 Some(staged) => staged.to_vec(),
-                None => self
-                    .runtime
+                None => runtime
                     .graph
                     .load_scanner_diagnostic_entries()
                     .context("load durable scanner diagnostic entries")?,
             };
-            let entries = Self::merge_scanner_diagnostic_sources(
-                &durable,
-                &self.pending_scanner_entries,
-                &self.pending_scanner_deleted_paths,
-            );
-            let out = ProjectIndexer::merge_scanner_diagnostic_entries(&entries)
-                .context("merge live scanner diagnostic entries");
-            out
+            let entries =
+                Self::merge_scanner_diagnostic_sources(&durable, pending, pending_deleted);
+            ProjectIndexer::merge_scanner_diagnostic_entries(&entries)
+                .context("merge live scanner diagnostic entries")
         })();
         match result {
-            Ok(diagnostics) => self.runtime.replace_scanner_diagnostics(diagnostics),
+            Ok(diagnostics) => runtime.replace_scanner_diagnostics(diagnostics),
             // 失败不静默：保留旧缓存的同时追加稳定 warning（同 code 不堆叠）
-            Err(error) => self.runtime.mark_scanner_diagnostics_refresh_failed(&error),
+            Err(error) => runtime.mark_scanner_diagnostics_refresh_failed(&error),
         }
     }
 
