@@ -611,10 +611,7 @@ impl IndexedGraph {
     /// 这是 **synchronous 路径**的语义：先把候选图落成 durable，之后才允许
     /// `install_replacement` 把它换成运行时活图。deferred 路径不经过这里，
     /// 它直接提交运行时持有的活图（见 `diff_refresh` 编排器）。
-    pub fn persist_commit(
-        &mut self,
-        commit: &IndexCommit,
-    ) -> GraphStoreResult<PersistReport> {
+    pub fn persist_commit(&mut self, commit: &IndexCommit) -> GraphStoreResult<PersistReport> {
         match self {
             #[cfg(feature = "cli-local")]
             Self::Redb(graph) => PersistCommitStore::persist_commit(graph, commit),

@@ -1224,7 +1224,9 @@ fn m57_phase3_persist_failure_keeps_runtime_and_retries() {
         } else {
             // M59 S2 P2-3：`PersistFn` 的入参是 `&mut dyn PersistCommitStore`
             // （不再钉死 redb），错误类型是 `GraphStoreError`，这里折成 anyhow。
-            graph.persist_commit(commit).map_err(|error| anyhow!("{error}"))
+            graph
+                .persist_commit(commit)
+                .map_err(|error| anyhow!("{error}"))
         }
     }));
 

@@ -121,8 +121,10 @@ fn m57_incremental_read_model_matches_full_rebuild() -> anyhow::Result<()> {
     assert_eq!(prepared_index.deleted_node_ids.is_empty(), true);
     assert_eq!(prepared_index.dirty_node_ids.is_empty(), false);
 
-    let prepared = runtime
-        .prepare_replacement(prepared_index.graph.as_read_store(), &prepared_index.dirty_node_ids)?;
+    let prepared = runtime.prepare_replacement(
+        prepared_index.graph.as_read_store(),
+        &prepared_index.dirty_node_ids,
+    )?;
     assert_eq!(
         prepared.read_model_update_mode,
         ReadModelUpdateMode::Incremental
@@ -209,7 +211,8 @@ fn m57_incremental_read_model_falls_back_for_deleted_nodes() -> anyhow::Result<(
 
     let mut invalidation_ids = prepared_index.dirty_node_ids.clone();
     invalidation_ids.extend(prepared_index.deleted_node_ids.iter().cloned());
-    let prepared = runtime.prepare_replacement(prepared_index.graph.as_read_store(), &invalidation_ids)?;
+    let prepared =
+        runtime.prepare_replacement(prepared_index.graph.as_read_store(), &invalidation_ids)?;
     assert_eq!(prepared.read_model_update_mode, ReadModelUpdateMode::Full);
     assert_eq!(
         prepared

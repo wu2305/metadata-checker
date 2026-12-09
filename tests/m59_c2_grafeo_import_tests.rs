@@ -524,14 +524,18 @@ fn prepare_on_grafeo_path_builds_candidate_and_persists() {
     );
     on_disk.close().expect("close inspected candidate");
     // 重新 prepare 一份候选图（上一份已关），继续验证提交后的持久结果。
-    let mut prepared = ProjectIndexer::prepare(&project, &grafeo_db).expect("grafeo candidate again");
+    let mut prepared =
+        ProjectIndexer::prepare(&project, &grafeo_db).expect("grafeo candidate again");
     let expected_snapshot = snapshot(prepared.graph.as_read_store());
     let expected_states = prepared.commit.file_states.clone();
     prepared
         .graph
         .persist_commit(&prepared.commit)
         .expect("persist grafeo candidate");
-    prepared.graph.close().expect("close candidate after persist");
+    prepared
+        .graph
+        .close()
+        .expect("close candidate after persist");
 
     let reopened = GrafeoGraphStore::open(&grafeo_db).expect("reopen grafeo");
     assert_eq!(snapshot(&reopened), expected_snapshot, "落盘后图必须不变");

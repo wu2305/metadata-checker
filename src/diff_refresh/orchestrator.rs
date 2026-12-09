@@ -122,8 +122,7 @@ type WarmFn = Box<dyn FnMut(&mut GraphRuntime, &[(String, String)]) -> Result<Ba
 ///
 /// 仍然用 `FnMut` 而不是 `Fn`：测试注入的失败钩子靠闭包里的可变计数器
 /// 记录第几次调用。
-type PersistFn =
-    Box<dyn FnMut(&mut dyn PersistCommitStore, &IndexCommit) -> Result<PersistReport>>;
+type PersistFn = Box<dyn FnMut(&mut dyn PersistCommitStore, &IndexCommit) -> Result<PersistReport>>;
 
 /// 差量刷新编排器（持有方见模块注释的生命周期假设）。
 pub struct DiffRefreshOrchestrator {

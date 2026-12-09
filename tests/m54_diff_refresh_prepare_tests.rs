@@ -311,7 +311,9 @@ fn m54_diff_refresh_commit_failure_keeps_old_graph_and_checkpoint() {
     drop(graph_after_failure);
 
     // 解除阻塞后同一 candidate 提交成功，reopen 同时看到新图与新 checkpoint
-    candidate.persist_commit(&commit).expect("persist after unblock");
+    candidate
+        .persist_commit(&commit)
+        .expect("persist after unblock");
     let reopened = GraphDB::open(&db_path).expect("reopen after successful commit");
     assert_eq!(
         reopened

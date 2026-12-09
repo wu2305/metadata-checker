@@ -158,8 +158,7 @@ pub struct PreparedRuntimeReadModel {
 /// 次调用内被新后端填回。真撞上说明有一条路径在 install 中途读了图（比如某个
 /// 回调重入了 runtime），所以报错而不是静默返回空图——静默会把它伪装成
 /// 「库是空的」，那是最难查的那类症状。
-const CLOSED_BACKEND_MESSAGE: &str =
-    "GRAPH_BACKEND_CLOSED: graph backend handle was taken for replacement and has not been reinstalled";
+const CLOSED_BACKEND_MESSAGE: &str = "GRAPH_BACKEND_CLOSED: graph backend handle was taken for replacement and has not been reinstalled";
 
 /// 构造上面的错误（`GraphStore` 读路径的 `GraphStoreError` 出口）。
 fn closed_backend_error() -> crate::graph_store::GraphStoreError {
@@ -231,9 +230,7 @@ impl RuntimeGraphBackend {
         match self {
             Self::Redb(graph) => graph.ownership_ledgers(),
             #[cfg(feature = "grafeo-store")]
-            Self::Grafeo(store) => {
-                crate::graph_store::OwnershipStore::ownership_ledgers(store)
-            }
+            Self::Grafeo(store) => crate::graph_store::OwnershipStore::ownership_ledgers(store),
             Self::Closed => None,
         }
     }
@@ -323,7 +320,9 @@ impl RuntimeGraphBackend {
             Self::Redb(graph) => Ok(graph),
             #[cfg(feature = "grafeo-store")]
             Self::Grafeo(_) => {
-                anyhow::bail!("GRAPH_BACKEND_UNSUPPORTED: 该路径需要 redb 具体化句柄，当前图库是 grafeo 后端")
+                anyhow::bail!(
+                    "GRAPH_BACKEND_UNSUPPORTED: 该路径需要 redb 具体化句柄，当前图库是 grafeo 后端"
+                )
             }
             Self::Closed => anyhow::bail!("{}", CLOSED_BACKEND_MESSAGE),
         }
@@ -822,10 +821,10 @@ impl GraphRuntime {
         project_binding: Option<&ProjectBinding>,
     ) -> Result<RuntimeGraphBackend> {
         let store = match project_binding {
-            Some(binding) => crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(
-                path, binding,
-            )
-            .map_err(|error| anyhow::anyhow!("打开 grafeo ownership 图库失败：{error}"))?,
+            Some(binding) => {
+                crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(path, binding)
+                    .map_err(|error| anyhow::anyhow!("打开 grafeo ownership 图库失败：{error}"))?
+            }
             None => crate::graph_grafeo::GrafeoGraphStore::open(path)
                 .map_err(|error| anyhow::anyhow!("打开 grafeo 图库失败：{error}"))?,
         };
@@ -1333,9 +1332,8 @@ impl GraphRuntime {
     fn close_current_graph_backend(&mut self) {
         let closed = std::mem::replace(&mut self.graph, RuntimeGraphBackend::Closed);
         if let Err(message) = closed.take_and_close() {
-            self.load_diagnostics.retain(|diag| {
-                diag.code != crate::diagnostics::CODE_GRAPH_BACKEND_CLOSE_FAILED
-            });
+            self.load_diagnostics
+                .retain(|diag| diag.code != crate::diagnostics::CODE_GRAPH_BACKEND_CLOSE_FAILED);
             self.load_diagnostics
                 .push(crate::diagnostics::envelope_diagnostic(
                     crate::diagnostics::CODE_GRAPH_BACKEND_CLOSE_FAILED,

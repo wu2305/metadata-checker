@@ -35,7 +35,9 @@ use metadata_checker::runtime::{
 };
 use metadata_checker::scanner::indexer::ProjectIndexer;
 use metadata_checker::session::manifest::SessionManifest;
-use metadata_checker::session::remote_provider::{RemoteChangeSet, RemoteMetafileEntry, RemoteProjectInfo};
+use metadata_checker::session::remote_provider::{
+    RemoteChangeSet, RemoteMetafileEntry, RemoteProjectInfo,
+};
 use metadata_checker::session::sync::{
     SessionSyncItem, SessionSyncMode, project_mirror_root, sync_remote_files_to_session,
 };
@@ -95,10 +97,7 @@ const TABLE1_V1: &str = r#"{"dimensions": [{"name": "id"}, {"name": "name"}]}"#;
 
 fn test_root(name: &str) -> PathBuf {
     let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
-    let path = std::env::temp_dir().join(format!(
-        "m59-p2-3-{name}-{}-{seq}",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir().join(format!("m59-p2-3-{name}-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&path);
     path
 }
@@ -216,17 +215,37 @@ impl Fixture {
             .expect("create session");
         let session_dir = manager.session_dir("s1");
         let mut manifest = manager.read_manifest("s1").expect("read manifest");
-        seed_file(&session_dir, &mut manifest, "app/page_a.spg", "file-a", "1", PAGE_A_V1);
-        seed_file(&session_dir, &mut manifest, "app/page_b.spg", "file-b", "1", PAGE_B_V1);
-        seed_file(&session_dir, &mut manifest, "data/table1.tbl", "file-t", "1", TABLE1_V1);
+        seed_file(
+            &session_dir,
+            &mut manifest,
+            "app/page_a.spg",
+            "file-a",
+            "1",
+            PAGE_A_V1,
+        );
+        seed_file(
+            &session_dir,
+            &mut manifest,
+            "app/page_b.spg",
+            "file-b",
+            "1",
+            PAGE_B_V1,
+        );
+        seed_file(
+            &session_dir,
+            &mut manifest,
+            "data/table1.tbl",
+            "file-t",
+            "1",
+            TABLE1_V1,
+        );
 
         let file_name = if grafeo { "graph.grafeo" } else { "graph.redb" };
         let db_path = session_dir.join(file_name);
         let mirror = project_mirror_root(&session_dir);
         match binding.as_ref() {
             Some(binding) => {
-                ProjectIndexer::scan_for_project(&mirror, &db_path, binding)
-                    .expect("initial scan");
+                ProjectIndexer::scan_for_project(&mirror, &db_path, binding).expect("initial scan");
             }
             None => {
                 ProjectIndexer::scan(&mirror, &db_path).expect("initial scan");
@@ -282,8 +301,9 @@ impl Fixture {
             // ownership 库必须走绑定入口打开（否则被 `GRAPH_PROJECT_BINDING_REQUIRED`
             // 拒载）；未绑定库走普通入口。
             let mut graph = match self.binding.as_ref() {
-                Some(binding) => GraphDB::open_with_ownership(&self.db_path, binding)
-                    .expect("open bound redb"),
+                Some(binding) => {
+                    GraphDB::open_with_ownership(&self.db_path, binding).expect("open bound redb")
+                }
                 None => GraphDB::open(&self.db_path).expect("open redb"),
             };
             let states = graph.load_file_states().expect("states");
@@ -334,10 +354,8 @@ impl Fixture {
             facts
         } else {
             let graph = match self.binding.as_ref() {
-                Some(binding) => {
-                    GraphDB::open_readonly_with_ownership(&self.db_path, binding)
-                        .expect("reopen bound redb")
-                }
+                Some(binding) => GraphDB::open_readonly_with_ownership(&self.db_path, binding)
+                    .expect("reopen bound redb"),
                 None => GraphDB::open(&self.db_path).expect("reopen redb"),
             };
             PersistedFacts {
@@ -417,7 +435,10 @@ fn graph_lines(store: &dyn GraphReadStore) -> Vec<String> {
 }
 
 /// file states + scanner 诊断 entry 的规范化表示（两后端同口径）。
-fn side_state_lines(states: &std::collections::HashMap<String, FileState>, entries: &[(String, Vec<u8>)]) -> Vec<String> {
+fn side_state_lines(
+    states: &std::collections::HashMap<String, FileState>,
+    entries: &[(String, Vec<u8>)],
+) -> Vec<String> {
     let mut paths: Vec<&String> = states.keys().collect();
     paths.sort();
     let mut lines: Vec<String> = paths
@@ -426,7 +447,12 @@ fn side_state_lines(states: &std::collections::HashMap<String, FileState>, entri
             let state = &states[path];
             let mut node_ids = state.node_ids.clone();
             node_ids.sort();
-            format!("S|{}|{}|nodes=[{}]", path, state.file_hash, node_ids.join(","))
+            format!(
+                "S|{}|{}|nodes=[{}]",
+                path,
+                state.file_hash,
+                node_ids.join(",")
+            )
         })
         .collect();
     let mut sorted: Vec<&(String, Vec<u8>)> = entries.iter().collect();
@@ -706,8 +732,16 @@ fn diff_refresh_lifecycle(tag: &str, grafeo: bool, binding: Option<ProjectBindin
     redb_fixture.seed_checkpoint();
 
     // ---- 轮 1：修改 page_a
-    let grafeo_first = refresh_once(&grafeo_fixture, &dirty_page_a_events(), provider_after_dirty_a());
-    let redb_first = refresh_once(&redb_fixture, &dirty_page_a_events(), provider_after_dirty_a());
+    let grafeo_first = refresh_once(
+        &grafeo_fixture,
+        &dirty_page_a_events(),
+        provider_after_dirty_a(),
+    );
+    let redb_first = refresh_once(
+        &redb_fixture,
+        &dirty_page_a_events(),
+        provider_after_dirty_a(),
+    );
 
     assert_eq!(
         grafeo_first.graph, redb_first.graph,
@@ -773,7 +807,11 @@ fn diff_refresh_lifecycle(tag: &str, grafeo: bool, binding: Option<ProjectBindin
     );
 
     // ---- 轮 2：新增 page_c
-    let grafeo_second = refresh_once(&grafeo_fixture, &add_page_c_events(), provider_after_add_c());
+    let grafeo_second = refresh_once(
+        &grafeo_fixture,
+        &add_page_c_events(),
+        provider_after_add_c(),
+    );
     let redb_second = refresh_once(&redb_fixture, &add_page_c_events(), provider_after_add_c());
     assert_eq!(
         grafeo_second.graph, redb_second.graph,
@@ -874,7 +912,8 @@ fn grafeo_plain_diff_refresh_matches_redb_across_three_rounds() {
 #[test]
 fn grafeo_ownership_diff_refresh_matches_redb_across_three_rounds() {
     let binding = ProjectBinding::new("m59-p2-3-ownership").expect("binding");
-    diff_refresh_lifecycle("ownership", true, Some(binding)).expect("ownership grafeo diff refresh");
+    diff_refresh_lifecycle("ownership", true, Some(binding))
+        .expect("ownership grafeo diff refresh");
 }
 
 /// P2-1/P2-2 的绑定闸在 diff-refresh 通路上同样生效：runtime 用错绑定加载

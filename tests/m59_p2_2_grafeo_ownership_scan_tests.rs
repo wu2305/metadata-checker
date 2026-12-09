@@ -832,24 +832,27 @@ fn prepare_for_project_on_grafeo_runs_and_persists_ledgers() {
         .persist_commit(&prepared.commit)
         .expect("persist grafeo ownership candidate");
     let expected_snapshot = graph_lines(prepared.graph.as_read_store());
-    prepared.graph.close().expect("close candidate after persist");
+    prepared
+        .graph
+        .close()
+        .expect("close candidate after persist");
 
     let reopened = GrafeoGraphStore::open_with_ownership(&pair.grafeo_path, &pair.binding)
         .expect("reopen ownership store");
-    assert_eq!(graph_lines(&reopened), expected_snapshot, "落盘后图必须不变");
-    let ledgers = OwnershipStore::ownership_ledgers(&reopened).expect("ledgers after reopen");
-    assert!(
-        !ledgers.is_empty(),
-        "ownership 库重开后必须能读回来源账本"
+    assert_eq!(
+        graph_lines(&reopened),
+        expected_snapshot,
+        "落盘后图必须不变"
     );
+    let ledgers = OwnershipStore::ownership_ledgers(&reopened).expect("ledgers after reopen");
+    assert!(!ledgers.is_empty(), "ownership 库重开后必须能读回来源账本");
     reopened.close().expect("close reopened");
 
     // P2-1 闸门在 prepare 入口同样生效：错绑定 / 未绑定都必须被拒。
     let intruder = binding("prepare-intruder");
-    let mismatch =
-        ProjectIndexer::prepare_for_project(&pair.project, &pair.grafeo_path, &intruder)
-            .err()
-            .expect("错绑定不得打开 ownership 候选图");
+    let mismatch = ProjectIndexer::prepare_for_project(&pair.project, &pair.grafeo_path, &intruder)
+        .err()
+        .expect("错绑定不得打开 ownership 候选图");
     assert!(
         format!("{mismatch:#}").contains("GRAPH_PROJECT_BINDING_MISMATCH"),
         "期望绑定不匹配，实际：{mismatch:#}"
