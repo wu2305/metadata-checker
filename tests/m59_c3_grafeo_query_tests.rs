@@ -19,9 +19,9 @@
 use metadata_checker::diff_refresh::{DiffRefreshCheckpoint, SourceCursor};
 use metadata_checker::graph::{EdgeType, NodeType};
 use metadata_checker::graph_grafeo::GrafeoGraphStore;
-use metadata_checker::graph_store::{
-    GraphReadStore, IndexCommit, IndexStateStore, PersistCommitStore,
-};
+// `persist_commit` 是 `dyn PersistCommitStore` 上的方法，经 trait object 调用
+// 不需要把 trait 本身引进作用域——早先的 import 因此是多余的（unused_import）。
+use metadata_checker::graph_store::{GraphReadStore, IndexCommit, IndexStateStore};
 use metadata_checker::ownership::ProjectBinding;
 use metadata_checker::runtime::{GraphRuntime, RuntimeMode, RuntimeQueryRequest};
 use metadata_checker::scanner::indexer::ProjectIndexer;
