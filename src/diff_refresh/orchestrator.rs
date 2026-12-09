@@ -21,7 +21,6 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
@@ -32,7 +31,7 @@ use super::tick::run_tick_loop_with_hooks;
 use super::types::{DiffRefreshCheckpoint, MetaFilesWatermark, SourceCursor};
 use crate::diff_refresh::DiffRefreshTickReport;
 use crate::graph_store::{IndexCommit, PersistCommitStore, PersistReport};
-use crate::runtime::{BatchWarmReport, GraphRuntime, RuntimeMode, RuntimeReadModel};
+use crate::runtime::{BatchWarmReport, GraphRuntime, RuntimeMode};
 use crate::scanner::indexer::ProjectIndexer;
 use crate::session::RefreshScope;
 use crate::session::SessionManager;
@@ -1078,8 +1077,12 @@ impl DiffRefreshOrchestrator {
     /// 窗口」里被调用，而窗口内 `self.runtime` 是一份占位值（真 runtime 在
     /// `Rc<RefCell<..>>` 里）。用它读出的 targets 永远是空集——warm 会静默变成
     /// 什么都不做，而 `warm_failures` 也会随之永远为空。
+    ///
+    /// 入参只取 `Option<&RuntimeReadModel>`，不挂 `Arc`：调用方在
+    /// `borrow()` 临时值的生命周期内借用即可，写 `&Arc<..>` 只会多一层指针
+    /// 解引用，并让签名依赖 `std::sync::Arc`。
     fn collect_rewarm_targets(
-        read_model: Option<&Arc<RuntimeReadModel>>,
+        read_model: Option<&crate::runtime::RuntimeReadModel>,
         invalidated_pages: &[String],
     ) -> Vec<(String, String)> {
         let Some(read_model) = read_model else {
