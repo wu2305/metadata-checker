@@ -746,8 +746,13 @@ impl DiffRefreshOrchestrator {
                     // 才是事实来源。写 manifest 失败时本进程的 runtime 与 durable 必须已经
                     // 一致，否则会把一次**已经成功**的提交留在半途（旧图配新 checkpoint）。
                     self.commit_indexed_hashes()?;
-                    // M58.3 PR2：durable 已含本轮诊断，刷新 live 缓存使 status/query 立即反映
-                    self.refresh_live_scanner_diagnostics();
+                    // M58.3 PR2：durable 已含本轮诊断，刷新 live 缓存使 status/query 立即反映。
+                    //
+                    // **必须刷到 `runtime_cell` 里那份真 runtime 上**：窗口内
+                    // `self.runtime` 是占位值，`self.refresh_live_scanner_diagnostics()`
+                    // 刷的是占位值，本轮结束时用 `mem::swap` 换回 `self.runtime`，
+                    // 刚刷出来的诊断就随占位值一起被丢弃——live 停在上一轮的口径。
+                    self.refresh_live_scanner_diagnostics_in(&runtime_cell);
                     runtime_cell
                         .borrow_mut()
                         .stage_pending_scanner_entries(None);
@@ -783,8 +788,9 @@ impl DiffRefreshOrchestrator {
                         prepared.scanner_deleted_paths,
                     );
                     // M58.3 PR2：durable 尚未写入本轮诊断，但 live 缓存必须立即反映——
-                    // 以「durable entries + pending overlay」口径刷新
-                    self.refresh_live_scanner_diagnostics();
+                    // 以「durable entries + pending overlay」口径刷新。同上：刷的是
+                    // `runtime_cell` 里的真 runtime，不是 `self.runtime` 占位值。
+                    self.refresh_live_scanner_diagnostics_in(&runtime_cell);
                     runtime_cell
                         .borrow_mut()
                         .stage_pending_scanner_entries(None);
@@ -974,8 +980,11 @@ impl DiffRefreshOrchestrator {
         )
         .context("persist pending graph and checkpoint")?;
         self.clear_pending_state();
-        // durable 已更新且 overlay 清空，live 缓存直接反映最新持久化口径
-        self.refresh_live_scanner_diagnostics();
+        // durable 已更新且 overlay 清空，live 缓存直接反映最新持久化口径。
+        // 刷新落在 `runtime` 参数上而不是 `self.runtime`：本方法只可能被释放窗口
+        // 以引用调用（见 `refresh_once` 的 deferred 分支），此时 `self.runtime`
+        // 是占位值——刷它等于什么都没刷，而且窗口结束就随占位值一起丢掉。
+        self.refresh_live_scanner_diagnostics_in(runtime);
         Ok(report)
     }
 
@@ -1077,31 +1086,85 @@ impl DiffRefreshOrchestrator {
 
     fn refresh_live_scanner_diagnostics(&mut self) {
         let result = (|| -> Result<Vec<crate::output::Diagnostic>> {
-            // 释放窗口内 `graph` 句柄已被取走，读它只会得到 `GRAPH_BACKEND_CLOSED`。
-            // 那一段的 durable 侧由 `stage_pending_scanner_entries` 交棒：暂存本来就是
-            // 「本轮要提交的那份」，这里再叠 overlay 与直接读图同口径。
-            let durable = match self.runtime.staged_scanner_entries() {
-                Some(staged) => staged.to_vec(),
-                None => self
-                    .runtime
-                    .graph
-                    .load_scanner_diagnostic_entries()
-                    .context("load durable scanner diagnostic entries")?,
-            };
-            let entries = Self::merge_scanner_diagnostic_sources(
+            let durable = self.durable_scanner_entries_for_refresh()?;
+            Self::merge_scanner_diagnostic_entries_with_overlay(
                 &durable,
                 &self.pending_scanner_entries,
                 &self.pending_scanner_deleted_paths,
-            );
-            let out = ProjectIndexer::merge_scanner_diagnostic_entries(&entries)
-                .context("merge live scanner diagnostic entries");
-            out
+            )
         })();
         match result {
             Ok(diagnostics) => self.runtime.replace_scanner_diagnostics(diagnostics),
             // 失败不静默：保留旧缓存的同时追加稳定 warning（同 code 不堆叠）
             Err(error) => self.runtime.mark_scanner_diagnostics_refresh_failed(&error),
         }
+    }
+
+    /// 图后端释放窗口内专用的诊断缓存刷新入口（M59 S2 P2-3 复核 P1-1）。
+    ///
+    /// 与 [`Self::refresh_live_scanner_diagnostics`] 的唯一区别是**刷哪一份
+    /// runtime**：窗口内 `self.runtime` 已被换成占位值，真 runtime 在
+    /// `runtime_cell` 里，而窗口结束时占位值随 `mem::swap` 丢弃。所以窗口内的
+    /// 刷新必须落在 cell 上，否则「刷新成功」只是刷给了一个马上被扔掉的容器。
+    ///
+    /// 读侧与写侧都走 `runtime` 参数，不用 `self.runtime` 兜底：一段窗口里读
+    /// 另一个 runtime、写这一个，只会产出两边都不自洽的缓存。
+    fn refresh_live_scanner_diagnostics_in(
+        &self,
+        runtime: &std::cell::RefCell<GraphRuntime>,
+    ) {
+        let result = (|| -> Result<Vec<crate::output::Diagnostic>> {
+            // 释放窗口内 `graph` 句柄已被取走，读它只会得到 `GRAPH_BACKEND_CLOSED`。
+            // 那一段的 durable 侧由 `stage_pending_scanner_entries` 交棒：暂存本来就是
+            // 「本轮要提交的那份」，这里再叠 overlay 与直接读图同口径。
+            let durable = match runtime.borrow().staged_scanner_entries() {
+                Some(staged) => staged.to_vec(),
+                None => runtime
+                    .borrow()
+                    .graph
+                    .load_scanner_diagnostic_entries()
+                    .context("load durable scanner diagnostic entries")?,
+            };
+            Self::merge_scanner_diagnostic_entries_with_overlay(
+                &durable,
+                &self.pending_scanner_entries,
+                &self.pending_scanner_deleted_paths,
+            )
+        })();
+        let mut runtime = runtime.borrow_mut();
+        match result {
+            Ok(diagnostics) => runtime.replace_scanner_diagnostics(diagnostics),
+            Err(error) => runtime.mark_scanner_diagnostics_refresh_failed(&error),
+        }
+    }
+
+    /// 按「durable + pending overlay」口径读出一份 live scanner 诊断。
+    ///
+    /// 窗口外的读侧：`runtime` 的 `graph` 句柄可用，直接读 durable 表；
+    /// 窗口内不可用，改由 [`Self::refresh_live_scanner_diagnostics_in`] 走暂存。
+    fn durable_scanner_entries_for_refresh(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        self.runtime
+            .graph
+            .load_scanner_diagnostic_entries()
+            .context("load durable scanner diagnostic entries")
+    }
+
+    /// 把 durable entries 与 pending overlay 合并成 live 诊断列表。
+    ///
+    /// overlay 覆盖同名 durable 条目（后者覆盖前者），单独抽出来是为了让窗口内、
+    /// 窗口外两条刷新路径共用同一份合并口径——两条路径各写一遍是它们漂移的起点。
+    fn merge_scanner_diagnostic_entries_with_overlay(
+        durable: &[(String, Vec<u8>)],
+        pending_entries: &[(String, Vec<u8>)],
+        pending_deleted_paths: &[String],
+    ) -> Result<Vec<crate::output::Diagnostic>> {
+        let entries = Self::merge_scanner_diagnostic_sources(
+            durable,
+            pending_entries,
+            pending_deleted_paths,
+        );
+        ProjectIndexer::merge_scanner_diagnostic_entries(&entries)
+            .context("merge live scanner diagnostic entries")
     }
 
     /// 使用标准线程 sleep 执行一次限流 Tick 循环。
