@@ -1117,16 +1117,40 @@ impl DiffRefreshOrchestrator {
             // 释放窗口内 `graph` 句柄已被取走，读它只会得到 `GRAPH_BACKEND_CLOSED`。
             // 那一段的 durable 侧由 `stage_pending_scanner_entries` 交棒：暂存本来就是
             // 「本轮要提交的那份」，这里再叠 overlay 与直接读图同口径。
-            let durable = match runtime.borrow().staged_scanner_entries() {
-                Some(staged) => staged.to_vec(),
-                None => runtime
-                    .borrow()
-                    .graph
-                    .load_scanner_diagnostic_entries()
-                    .context("load durable scanner diagnostic entries")?,
+            //
+            // 暂存非空时**仍然读一次 durable 表**：暂存只覆盖本轮提交的那些路径，
+            // 其余文件的 durable 条目只能从表里取。把暂存当成 durable 全集会让
+            // 「本轮没碰的文件」从 live 诊断里凭空消失。
+            let staged = runtime.borrow().staged_scanner_entries().map(<[_]>::to_vec);
+            let durable = if runtime.borrow().graph.is_closed() {
+                staged.clone().unwrap_or_default()
+            } else {
+                match runtime.borrow().graph.load_scanner_diagnostic_entries() {
+                    Ok(loaded) => loaded,
+                    // 读不了表时退回暂存：它至少是本轮真实的提交内容。但也必须
+                    // 让这份「只刷了一部分」的事实可见——静默降级会让损坏的
+                    // durable 表永远不报警（`refresh_failure_surfaces_stale_cache_warning`
+                    // 断言的正是这条 warning 的存在）。
+                    Err(error) if staged.is_some() => {
+                        runtime
+                            .borrow_mut()
+                            .mark_scanner_diagnostics_refresh_failed(&error);
+                        staged.clone().unwrap_or_default()
+                    }
+                    Err(error) => return Err(error).context("load durable scanner diagnostic entries"),
+                }
             };
+            // 暂存侧也是 durable 的一部分（本轮即将提交 / 已提交的那份），
+            // 因此用它覆盖同名条目，而不是只把它当 overlay 叠在后面。
+            let mut entries = durable;
+            if let Some(staged) = staged {
+                let staged_paths: HashSet<&str> =
+                    staged.iter().map(|(path, _)| path.as_str()).collect();
+                entries.retain(|(path, _)| !staged_paths.contains(path.as_str()));
+                entries.extend(staged);
+            }
             Self::merge_scanner_diagnostic_entries_with_overlay(
-                &durable,
+                &entries,
                 &self.pending_scanner_entries,
                 &self.pending_scanner_deleted_paths,
             )

@@ -216,6 +216,14 @@ impl RuntimeGraphBackend {
         }
     }
 
+    /// 句柄是否已被取走（`Closed` 瞬态）。
+    ///
+    /// 给「窗口内还有别的可用数据源」的读路径用：它们要先知道读图有没有结论，
+    /// 而不是拿一次 `GRAPH_BACKEND_CLOSED` 去区分「句柄没了」和「表真的坏了」。
+    pub fn is_closed(&self) -> bool {
+        matches!(self, Self::Closed)
+    }
+
     /// 已启用的来源账本；未启用 ownership 的库返回 `None`。
     ///
     /// M59 S2 P2-3 之前 grafeo 分支恒为 `None`（「grafeo 尚未接线 ownership」），
