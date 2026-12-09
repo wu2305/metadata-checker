@@ -6961,7 +6961,10 @@ fn test_cli_runtime_session_diff_refresh_empty_bootstrap_ok() {
         1,
         "machine one-shot output must be exactly one JSON line: {output:?}"
     );
-    assert_eq!(value["schema_version"].as_str(), Some("1.1"));
+    assert_eq!(
+        value["schema_version"].as_str(),
+        Some(metadata_checker::diff_refresh::DIFF_REFRESH_REPORT_SCHEMA_VERSION)
+    );
     assert_eq!(value["kind"].as_str(), Some("DiffRefresh"));
     assert_eq!(value["persisted"].as_bool(), Some(false));
     assert!(
@@ -7064,7 +7067,10 @@ fn test_cli_runtime_session_diff_refresh_non_empty_bootstrap_sync_persisted() {
         1,
         "machine one-shot output must be exactly one JSON line: {output:?}"
     );
-    assert_eq!(value["schema_version"].as_str(), Some("1.1"));
+    assert_eq!(
+        value["schema_version"].as_str(),
+        Some(metadata_checker::diff_refresh::DIFF_REFRESH_REPORT_SCHEMA_VERSION)
+    );
     assert_eq!(value["kind"].as_str(), Some("DiffRefresh"));
     assert_eq!(value["persisted"].as_bool(), Some(true));
     assert_eq!(value["persist_report"].is_object(), true);

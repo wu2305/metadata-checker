@@ -2491,7 +2491,10 @@ fn test_stdio_diff_refresh_with_bound_context() {
     assert!(result["warm_failures"].is_array());
     // M59 S2 P2-3 把 DiffRefresh 报告升到 1.1（`persist_report` 的后端专属字段
     // 收进 `backend_facts`，见 docs/reference/stdio-server.md）。
-    assert_eq!(result["schema_version"].as_str(), Some("1.1"));
+    assert_eq!(
+        result["schema_version"].as_str(),
+        Some(metadata_checker::diff_refresh::DIFF_REFRESH_REPORT_SCHEMA_VERSION)
+    );
     assert_eq!(result["kind"].as_str(), Some("DiffRefresh"));
     assert_eq!(result["persisted"].as_bool(), Some(false));
     assert!(
