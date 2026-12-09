@@ -20,10 +20,12 @@
 use metadata_checker::graph::{Edge, Node};
 use metadata_checker::graph_grafeo::GrafeoGraphStore;
 use metadata_checker::graph_redb::GraphDB;
-use metadata_checker::graph_store::{GraphReadStore, IndexStateStore, OwnershipStore};
+use metadata_checker::graph_store::{
+    GraphReadStore, GraphWriteStore, IndexStateStore, OwnershipStore,
+};
 use metadata_checker::ownership::{FileContributionLedger, ProjectBinding};
-use metadata_checker::scanner::IndexReportWithDiagnostics;
 use metadata_checker::scanner::indexer::ProjectIndexer;
+use metadata_checker::scanner::IndexReportWithDiagnostics;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -723,9 +725,7 @@ fn scan_entry_rejects_non_empty_plain_grafeo_library() {
     };
     {
         let mut store = GrafeoGraphStore::open(&pair.grafeo_path).expect("open plain grafeo");
-        store
-            .upsert_node(plain_node.clone())
-            .expect("upsert plain node");
+        GraphWriteStore::upsert_node(&mut store, plain_node.clone()).expect("upsert plain node");
         store.close().expect("close plain grafeo");
     }
     let before = {
@@ -734,9 +734,8 @@ fn scan_entry_rejects_non_empty_plain_grafeo_library() {
         opened.close().expect("close plain grafeo");
         facts
     };
-    assert_eq!(
-        before.nodes.len(),
-        1,
+    assert!(
+        !before.nodes.is_empty(),
         "普通库必须先是非空的，才有拒绝的意义"
     );
 
