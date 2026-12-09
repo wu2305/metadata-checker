@@ -1112,6 +1112,7 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
         "落盘后 pending 必须清空：{second:?}"
     );
     let report = second.persist_report.clone().expect("persist report");
+    eprintln!("DEBUG second.checkpoint={:?} report={:?}", second.checkpoint, report);
     assert!(
         report.backend_facts.is_none(),
         "grafeo 的 persist_report.backend_facts 必须是 None（不是零值占位）"
@@ -1131,6 +1132,9 @@ fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Res
 
     // 重开：四项持久事实必须完整，且与落盘前 live 读到的一致。
     let after = fixture.persisted();
+    eprintln!("DEBUG after.checkpoint={:?}", after.checkpoint);
+    eprintln!("DEBUG live_side={:?}", live_side);
+    eprintln!("DEBUG after.side={:?}", after.side);
     assert_eq!(after.graph, live_graph, "落盘重开后图必须与 live 一致");
     assert_eq!(
         after.side, live_side,
