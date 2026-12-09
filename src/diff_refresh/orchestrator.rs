@@ -768,6 +768,12 @@ impl DiffRefreshOrchestrator {
                 // 因此这里必须借 `runtime_cell`——`self.runtime` 此刻还是占位句柄。
                 // 失败轮同样不推进 pending 水位（见 `persist_pending` 的文档）；
                 // guard 的 `Drop` 会从磁盘重开读侧句柄，让活图与 durable 一致。
+                eprintln!(
+                    "DEBUG-PERSIST rounds={} dirty={} thr={}",
+                    self.pending_rounds,
+                    self.pending_dirty_node_ids.len(),
+                    self.persist_policy.dirty_node_threshold
+                );
                 let report = self
                     .persist_pending(&runtime_cell)
                     .context("persist deferred graph and checkpoint")?;
