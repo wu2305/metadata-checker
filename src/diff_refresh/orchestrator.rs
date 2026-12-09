@@ -575,224 +575,225 @@ impl DiffRefreshOrchestrator {
         let window: Result<WindowOutput> =
             (|timing: &mut DiffRefreshTiming| -> Result<WindowOutput> {
                 let stage = Instant::now();
-            let prepared = {
-                let runtime = runtime_cell.borrow();
-                if let Some(project_binding) = runtime.project_binding.as_ref() {
-                    ProjectIndexer::prepare_for_project(
-                        &project_mirror_root(&self.session_dir),
-                        &self.graph_db_path,
-                        project_binding,
-                    )
-                    .context("prepare candidate ownership graph")?
-                } else {
-                    // legacy runtime 仅保留给旧低层测试/迁移前调用；生产 session runtime 必须绑定。
-                    ProjectIndexer::prepare(
-                        &project_mirror_root(&self.session_dir),
-                        &self.graph_db_path,
-                    )
-                    .context("prepare legacy candidate graph")?
-                }
-            };
-            timing.prepare_ms = stage.elapsed().as_millis();
-
-            // 5. prepare replacement read model/cache
-            let stage = Instant::now();
-            // P0 修复：deleted_node_ids 必须参与失效。
-            // 被删节点在新图中不存在（新索引查不到），但旧索引仍登记其原所属页，
-            // 旧∪新索引并集计算下合并传入才能正确摘除被删页/依赖已删文件的页的 cache。
-            let mut invalidation_ids = prepared.dirty_node_ids.clone();
-            {
-                let mut seen: std::collections::HashSet<String> =
-                    invalidation_ids.iter().cloned().collect();
-                for node_id in &prepared.deleted_node_ids {
-                    if seen.insert(node_id.clone()) {
-                        invalidation_ids.push(node_id.clone());
-                    }
-                }
-            }
-            // read model 只基于 warm cache + 候选图，不需要 runtime 的图句柄——
-            // 窗口内读 `Closed` 的 runtime 图正是 P0-1 之前最隐蔽的那类 bug。
-            let replacement = runtime_cell
-                .borrow()
-                .prepare_replacement(prepared.graph.as_read_store(), &invalidation_ids)
-                .context("prepare replacement read model")?;
-            // re-warm 目标：当前 warm cache 中受影响页面的 (page_id, budget) 条目；
-            // 只保留仍存在于候选图中的页面——被删页/改名旧路径页不应被重建 cache
-            let mut rewarm_targets = self.collect_rewarm_targets(&replacement.invalidated_pages);
-            rewarm_targets.retain(|(page_id, _)| {
-                matches!(
-                    prepared.graph.as_read_store().get_node(page_id),
-                    Ok(Some(_))
-                )
-            });
-            timing.read_model_ms = stage.elapsed().as_millis();
-
-            // 6. 按策略持久化（OneShot 先持久化后切换）
-            //
-            // M59-2 B：本轮若有已消费事件但解析失败的文件，checkpoint **停在旧水位**。
-            // spec 原子性契约要求「解析失败不得推进 checkpoint」——推进之后这些事件
-            // 就被永久消费掉了，重试只能等未来某个新事件偶然触发。失败文件的旧贡献
-            // 与旧图已保留（prepare 阶段完成），文件保持脏，下一轮同一批事件会重新
-            // 投递并重试。
-            let prepare_failed = prepared.has_parse_failure();
-            let prepare_failures: Vec<String> = prepared
-                .parse_failures
-                .iter()
-                .map(|failure| failure.logical_path.clone())
-                .collect();
-            let next_checkpoint: DiffRefreshCheckpoint = if prepare_failed {
-                current_checkpoint
-                    .clone()
-                    .unwrap_or_else(|| changeset.next_watermark.clone().into())
-            } else {
-                changeset.next_watermark.clone().into()
-            };
-            let mut candidate = prepared.graph;
-            let mut commit = prepared.commit;
-            // 部分失败时不写本轮水位：保持旧 checkpoint（bootstrap 轮则保持「无
-            // checkpoint」，下一轮重新 bootstrap 而非把失败静默固化）。
-            commit.checkpoint = if prepare_failed {
-                current_checkpoint.clone()
-            } else {
-                Some(next_checkpoint.clone())
-            };
-            // M59-2 B：本轮成功 prepare 的文件先登记为「待确认已索引」。
-            //
-            // **不在这里**写 `indexed_hash`：prepare 成功只证明内容进了内存候选图，
-            // 还没有落库（同步模式在下面 persist，延迟模式等 pending 阈值）。此间
-            // 进程重启或持久化失败都会让候选图消失，而 manifest 若已声称「已索引」，
-            // 下一轮真实 bootstrap 就判 unchanged ⇒ 空 ChangeSet 分支推水位 ⇒
-            // 文件永久不再重试。写入推迟到 durable 落库成功之后（见
-            // `commit_indexed_hashes`）。
-            //
-            // 同一条理由也适用于 `commit` 本身：它在下面要被移进候选句柄
-            // （`install_replacement`）或 pending 状态，所以 `reported_checkpoint`
-            // 必须在移动**之前**取。
-            self.stage_indexed_paths(&prepared.parse_failures);
-            let reported_checkpoint = commit.checkpoint.clone();
-
-            let mut persisted = false;
-            let mut persist_report = None;
-            let mut pending_dirty_total = 0usize;
-            let invalidated_pages = replacement.invalidated_pages.clone();
-            let page_dep_index_coverage = replacement.page_dep_index_coverage;
-
-            if self.persist_mode == DiffRefreshPersistMode::Synchronous {
-                let mut stage = Instant::now();
-                // M58.3 复核返修：先合并 pending overlay 再挂到 commit 的 scanner
-                // 载荷，与图/checkpoint 一次原子写（模式中途切换时此前 deferred
-                // 轮次累积的诊断不丢失；正常同步模式下 pending 为空，等价于只写
-                // 本轮）。不再在 persist 成功后另开事务写 SCANNER_* 表。
-                self.merge_pending_scanner_diagnostics(
-                    prepared.scanner_entries,
-                    prepared.scanner_deleted_paths,
-                );
-                commit.scanner_entries = self.pending_scanner_entries.clone();
-                commit.scanner_deleted_paths = self.pending_scanner_deleted_paths.clone();
-                // 与 deferred 路径一样经 persist_fn 落库（缺省即 `PersistCommitStore`
-                // 的提交），保证注入点（测试/包装）对两种模式都生效，不再绕过。
-                //
-                // 两条路径的语义差异（M59 S2 P2-3 明确保留）：
-                // - **synchronous**：提交的是 `candidate`（尚未装进 runtime 的候选图），
-                //   先落库、成功后才 install；
-                // - **deferred**：candidate 已 install 成活图，提交的是 runtime 持有的
-                //   那个句柄（见 `persist_pending`）。
-                // 两者共用 `PersistFn`，但操作对象不同——合并成「永远提交候选图」会让
-                // deferred 路径在下一轮丢失活图上的累积改动。
-                //
-                // 失败恢复（复核 P0-1 返修）：**不再把失败轮里未经确认落盘的候选图
-                // install 成活图**。早先的写法是「persist 失败 → 把 candidate 装回去」，
-                // 那个判据是「不做会卡死在 `Closed`」，但装回去等于宣称「活图就是这份
-                // 候选态」，而 durable 里可能只写进去一半（grafeo 逐条直写，没有事务）。
-                // 现在改成：关掉候选句柄、让 `GraphLockReleaseGuard` 从**磁盘**重开读侧
-                // 句柄——活图因此与 durable 真实内容一致，失败轮同时**不推进
-                // checkpoint**，下一轮同一批事件重新投递把差补齐。这与 `prepare` /
-                // `prepare_replacement` 失败的恢复路径是同一条。
-                let report = match (self.persist_fn)(candidate.commit_store_mut(), &commit) {
-                    Ok(report) => report,
-                    Err(error) => {
-                        drop(candidate);
-                        return Err(error).context("persist graph and checkpoint commit");
+                let prepared = {
+                    let runtime = runtime_cell.borrow();
+                    if let Some(project_binding) = runtime.project_binding.as_ref() {
+                        ProjectIndexer::prepare_for_project(
+                            &project_mirror_root(&self.session_dir),
+                            &self.graph_db_path,
+                            project_binding,
+                        )
+                        .context("prepare candidate ownership graph")?
+                    } else {
+                        // legacy runtime 仅保留给旧低层测试/迁移前调用；生产 session runtime 必须绑定。
+                        ProjectIndexer::prepare(
+                            &project_mirror_root(&self.session_dir),
+                            &self.graph_db_path,
+                        )
+                        .context("prepare legacy candidate graph")?
                     }
                 };
-                timing.commit_ms = stage.elapsed().as_millis();
-                persisted = true;
-                persist_report = Some(report);
-                stage = Instant::now();
-                // 同步路径在窗口内就把候选图装回 runtime，guard 的 `Drop` 因此
-                // 无事可做（发现挂的是候选图而不是占位句柄）。
-                runtime_cell
-                    .borrow_mut()
-                    .install_replacement(candidate, replacement);
-                timing.swap_ms = stage.elapsed().as_millis();
-                self.clear_pending_state();
-                // M59-2 B：durable 已落库，此刻才把本轮成功解析的文件记为「已索引」。
-                // 顺序不能提前到 persist 之前：那样 manifest 会声称一个只存在于内存
-                // 候选图里的内容已入图，失败/重启后该文件永久不再重试。
+                timing.prepare_ms = stage.elapsed().as_millis();
+
+                // 5. prepare replacement read model/cache
+                let stage = Instant::now();
+                // P0 修复：deleted_node_ids 必须参与失效。
+                // 被删节点在新图中不存在（新索引查不到），但旧索引仍登记其原所属页，
+                // 旧∪新索引并集计算下合并传入才能正确摘除被删页/依赖已删文件的页的 cache。
+                let mut invalidation_ids = prepared.dirty_node_ids.clone();
+                {
+                    let mut seen: std::collections::HashSet<String> =
+                        invalidation_ids.iter().cloned().collect();
+                    for node_id in &prepared.deleted_node_ids {
+                        if seen.insert(node_id.clone()) {
+                            invalidation_ids.push(node_id.clone());
+                        }
+                    }
+                }
+                // read model 只基于 warm cache + 候选图，不需要 runtime 的图句柄——
+                // 窗口内读 `Closed` 的 runtime 图正是 P0-1 之前最隐蔽的那类 bug。
+                let replacement = runtime_cell
+                    .borrow()
+                    .prepare_replacement(prepared.graph.as_read_store(), &invalidation_ids)
+                    .context("prepare replacement read model")?;
+                // re-warm 目标：当前 warm cache 中受影响页面的 (page_id, budget) 条目；
+                // 只保留仍存在于候选图中的页面——被删页/改名旧路径页不应被重建 cache
+                let mut rewarm_targets =
+                    self.collect_rewarm_targets(&replacement.invalidated_pages);
+                rewarm_targets.retain(|(page_id, _)| {
+                    matches!(
+                        prepared.graph.as_read_store().get_node(page_id),
+                        Ok(Some(_))
+                    )
+                });
+                timing.read_model_ms = stage.elapsed().as_millis();
+
+                // 6. 按策略持久化（OneShot 先持久化后切换）
                 //
-                // 放在 install/clear 之后：manifest 是「已索引到哪」的缓存，durable 图
-                // 才是事实来源。写 manifest 失败时本进程的 runtime 与 durable 必须已经
-                // 一致，否则会把一次**已经成功**的提交留在半途（旧图配新 checkpoint）。
-                self.commit_indexed_hashes()?;
-                // M58.3 PR2：durable 已含本轮诊断，刷新 live 缓存使 status/query 立即反映
-                self.refresh_live_scanner_diagnostics();
-            } else {
-                let mut stage = Instant::now();
-                runtime_cell
-                    .borrow_mut()
-                    .install_replacement(candidate, replacement);
-                timing.swap_ms = stage.elapsed().as_millis();
-                // M59-2 B：deferred 失败轮的 pending 水位必须与 commit.checkpoint
-                // 停在同一提交边界上——bootstrap 轮失败 ⇒ None（下一轮重新
-                // bootstrap 重投同一批事件），既有 checkpoint ⇒ 旧值（同一批事件
-                // 按水位重投）。把失败轮的水位挂进 pending 会让下一轮从失败水位
-                // poll，事件被永久消费，重试只能等未来新事件偶然触发。
-                let pending_watermark = if prepare_failed {
-                    commit.checkpoint.clone()
+                // M59-2 B：本轮若有已消费事件但解析失败的文件，checkpoint **停在旧水位**。
+                // spec 原子性契约要求「解析失败不得推进 checkpoint」——推进之后这些事件
+                // 就被永久消费掉了，重试只能等未来某个新事件偶然触发。失败文件的旧贡献
+                // 与旧图已保留（prepare 阶段完成），文件保持脏，下一轮同一批事件会重新
+                // 投递并重试。
+                let prepare_failed = prepared.has_parse_failure();
+                let prepare_failures: Vec<String> = prepared
+                    .parse_failures
+                    .iter()
+                    .map(|failure| failure.logical_path.clone())
+                    .collect();
+                let next_checkpoint: DiffRefreshCheckpoint = if prepare_failed {
+                    current_checkpoint
+                        .clone()
+                        .unwrap_or_else(|| changeset.next_watermark.clone().into())
+                } else {
+                    changeset.next_watermark.clone().into()
+                };
+                let mut candidate = prepared.graph;
+                let mut commit = prepared.commit;
+                // 部分失败时不写本轮水位：保持旧 checkpoint（bootstrap 轮则保持「无
+                // checkpoint」，下一轮重新 bootstrap 而非把失败静默固化）。
+                commit.checkpoint = if prepare_failed {
+                    current_checkpoint.clone()
                 } else {
                     Some(next_checkpoint.clone())
                 };
-                self.merge_pending_state(
-                    pending_watermark,
-                    prepared.dirty_node_ids,
-                    prepared.deleted_node_ids,
-                    commit,
-                    prepared.scanner_entries,
-                    prepared.scanner_deleted_paths,
-                );
-                // M58.3 PR2：durable 尚未写入本轮诊断，但 live 缓存必须立即反映——
-                // 以「durable entries + pending overlay」口径刷新
-                self.refresh_live_scanner_diagnostics();
-                if self.should_persist_pending() {
-                    stage = Instant::now();
-                    // deferred 提交写的是**运行时活图**（候选图已在上面 install），
-                    // 因此这里必须借 `runtime_cell`——`self.runtime` 此刻还是占位句柄。
-                    // 失败轮同样不推进 pending 水位（见 `persist_pending` 的文档）；
-                    // guard 的 `Drop` 会从磁盘重开读侧句柄，让活图与 durable 一致。
-                    let report = self
-                        .persist_pending(&runtime_cell)
-                        .context("persist deferred graph and checkpoint")?;
+                // M59-2 B：本轮成功 prepare 的文件先登记为「待确认已索引」。
+                //
+                // **不在这里**写 `indexed_hash`：prepare 成功只证明内容进了内存候选图，
+                // 还没有落库（同步模式在下面 persist，延迟模式等 pending 阈值）。此间
+                // 进程重启或持久化失败都会让候选图消失，而 manifest 若已声称「已索引」，
+                // 下一轮真实 bootstrap 就判 unchanged ⇒ 空 ChangeSet 分支推水位 ⇒
+                // 文件永久不再重试。写入推迟到 durable 落库成功之后（见
+                // `commit_indexed_hashes`）。
+                //
+                // 同一条理由也适用于 `commit` 本身：它在下面要被移进候选句柄
+                // （`install_replacement`）或 pending 状态，所以 `reported_checkpoint`
+                // 必须在移动**之前**取。
+                self.stage_indexed_paths(&prepared.parse_failures);
+                let reported_checkpoint = commit.checkpoint.clone();
+
+                let mut persisted = false;
+                let mut persist_report = None;
+                let mut pending_dirty_total = 0usize;
+                let invalidated_pages = replacement.invalidated_pages.clone();
+                let page_dep_index_coverage = replacement.page_dep_index_coverage;
+
+                if self.persist_mode == DiffRefreshPersistMode::Synchronous {
+                    let mut stage = Instant::now();
+                    // M58.3 复核返修：先合并 pending overlay 再挂到 commit 的 scanner
+                    // 载荷，与图/checkpoint 一次原子写（模式中途切换时此前 deferred
+                    // 轮次累积的诊断不丢失；正常同步模式下 pending 为空，等价于只写
+                    // 本轮）。不再在 persist 成功后另开事务写 SCANNER_* 表。
+                    self.merge_pending_scanner_diagnostics(
+                        prepared.scanner_entries,
+                        prepared.scanner_deleted_paths,
+                    );
+                    commit.scanner_entries = self.pending_scanner_entries.clone();
+                    commit.scanner_deleted_paths = self.pending_scanner_deleted_paths.clone();
+                    // 与 deferred 路径一样经 persist_fn 落库（缺省即 `PersistCommitStore`
+                    // 的提交），保证注入点（测试/包装）对两种模式都生效，不再绕过。
+                    //
+                    // 两条路径的语义差异（M59 S2 P2-3 明确保留）：
+                    // - **synchronous**：提交的是 `candidate`（尚未装进 runtime 的候选图），
+                    //   先落库、成功后才 install；
+                    // - **deferred**：candidate 已 install 成活图，提交的是 runtime 持有的
+                    //   那个句柄（见 `persist_pending`）。
+                    // 两者共用 `PersistFn`，但操作对象不同——合并成「永远提交候选图」会让
+                    // deferred 路径在下一轮丢失活图上的累积改动。
+                    //
+                    // 失败恢复（复核 P0-1 返修）：**不再把失败轮里未经确认落盘的候选图
+                    // install 成活图**。早先的写法是「persist 失败 → 把 candidate 装回去」，
+                    // 那个判据是「不做会卡死在 `Closed`」，但装回去等于宣称「活图就是这份
+                    // 候选态」，而 durable 里可能只写进去一半（grafeo 逐条直写，没有事务）。
+                    // 现在改成：关掉候选句柄、让 `GraphLockReleaseGuard` 从**磁盘**重开读侧
+                    // 句柄——活图因此与 durable 真实内容一致，失败轮同时**不推进
+                    // checkpoint**，下一轮同一批事件重新投递把差补齐。这与 `prepare` /
+                    // `prepare_replacement` 失败的恢复路径是同一条。
+                    let report = match (self.persist_fn)(candidate.commit_store_mut(), &commit) {
+                        Ok(report) => report,
+                        Err(error) => {
+                            drop(candidate);
+                            return Err(error).context("persist graph and checkpoint commit");
+                        }
+                    };
                     timing.commit_ms = stage.elapsed().as_millis();
                     persisted = true;
                     persist_report = Some(report);
-                    // M59-2 B：pending 已落库，登记本轮（含此前 deferred 轮累积的）
-                    // 成功解析文件为「已索引」。
+                    stage = Instant::now();
+                    // 同步路径在窗口内就把候选图装回 runtime，guard 的 `Drop` 因此
+                    // 无事可做（发现挂的是候选图而不是占位句柄）。
+                    runtime_cell
+                        .borrow_mut()
+                        .install_replacement(candidate, replacement);
+                    timing.swap_ms = stage.elapsed().as_millis();
+                    self.clear_pending_state();
+                    // M59-2 B：durable 已落库，此刻才把本轮成功解析的文件记为「已索引」。
+                    // 顺序不能提前到 persist 之前：那样 manifest 会声称一个只存在于内存
+                    // 候选图里的内容已入图，失败/重启后该文件永久不再重试。
+                    //
+                    // 放在 install/clear 之后：manifest 是「已索引到哪」的缓存，durable 图
+                    // 才是事实来源。写 manifest 失败时本进程的 runtime 与 durable 必须已经
+                    // 一致，否则会把一次**已经成功**的提交留在半途（旧图配新 checkpoint）。
                     self.commit_indexed_hashes()?;
+                    // M58.3 PR2：durable 已含本轮诊断，刷新 live 缓存使 status/query 立即反映
+                    self.refresh_live_scanner_diagnostics();
                 } else {
-                    pending_dirty_total = self.pending_dirty_node_ids.len();
+                    let mut stage = Instant::now();
+                    runtime_cell
+                        .borrow_mut()
+                        .install_replacement(candidate, replacement);
+                    timing.swap_ms = stage.elapsed().as_millis();
+                    // M59-2 B：deferred 失败轮的 pending 水位必须与 commit.checkpoint
+                    // 停在同一提交边界上——bootstrap 轮失败 ⇒ None（下一轮重新
+                    // bootstrap 重投同一批事件），既有 checkpoint ⇒ 旧值（同一批事件
+                    // 按水位重投）。把失败轮的水位挂进 pending 会让下一轮从失败水位
+                    // poll，事件被永久消费，重试只能等未来新事件偶然触发。
+                    let pending_watermark = if prepare_failed {
+                        commit.checkpoint.clone()
+                    } else {
+                        Some(next_checkpoint.clone())
+                    };
+                    self.merge_pending_state(
+                        pending_watermark,
+                        prepared.dirty_node_ids,
+                        prepared.deleted_node_ids,
+                        commit,
+                        prepared.scanner_entries,
+                        prepared.scanner_deleted_paths,
+                    );
+                    // M58.3 PR2：durable 尚未写入本轮诊断，但 live 缓存必须立即反映——
+                    // 以「durable entries + pending overlay」口径刷新
+                    self.refresh_live_scanner_diagnostics();
+                    if self.should_persist_pending() {
+                        stage = Instant::now();
+                        // deferred 提交写的是**运行时活图**（候选图已在上面 install），
+                        // 因此这里必须借 `runtime_cell`——`self.runtime` 此刻还是占位句柄。
+                        // 失败轮同样不推进 pending 水位（见 `persist_pending` 的文档）；
+                        // guard 的 `Drop` 会从磁盘重开读侧句柄，让活图与 durable 一致。
+                        let report = self
+                            .persist_pending(&runtime_cell)
+                            .context("persist deferred graph and checkpoint")?;
+                        timing.commit_ms = stage.elapsed().as_millis();
+                        persisted = true;
+                        persist_report = Some(report);
+                        // M59-2 B：pending 已落库，登记本轮（含此前 deferred 轮累积的）
+                        // 成功解析文件为「已索引」。
+                        self.commit_indexed_hashes()?;
+                    } else {
+                        pending_dirty_total = self.pending_dirty_node_ids.len();
+                    }
                 }
-            }
 
-            Ok(WindowOutput {
-                invalidated_pages,
-                rewarm_targets,
-                prepare_failures,
-                reported_checkpoint,
-                page_dep_index_coverage,
-                persist_report,
-                persisted,
-                pending_dirty_total,
-            })
+                Ok(WindowOutput {
+                    invalidated_pages,
+                    rewarm_targets,
+                    prepare_failures,
+                    reported_checkpoint,
+                    page_dep_index_coverage,
+                    persist_report,
+                    persisted,
+                    pending_dirty_total,
+                })
             })(&mut timing);
 
         // 窗口关闭：先让 guard 的 `Drop` 把句柄装回来（正常路径上它是 no-op，
