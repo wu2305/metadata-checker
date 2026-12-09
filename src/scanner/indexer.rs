@@ -212,8 +212,34 @@ fn ledger_from_parsed_content(
     Ok(ledger)
 }
 
+/// ownership 扫描的账本增量应用：更新账本 → 全量重建图 → 回写账本。
+///
+/// M59 S2 P2-2：入参从 `&mut GraphDB` 收成扫描后端的 trait 对象，redb 与
+/// grafeo 走同一份代码。之前这是 `GraphDB` 具体 API，`.grafeo` 上的 ownership
+/// 扫描只能在入口 bail 掉（`GRAPH_BACKEND_UNSUPPORTED`）。
+///
+/// 图与账本共用扫描后端的**同一次借用**（`IndexScanStore` 上同时有
+/// `GraphStore` 与 `OwnershipStore`）：重建要清空整图再由账本派生，账本回写
+/// 必须落在同一个句柄上。把它拆成两个 `&mut dyn` 参数在 Rust 里就是二次可变
+/// 借用，直接编译不过；而把账本拆成独立参数又会让「重建用的图」和「回写到的
+/// 句柄」有分叉的可能。用一次借用，中间态最小。
+///
+/// 账本重建**永远是全量**语义：`rebuild_graph_from_ledgers` 先清空整张图，
+/// 再由全部账本重新派生。因此本路径必须保证「清空后的图里没有账本之外的
+/// 事实」——`scan_store_body` 的 ownership 分支据此跳过 legacy 幽灵占位清理
+/// 与孤儿参数清理（见那里的注释）。
+///
+/// 无事务边界（grafeo）：`edge + storage` 特性集下没有 `begin_transaction`，
+/// 清图与重建之间崩溃会留下「图空/半新」而账本未动。
+///
+/// 这里**没有**自动收敛保证，边界要写清楚：`file_states` 是在重建之后才随
+/// `persist_index` 落盘的。若清图/重建中途失败、或 `persist_index` 失败，
+/// 而源文件自上次成功扫描以来没有再变，下一轮 `diff_file_states` 会对全部
+/// 文件走 no-op 出口（既不进重建分支、也不重算账本），因此**不会**自动重建；
+/// 只有源文件再次变脏、或走强制重建，图与账本才会收敛。彻底的崩溃恢复与按
+/// `origin_file` 的孤儿 GC 不在本包范围（P2-4）。
 fn apply_ownership_changes(
-    graph: &mut GraphDB,
+    store: &mut dyn IndexScanStore,
     ledgers: &mut BTreeMap<String, FileContributionLedger>,
     updates: &[ParsedGraphUpdate],
     deleted: &[DeletedFile],
@@ -231,8 +257,13 @@ fn apply_ownership_changes(
     for (logical_path, _) in deleted {
         ledgers.remove(logical_path);
     }
-    let conflicts = crate::ownership::rebuild_graph_from_ledgers(graph, ledgers)?;
-    graph.replace_ownership_ledgers(ledgers.clone())?;
+    let conflicts = crate::ownership::rebuild_graph_from_ledgers(store, ledgers)?;
+    // 账本回写必须在图重建之后：重建失败时账本保持旧值，不会出现「账本新、
+    // 图旧」。但**不要**把这里读成「下一轮会自动修好」：见函数文档的无事务边界
+    // 一节——源文件不再变脏时下一轮是 no-op，图可能一直停在半新状态，直到
+    // 源文件再次变脏或强制重建。redb 有事务、grafeo 没有，这条差异本包不动；
+    // 崩溃恢复与补偿留给 P2-4。
+    store.replace_ownership_ledgers(ledgers.clone())?;
     let node_ids = updates
         .iter()
         .map(|update| {
@@ -744,12 +775,16 @@ fn collect_incident_edges(
 
 /// 扫描编排所需的图 + 索引侧状态能力（M59-3 C2）。
 ///
-/// 非 ownership 扫描路径只依赖这组接口：图读写契约、`IndexStateStore`
-/// 提交、per-file scanner 诊断读写、本轮待定节点账（dirty/removed）。
-/// `GraphDB`（redb）与 `GrafeoGraphStore` 各自实现，共享同一条编排代码；
-/// ownership 应用层仍是 `GraphDB` 具体 API（M59-2 未交付完成），由调用方
-/// 在需要时把 `ScanBackend` 匹配回具体类型。
-pub(crate) trait IndexScanStore: GraphReadStore + GraphWriteStore + IndexStateStore {
+/// 图读写契约、`IndexStateStore` 提交、per-file scanner 诊断读写、本轮
+/// 待定节点账（dirty/removed）。`GraphDB`（redb）与 `GrafeoGraphStore` 各自
+/// 实现，共享同一条编排代码。
+///
+/// M59 S2 P2-2 起 ownership 扫描也走这两个实现：账本读写由
+/// [`crate::graph_store::OwnershipStore`] 承担（图侧借用上直接调用），
+/// 本 trait 不再需要回退具体类型。
+pub trait IndexScanStore:
+    GraphReadStore + GraphWriteStore + IndexStateStore + crate::graph_store::GraphStoreWithOwnership
+{
     /// 全库 per-file scanner 诊断计数 entry
     /// （`logical_path → FileScanDiagnostics` JSON bytes）
     fn load_scanner_diagnostic_entries(&self) -> GraphStoreResult<Vec<(String, Vec<u8>)>>;
@@ -768,9 +803,11 @@ pub(crate) trait IndexScanStore: GraphReadStore + GraphWriteStore + IndexStateSt
 
 /// 扫描打开的图后端：默认 redb；`.grafeo` 扩展名显式选择 Grafeo。
 ///
-/// 枚举而不是裸 `&mut dyn IndexScanStore`：ownership 应用层仍是 `GraphDB`
-/// 具体 API，需要时回退具体类型；非 ownership 路径统一走 `store()` 的
-/// trait 对象。
+/// 枚举而不是裸 `&mut dyn IndexScanStore`：一个后端要同时满足
+/// 「图读写 + 索引状态提交 + 账本读写」三组契约，而 trait 对象上做不出
+/// `self -> (graph, ledger)` 的二次拆分（ownership 重建要在**同一个**句柄
+/// 上先清图再回写账本）。枚举把「同一个句柄」这件事留在类型里，两次借用
+/// 各自分给不同的 trait 对象。
 enum ScanBackend {
     Redb(GraphDB),
     #[cfg(feature = "grafeo-store")]
@@ -1260,17 +1297,37 @@ impl ProjectIndexer {
     ) -> Result<crate::scanner::IndexReportWithDiagnostics> {
         // M59-3 C2：`.grafeo` 扩展名显式选择 Grafeo 直写后端。
         if crate::graph_store::is_grafeo_db_path(db_path) {
-            // ownership 应用层是 GraphDB 具体 API（M59-2 未完成）；project_binding
-            // 只服务于 ownership 语义，grafeo 侧没有对应物——静默忽略 binding 会
-            // 产生一个「看着像带项目绑定、实际没有」的库，fail-closed 更诚实。
-            anyhow::ensure!(
-                !ownership_enabled && project_binding.is_none(),
-                "GRAPH_BACKEND_UNSUPPORTED: grafeo 后端尚未接线 ownership 扫描（M59-2 未完成）"
-            );
             #[cfg(feature = "grafeo-store")]
             {
-                let store = crate::graph_grafeo::GrafeoGraphStore::open(db_path)
-                    .map_err(|err| anyhow!("打开 grafeo 图库失败：{err}"))?;
+                // M59 S2 P2-2：ownership 扫描已接线。入口按 (绑定, ownership)
+                // 分两路，**不是**三路：
+                // - 带绑定：无论是否启用 ownership 都走 `open_with_ownership`
+                //   ——它是唯一会校验 marker 与绑定、并给句柄装上账本的入口；
+                // - 无绑定 + 未启用 ownership：走未绑定 `open`，其未绑定拒载闸
+                //   会挡住已绑定库，普通扫描进不来别人的项目库；
+                // - 无绑定 + 启用 ownership：拒绝（见下，账本无从校验归属）。
+                // `(Some(binding), false)` 是与 redb 侧的**已知差异**：redb 那条
+                // 组合按字面走「有绑定但不启用账本」，而 grafeo 只有
+                // `open_with_ownership` 会校验绑定，走未绑定 `open` 会被自己的
+                // 拒载闸挡下。这条组合在 grafeo 上显式拒绝：允许它会写出一个
+                // 「4 个 marker 齐备却不带账本」的库，打开方式与库语义直接错配。
+                let store = match (project_binding, ownership_enabled) {
+                    (Some(binding), true) => {
+                        crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(db_path, binding)
+                            .map_err(|err| anyhow!("打开 grafeo ownership 图库失败：{err}"))?
+                    }
+                    (Some(_binding), false) => anyhow::bail!(
+                        "GRAPH_BACKEND_UNSUPPORTED: grafeo 不支持仅绑定不启用账本的扫描入口"
+                    ),
+                    (None, false) => crate::graph_grafeo::GrafeoGraphStore::open(db_path)
+                        .map_err(|err| anyhow!("打开 grafeo 图库失败：{err}"))?,
+                    // 与 redb 侧同一道拦：ownership 语义必须有绑定，否则账本
+                    // 无从校验「这是谁的项目」，静默降级成普通扫描会写出一个
+                    // 看着像项目的库。
+                    (None, true) => anyhow::bail!(
+                        "GRAPH_PROJECT_BINDING_REQUIRED: ownership scanning requires a project binding"
+                    ),
+                };
                 return Self::scan_store_body(
                     ScanBackend::Grafeo(store),
                     project_dir,
@@ -1295,9 +1352,19 @@ impl ProjectIndexer {
 
     /// 共享扫描编排体：diff → 解析 → apply → commit → 诊断聚合。
     ///
-    /// 非 ownership 路径在 `&mut dyn IndexScanStore` 上运行，redb / grafeo
-    /// 两个后端走同一份代码；ownership 应用仍是 `GraphDB` 具体 API，在
-    /// `ScanBackend::Redb` 分支上保留。
+    /// 两个后端、两条 apply 语义都在这里，没有「后端分支 + 语义分支」的交叉
+    /// 组合：ownership 路径（账本全量重建）与非 ownership 路径（按脏文件增量
+    /// 删除/重写）各自成块，块内只依赖 trait 对象。
+    ///
+    /// ownership 路径的两个不变式（与 redb 时代一致）：
+    /// 1. **全量由账本重建**（`delta = None`）：`rebuild_graph_from_ledgers`
+    ///    先清空整图再重新派生，所以不需要（也不能）携带 M56 增量快照。
+    /// 2. **跳过 `legacy_ghost_stubs` 与 `orphan_param_ids`**：这两者是「旧语义
+    ///    版本留下的占位、以及页面删除后没有主人的 link 参数」的补清逻辑，
+    ///    判据都建立在「当前图里残留了什么」之上。账本路径的图每轮都被整张
+    ///    扔掉重来，残留根本留不下来；反过来，在这条路径上跑它们会把账本刚
+    ///    派生出的合法节点当成幽灵删掉（它们看起来同样是「有边但文件不在」），
+    ///    立刻与下一轮重建互相打架。
     fn scan_store_body(
         mut backend: ScanBackend,
         project_dir: &Path,
@@ -1372,25 +1439,47 @@ impl ProjectIndexer {
                 scanner_entries.push(parse_failure_diagnostic_entry(failure)?);
             }
             let mut ownership_conflicts: Vec<crate::ownership::OwnershipConflict> = Vec::new();
-            let (parsed_nodes, removed_edge_keys, dirty_edges) = match &mut backend {
-                // ownership 应用层是 GraphDB 具体 API（M59-2 未完成）；
-                // grafeo+ownership 已在入口 bail。
-                ScanBackend::Redb(graph) if ownership_enabled => {
-                    let mut ledgers = graph.ownership_ledgers().cloned().unwrap_or_default();
-                    let (parsed_nodes, conflicts) = apply_ownership_changes(
-                        graph,
-                        &mut ledgers,
-                        &updates,
-                        &plan.deleted,
-                        &catalog,
-                    )?;
-                    ownership_conflicts = conflicts;
-                    for (logical_path, _) in &plan.deleted {
-                        new_states.remove(logical_path);
-                    }
-                    (parsed_nodes, Vec::new(), Vec::new())
+            // ownership 分支先于非 ownership 分支独立成块，因为它与后者的重建
+            // 语义不同：账本路径是「清空整图 → 由全部账本重新派生」，非账本路径
+            // 是「按脏文件增量删除 + 重写」。两条路径都在同一个后端句柄上跑，
+            // redb / grafeo 共用这里的分支（M59 S2 P2-2 之前只能走 redb）。
+            let ownership_applied = if ownership_enabled {
+                // 账本的读与写共用扫描后端这一次借用：重建要在同一个句柄上
+                // 「先清图、再回写账本」，拆成两个 trait 对象会变成二次可变借用。
+                let store = backend.store();
+                // `ownership_enabled == true` 时账本是**必需**的：拿到 `None`
+                // 说明句柄的 ownership 状态与调用方判断不一致（句柄被降级、
+                // 或换成了不带账本的后端）。此时若按 `unwrap_or_default()`
+                // 当成空账本往下走，本轮的「全量重建」会拿一份空账本把整张图
+                // 派生为空——静默清库。宁可显式报错。
+                let mut ledgers = store
+                    .ownership_ledgers()
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership 扫描要求句柄持有来源账本，但当前后端未启用 ownership"
+                        )
+                    })?
+                    .clone();
+                let (parsed_nodes, conflicts) = apply_ownership_changes(
+                    store,
+                    &mut ledgers,
+                    &updates,
+                    &plan.deleted,
+                    &catalog,
+                )?;
+                ownership_conflicts = conflicts;
+                for (logical_path, _) in &plan.deleted {
+                    new_states.remove(logical_path);
                 }
-                backend => {
+                // 账本已整体重建：本轮没有 M56 delta（边上没有增量快照可言），
+                // 也不需要 legacy 幽灵占位 / 孤儿参数的补清——见下方注释。
+                Some((parsed_nodes, Vec::new(), Vec::new()))
+            } else {
+                None
+            };
+            let (parsed_nodes, removed_edge_keys, dirty_edges) = match ownership_applied {
+                Some(outcome) => outcome,
+                None => {
                     let store = backend.store();
                     // M56：apply 前收集被删节点的 incident edge keys
                     //（persist 只消费 delta；grafeo 等不消费 delta 的后端直接跳过）
@@ -1532,15 +1621,21 @@ impl ProjectIndexer {
                 .load_scanner_diagnostic_entries()
                 .map_err(|err| anyhow!("{err}"))?,
         )?;
-        // no-op 轮也要如实报告当前账本状态中仍然存在的来源冲突
+        // no-op 轮也要如实报告当前账本状态中仍然存在的来源冲突。
+        // 冲突是**持久状态**（随账本落库），不会因为这一轮没有文件变化而消失；
+        // 只报「本轮重建产出的冲突」会让重启后的第一轮 no-op 扫描把冲突丢掉。
+        // M59 S2 P2-2：`ownership_ledgers()` 在两个后端上同名同义，这里只读借用
+        // 一次——`ledger_definition_conflicts` 只算不写，整表 `cloned()` 是纯浪费。
         if ownership_enabled {
-            // grafeo+ownership 已在入口 bail，这里必然落在 redb 分支。
-            if let ScanBackend::Redb(graph) = &mut backend {
-                let ledgers = graph.ownership_ledgers().cloned().unwrap_or_default();
-                diagnostics.extend(ownership_conflict_diagnostics(
-                    &crate::ownership::ledger_definition_conflicts(&ledgers),
-                ));
-            }
+            let store = backend.store();
+            let ledgers = store.ownership_ledgers().ok_or_else(|| {
+                anyhow!(
+                    "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership 扫描要求句柄持有来源账本，但当前后端未启用 ownership"
+                )
+            })?;
+            diagnostics.extend(ownership_conflict_diagnostics(
+                &crate::ownership::ledger_definition_conflicts(ledgers),
+            ));
         }
         Ok(crate::scanner::IndexReportWithDiagnostics {
             report: IndexReport {
@@ -1586,6 +1681,15 @@ impl ProjectIndexer {
         // M59-3 C2：diff-refresh 候选 prepare 还没接线 grafeo（PreparedIndexUpdate
         // 内嵌 GraphDB 候选图，属 diff-refresh 通路范围，不是 C2）。
         // 显式拒绝比让 redb 打开一个 grafeo 文件报格式错更清楚。
+        //
+        // M59 S2 P2-2 **刻意保留**这道拦截：本包只打通 `scan_for_project` 的
+        // ownership 扫描路径。prepare 返回的 `PreparedIndexUpdate` 里嵌的是
+        // redb 的 `GraphDB`，diff-refresh 编排器随后还要在它身上做 checkpoint
+        // 合并与 `persist`；把 grafeo 硬塞进去只能靠「先把账本读出来、再在
+        // redb 候选图上重建」这类假接线，产出一份不属于任何后端的候选图。
+        // 真正的候选 prepare 接线（含 checkpoint 语义）是 P2-3 的范围，
+        // 在此之前继续 fail-closed，`prepare_on_grafeo_path_fails_closed`
+        // 必须保持通过。
         if crate::graph_store::is_grafeo_db_path(db_path) {
             anyhow::bail!(
                 "GRAPH_BACKEND_UNSUPPORTED: 候选 prepare（diff-refresh）尚未支持 grafeo 后端"
@@ -1654,9 +1758,21 @@ impl ProjectIndexer {
         }
         let mut prepare_conflicts: Vec<crate::ownership::OwnershipConflict> = Vec::new();
         let (parsed_nodes, removed_edge_keys, dirty_edges) = if ownership_enabled {
-            let mut ledgers = graph.ownership_ledgers().cloned().unwrap_or_default();
+            // 与 `scan_store_body` 同一道判据：ownership 开启而没有账本是状态
+            // 异常，按空账本往下走会把候选图重建为空（见那边的注释）。
+            let mut ledgers = graph
+                .ownership_ledgers()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership 扫描要求句柄持有来源账本，但当前后端未启用 ownership"
+                    )
+                })?
+                .clone();
             // M59-2：来源冲突随候选更新透出（不再丢弃）——调用方（diff-refresh
             // 编排器）据此把冲突写进诊断与 runtime 状态，使冲突在查询侧可见。
+            // prepare 分支同样走账本契约（`OwnershipStore`），只是候选图是
+            // 内存里的 `GraphDB`：`prepare_internal` 在入口已拦截 `.grafeo`，
+            // 所以这里的后端恒为 redb。
             let (parsed_nodes, conflicts) = apply_ownership_changes(
                 &mut graph,
                 &mut ledgers,

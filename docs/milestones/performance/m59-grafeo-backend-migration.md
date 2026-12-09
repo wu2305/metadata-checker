@@ -1097,3 +1097,110 @@ grafeo 特性集保持 `["edge", "storage"]` 不变**。用户给的是「开 `l
   模型可见的工具列表，需单独决定。
 - 仅 `.grafeo` 图库；`.grafeo` 上 `reload()` 仍显式拒绝（C3 边界不变）。
 - 形态闸对「变量/属性/字面量里含 `load` 一词」的合法查询会误拒（有意取舍，见上）。
+
+## 2026-10-01 阶段 S2 P2-2：Grafeo ownership 扫描路径接线
+
+前序：P2-1 落盘层（PR #57，`1c5fa6b`）已把
+项目绑定 marker 与来源账本写进 `.grafeo`，但扫描编排侧仍是 `GraphDB` 具体 API，
+`.grafeo` + ownership 的扫描入口一律 `GRAPH_BACKEND_UNSUPPORTED`。本包把这条链打通。
+
+### 做了什么
+
+- **`src/graph_store.rs`**：新增最小账本契约 `OwnershipStore`（`ownership_ledgers` /
+  `replace_ownership_ledgers`），以及 `GraphStoreWithOwnership` 组合契约。
+  后者不是装饰：ownership 重建要在**同一个句柄**上先清图、再由账本派生、最后回写账本，
+  而 Rust 的 trait object 一次只能命名一个非 auto trait（`dyn GraphStore + OwnershipStore`
+  编译不过），必须合成为一条契约。做成 supertrait 而不是把方法搬进 `GraphStore`：
+  `memory_graph_store` 这类没有项目绑定的后端不该被塞一组假实现——它补上的是
+  「内存账本恒存在、只校验 key 与 `origin_file` 一致」的真实语义，因为
+  `rebuild_graph_from_ledgers` 的单元测试就要在内存图上跑重建。
+- **`graph_redb` / `graph_grafeo` / `memory_graph_store`**：各自实现 `OwnershipStore`。
+  redb 侧薄包装已有的 `GraphDB::ownership_ledgers`（anyhow → `GraphStoreError`）；
+  grafeo 侧直接转发已有的落盘层 API；内存侧新增一张 `BTreeMap` 账本。
+- **`scanner/indexer.rs`**：
+  - `apply_ownership_changes` 从 `&mut GraphDB` 收成 `&mut dyn IndexScanStore`
+    （该 trait 现在以 `GraphStoreWithOwnership` 为 supertrait），redb / grafeo 共用；
+  - `scan_store_body` 的 ownership 分支独立成块（不再 `match` 里带 `ScanBackend::Redb`
+    守卫），no-op 轮的冲突重算改走同一契约；
+  - `scan_with_diagnostics_internal` 删除 grafeo + ownership 的入口 bail，改为与 redb
+    同口径分流：带绑定走 `open_with_ownership`，无绑定走 `open`（其未绑定拒载闸挡住
+    已绑定库），`(None, true)` 仍报 `GRAPH_PROJECT_BINDING_REQUIRED`。
+- **`ownership.rs`**：`rebuild_graph_from_ledgers` 的入参从 `&mut dyn GraphStore` 不变，
+  但调用方不再需要具体类型——参数类型收窄的诉求由 `IndexScanStore` 的 supertrait 承担。
+
+### 守住的不变量
+
+1. **全量由账本重建**：ownership 路径 `delta = None`，`rebuild_graph_from_ledgers`
+   先清空整图再派生，因此不携带 M56 增量快照。
+2. **跳过 `legacy_ghost_stubs` 与 `orphan_param_ids`**：这两者的判据是「当前图里残留了
+   什么」，而账本路径每轮都把图整张扔掉重来；在它上面跑会把账本刚派生出的合法节点
+   （同样是「有边但文件不在」）当幽灵删掉，与下一轮重建互相打架。
+3. **P2-1 闸门不动**：错绑定 → `GRAPH_PROJECT_BINDING_MISMATCH`，未绑定 → 
+   `GRAPH_PROJECT_BINDING_REQUIRED`，都在打开入口拒载。
+4. **`prepare_internal` 对 `.grafeo` 继续 fail-closed**（P2-3 范围）。`PreparedIndexUpdate`
+   内嵌 redb 的 `GraphDB`，diff-refresh 编排器还要在它身上做 checkpoint 合并与 persist；
+   硬塞 grafeo 只能靠假接线产出一份不属于任何后端的候选图。
+
+### 无事务的已知边界（不在本包修）
+
+grafeo 在 `edge + storage` 特性集下没有事务。ownership 路径的重建是「先清空 / 再写」
+多步序列，中途崩溃会留下「图空或半新、账本仍是旧值」的窗口。
+
+**这里没有自动收敛的保证，不要读成「下一轮会自己修好」**：`file_states` 在重建完成
+之后才随 `persist_index` 落盘。若清图 / 重建中途失败，或 `persist_index` 自身失败，而源
+文件自上次成功扫描以来没有再变，下一轮 `diff_file_states` 会对全部文件走 **no-op 出口**，
+既不会进重建分支、也不会重算账本——图就可能一直停在半新状态。只有**源文件再次变脏**，
+或走**强制重建**，图与账本才会收敛。
+
+**按 `origin_file` 的孤儿 GC、崩溃恢复与事务补偿留给 P2-4**；本包只在
+`apply_ownership_changes` 与 `scan_store_body` 的注释里如实标注，不在代码里假装有原子性，
+也不在 `scan_store_body` 里加恢复判据或强制重建触发条件。
+
+### 行为变更（显式记录）
+
+`tests/m59_c2_grafeo_import_tests::ownership_scan_on_grafeo_path_fails_closed` 反转成
+`ownership_scan_on_grafeo_path_runs_and_persists_ledgers`：由「必须报
+`GRAPH_BACKEND_UNSUPPORTED`」改为验证扫描真的生效（账本落盘、节点带 `origin_file`、
+关闭重开 no-op、错绑定/未绑定仍被拒）。原用例不是被删除，判据从「拒绝」换成了
+「拒绝之外的那部分必须为真」。
+
+### 验证（workspace `cnb-nv9-1k9cedmhp`）
+
+- `cargo fmt --check` 通过。
+- 新增 `tests/m59_p2_2_grafeo_ownership_scan_tests.rs` **7/7**：全量首扫、no-op 重复扫描、
+  单文件修改/新增/删除、跨页同名局部模型（`model:<page>|<local>`）+ 共享物理表、
+  来源冲突（两后端都报且 no-op 轮仍报）、灰度后绑定闸仍拒载、`prepare` 仍 fail-closed。
+  每条用例都同时跑 redb 与 grafeo，比对**节点集合 / 边集合 / 账本记录 / 诊断码集合**，
+  且 `origin_file` 参与比对——漏掉它等于只验了「节点数量对得上」。
+- 指定套件全绿：`m59_c2_grafeo_import_tests` 9、`m59_ownership_schema_tests` 9、
+  `m59_p2_grafeo_ownership_tests` 16、`m59_p2_2_grafeo_ownership_scan_tests` 7、
+  `m59_b1_graph_store_contract_tests` 45、`m59_b5_full_vs_incremental_diff_tests` 10、
+  `m59_2_identity_and_refresh_tests` 7、`m59_2_target_resolution_tests` 12。
+- 影响面：`--lib` 213/213；`scanner_tests` 24、`m39_graph_store_equivalence_tests` 2、
+  `m39_graph_store_schema_parity_tests` 12、`graph_schema_tests` 12、
+  `graph_write_validation_tests` 29、`m59_c1_grafeo_store_tests` 9、
+  `m59_c3_grafeo_query_tests` 7、`m59_c4_grafeo_gql_tests` 22、
+  `m58_3_pr1_refix_scanner_persistence_tests` 6、`m54_diff_refresh_prepare_tests` 4，全绿。
+- `cargo check --no-default-features --features browser-wasm --target wasm32-unknown-unknown`
+  通过；warning 数与基线（`1c5fa6b`）同为 11，无新增。
+
+### 实测体积（`cargo build --release`，同工具链、同 workspace）
+
+| 提交 | 字节 | 相对 P2-1 |
+|---|---|---|
+| `1c5fa6b`（P2-1） | 8,305,664 | 基线 |
+| 本包 | 8,311,760 | **+6,096 B（+0.07%）** |
+
+零新增依赖、`Cargo.lock` 不变；增量是账本契约的分派代码。
+
+### 边界
+
+- 只接线 `scan_for_project` / ownership-enabled 扫描。diff-refresh 候选 `prepare`
+  与持久化仍是 P2-3；孤儿 GC / 事务补偿是 P2-4。
+- `runtime` 侧对 `.grafeo` + `project_binding` 仍显式拒绝（`load_with_project_dir_and_mode_for_project`
+  bail）。这正是 P2-2 只做扫描侧的直接后果：现在扫描能写出绑定库，runtime 还读不了它。
+  **这是本包完成后的真实状态，不得读作「grafeo ownership 已全链路可用」**；
+  runtime 读侧接线与 `reload` 语义一起排到后续包。
+- S2 整体仍未通过：`docs/plans/2026-09-06-m59-grafeo-implementation-plan.md` 的
+  「完整来源矩阵 / 跨页局部模型隔离」验收要求逐项 source-gold 核对，本包只证明
+  两后端一致，不代替 source gold。

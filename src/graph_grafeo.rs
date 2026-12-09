@@ -801,8 +801,21 @@ impl GrafeoGraphStore {
             })?;
 
         // 1) 新增/更新的账本记录先落盘。
-        for (origin_file, ledger) in self.ownership_ledgers.clone() {
-            self.put_ownership_ledger(&origin_file, &ledger)?;
+        //    按 key 逐个写而不是整表 `clone()` 一份再遍历：账本可能有成千上万条，
+        //    整表深拷贝纯属为绕开「遍历时可变借用 `self`」多付一份内存。先把 key
+        //    收集出来、再按 key 回查，写入语义完全相同（快照不变，`put_*` 不动
+        //    账本）。与下面第 2 步的删除段同一做法。
+        let write_keys: Vec<String> = self.ownership_ledgers.keys().cloned().collect();
+        for origin_file in write_keys {
+            let Some(ledger) = self.ownership_ledgers.get(&origin_file) else {
+                continue;
+            };
+            let key = ownership_ledger_key(&origin_file);
+            let text =
+                serde_json::to_string(ledger).map_err(|err| GraphStoreError::SerializeFailed {
+                    reason: format!("序列化来源账本 {origin_file} 失败：{err}"),
+                })?;
+            self.put_state(&key, &text)?;
         }
 
         // 2) 删除磁盘上已不再属于本快照的账本记录。判据是「当前磁盘有、快照里
@@ -1429,6 +1442,24 @@ impl IndexStateStore for GrafeoGraphStore {
             dirty,
             deleted,
         })
+    }
+}
+
+/// M59 S2 P2-2：账本契约（`graph_store::OwnershipStore`）在 grafeo 上的实现。
+///
+/// 与 `GraphDB` 的同名实现共用一套语义：未启用 ownership 的句柄读到 `None`
+/// 而不是空账本，`replace` 先校验快照再替换。差别只在承载方式——这边是
+/// `origin_file:` 前缀的 `IndexState` 节点，redb 是 `OWNERSHIP_LEDGER_TABLE`。
+impl crate::graph_store::OwnershipStore for GrafeoGraphStore {
+    fn ownership_ledgers(&self) -> Option<&BTreeMap<String, FileContributionLedger>> {
+        GrafeoGraphStore::ownership_ledgers(self)
+    }
+
+    fn replace_ownership_ledgers(
+        &mut self,
+        ledgers: BTreeMap<String, FileContributionLedger>,
+    ) -> GraphStoreResult<()> {
+        GrafeoGraphStore::replace_ownership_ledgers(self, ledgers)
     }
 }
 

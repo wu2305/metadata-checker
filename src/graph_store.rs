@@ -4,6 +4,7 @@
 //! 读写分离：GraphReadStore / GraphWriteStore / IndexStateStore。
 
 use crate::graph::{Edge, FileState, Node};
+use crate::ownership::FileContributionLedger;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -311,6 +312,49 @@ pub trait GraphWriteStore {
     /// 只读取类型，不构造整个 `Node`（Grafeo 侧要解析 meta 文本，这里不需要）。
     fn node_type_of(&self, node_id: &str) -> GraphStoreResult<Option<crate::graph::NodeType>>;
 }
+
+/// 来源账本（ownership）提交能力。
+///
+/// M59 S2 P2-2：把 ownership 扫描从 `GraphDB` 具体 API 提成后端无关契约。
+/// 之前扫描编排（`scanner::indexer`）只能对 redb 句柄做账本重建，`.grafeo`
+/// 库因此必须 fail-closed 拒绝 ownership 扫描。契约拉出来之后，两个后端各自
+/// 实现「读账本 / 写账本」，编排层只认 trait。
+///
+/// 为什么单独一个 trait 而不并进 `GraphWriteStore`：ownership 是**可选的**
+/// 提交语义——未绑定项目的普通图库（内存 store、browser 侧的等价后端）根本
+/// 没有账本，让它们为了实现 trait 而返回「不支持」会把「后端不支持」和
+/// 「这个库没启用 ownership」混成同一个信号。这里只保留真正拥有账本的后端。
+///
+/// 契约里没有 `rebuild_graph_from_ledgers`：那一步的入参是
+/// `&mut dyn GraphStore`，而枚举后端（`ScanBackend`）没法把自身降级成
+/// `&mut dyn` 再还回来。因此重建仍由编排层对 `GraphWriteStore` 调用，
+/// 本 trait 只负责账本的读写与校验。
+pub trait OwnershipStore {
+    /// 当前句柄持有的来源账本；未启用 ownership 的库返回 `None`。
+    fn ownership_ledgers(
+        &self,
+    ) -> Option<&std::collections::BTreeMap<String, FileContributionLedger>>;
+
+    /// 用完整账本快照替换当前句柄的账本（落盘发生在下一次 `persist_index`）。
+    ///
+    /// 实现必须先校验再替换：快照的项目绑定、版本、key/`origin_file` 一致性
+    /// 不合法时直接报错，不能让非法输入先进内存再在下一次提交时炸。
+    fn replace_ownership_ledgers(
+        &mut self,
+        ledgers: std::collections::BTreeMap<String, FileContributionLedger>,
+    ) -> GraphStoreResult<()>;
+}
+
+/// 「既是图，也有来源账本」的组合契约（M59 S2 P2-2）。
+///
+/// 为什么需要这个空 trait：ownership 重建要在**同一个**句柄上先清空图、
+/// 再由账本派生、最后回写账本。Rust 的 trait object 一次只能命名一个非 auto
+/// trait（`dyn GraphStore + OwnershipStore` 直接编译不过），所以必须把它们
+/// 合成一条契约。做成 supertrait 而不是把方法搬进 `GraphStore`：没有账本的
+/// 后端（`memory_graph_store`）不该被迫实现一组「永远返回不支持」的方法。
+pub trait GraphStoreWithOwnership: GraphStore + OwnershipStore {}
+
+impl<T: GraphStore + OwnershipStore + ?Sized> GraphStoreWithOwnership for T {}
 
 /// 组合读写 trait（用于需要同时读写的场景）
 pub trait GraphStore: GraphReadStore + GraphWriteStore {}

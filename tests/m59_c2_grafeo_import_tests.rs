@@ -9,8 +9,10 @@
 //! - per-file scanner 诊断 entry 必须与图一起持久化、随文件删除一起移除；
 //! - TBL 解析失败要保留旧图并留下持久化的 parse_failed 标记（B3 语义）；
 //! - grafeo 与 redb 对同一语料的导入快照必须逐节点/逐边一致（B5 口径）；
-//! - ownership / diff-refresh prepare 在 `.grafeo` 路径上必须显式拒绝
-//!   （两者都还是 `GraphDB` 具体 API，静默走错路径比报错更难查）。
+//! - ownership 扫描在 `.grafeo` 上真实生效（M59 S2 P2-2 接线，原 fail-closed
+//!   用例反转为正面验收）；
+//! - diff-refresh 候选 prepare 在 `.grafeo` 路径上仍必须显式拒绝
+//!   （`PreparedIndexUpdate` 内嵌 `GraphDB`，属 P2-3 范围）。
 
 #![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
 
@@ -385,21 +387,79 @@ fn repeat_scan_is_idempotent() {
     assert_eq!(snap1, snap2);
 }
 
+/// M59 S2 P2-2 **行为变更**：`.grafeo` 上的 ownership 扫描已接线，本用例由
+/// 「必须 fail-closed」反转为「必须真的跑通」。
+///
+/// 反转前后判据都落在同一条界线上：**账本和 binding 语义必须真实生效**，不能
+/// 只是「不报错了」。所以这里逐项验证四件事：
+/// 1. 扫描成功，且每个源文件都进了账本（`origin_file` 落到了节点上）；
+/// 2. 关闭重开、用同一绑定再扫一轮是 no-op（file states + 账本都随库复原）；
+/// 3. 换一个绑定打开被 P2-1 闸门拒载（`GRAPH_PROJECT_BINDING_MISMATCH`）；
+/// 4. 未绑定入口被拒载（`GRAPH_PROJECT_BINDING_REQUIRED`）。
+///
+/// 原 fail-closed 用例不是被删掉，而是换成了这条正面用例；行为变更在 PR 描述
+/// 里显式记录。
 #[test]
-fn ownership_scan_on_grafeo_path_fails_closed() {
+fn ownership_scan_on_grafeo_path_runs_and_persists_ledgers() {
+    use metadata_checker::graph_store::OwnershipStore;
+    use metadata_checker::ownership::ProjectBinding;
+
     let dir = unique_dir("ownership");
     let project = dir.join("proj");
     std::fs::create_dir_all(&project).expect("create project");
     seed_corpus(&project);
     let db = grafeo_path(&dir);
 
-    let binding = metadata_checker::ownership::ProjectBinding::new("proj").expect("binding");
-    let err = ProjectIndexer::scan_with_diagnostics_for_project(&project, &db, &binding)
-        .expect_err("ownership 扫描必须在 .grafeo 上失败");
-    let message = format!("{err:#}");
+    let binding = ProjectBinding::new("proj").expect("binding");
+    let first = ProjectIndexer::scan_with_diagnostics_for_project(&project, &db, &binding)
+        .expect("ownership 扫描必须在 .grafeo 上跑通");
+    assert_eq!(first.report.indexed, 3);
+    assert_eq!(first.report.dirty, 3);
+    assert!(first.node_count > 0);
+
+    // 账本必须真的落盘：三个源文件各一条，且节点带 origin_file 溯源。
+    let store = GrafeoGraphStore::open_with_ownership(&db, &binding).expect("reopen bound");
+    let ledgers = OwnershipStore::ownership_ledgers(&store).expect("ownership 库必须有账本");
+    let ledger_paths: Vec<&str> = ledgers.keys().map(String::as_str).collect();
+    assert_eq!(
+        ledger_paths,
+        vec!["app/a.spg", "app/b.spg", "db/orders.tbl"]
+    );
+    let nodes: Vec<Node> = store.iter_nodes().expect("iter nodes").collect();
     assert!(
-        message.contains("GRAPH_BACKEND_UNSUPPORTED"),
-        "期望 fail-closed 错误，实际：{message}"
+        nodes.iter().all(|node| node.origin_file.is_some()),
+        "ownership 扫描产出的节点必须带来源文件：{:?}",
+        nodes
+            .iter()
+            .filter(|node| node.origin_file.is_none())
+            .map(|node| node.id.clone())
+            .collect::<Vec<_>>()
+    );
+    let snapshot_before = snapshot(&store);
+    drop(store);
+
+    // 关闭重开 + 同一绑定：file states 与账本都复原，第二轮是 no-op。
+    let second = ProjectIndexer::scan_with_diagnostics_for_project(&project, &db, &binding)
+        .expect("no-op rescan");
+    assert_eq!(second.report.dirty, 0);
+    assert_eq!(second.report.deleted, 0);
+    let reopened = GrafeoGraphStore::open_with_ownership(&db, &binding).expect("reopen again");
+    assert_eq!(snapshot(&reopened), snapshot_before, "no-op 轮不得改动图");
+    drop(reopened);
+
+    // P2-1 闸门仍在：错绑定 / 未绑定入口都必须被拒在扫描之外。
+    let intruder = ProjectBinding::new("another-project").expect("binding");
+    let mismatch = ProjectIndexer::scan_with_diagnostics_for_project(&project, &db, &intruder)
+        .expect_err("错绑定不得打开 ownership 库");
+    assert!(
+        format!("{mismatch:#}").contains("GRAPH_PROJECT_BINDING_MISMATCH"),
+        "期望绑定不匹配，实际：{mismatch:#}"
+    );
+    let unbound = ProjectIndexer::scan_with_diagnostics(&project, &db)
+        .expect_err("未绑定入口不得打开 ownership 库");
+    assert!(
+        format!("{unbound:#}").contains("GRAPH_PROJECT_BINDING_REQUIRED"),
+        "期望未绑定拒载，实际：{unbound:#}"
     );
 }
 

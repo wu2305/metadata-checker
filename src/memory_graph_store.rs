@@ -6,9 +6,10 @@
 use crate::graph::{Edge, FileState, Node};
 use crate::graph_store::{
     GraphEdgeView, GraphNeighbors, GraphReadStore, GraphStoreResult, GraphWriteStore, IndexCommit,
-    IndexReport, IndexStateStore,
+    IndexReport, IndexStateStore, OwnershipStore,
 };
-use std::collections::{HashMap, HashSet};
+use crate::ownership::FileContributionLedger;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 内存图存储
 ///
@@ -30,6 +31,10 @@ pub struct MemoryGraphStore {
     seen_edges: HashSet<crate::graph_store::EdgeFactKey>,
     file_states: HashMap<String, FileState>,
     checkpoint: Option<crate::diff_refresh::DiffRefreshCheckpoint>,
+    /// M59 S2 P2-2：内存账本。测试替身要让 `rebuild_graph_from_ledgers` 的
+    /// 入参契约（「既会写图也会写账本」）成立，否则账本派生的重建逻辑没法在
+    /// 内存图上演一遍。
+    ownership_ledgers: BTreeMap<String, FileContributionLedger>,
 }
 
 impl MemoryGraphStore {
@@ -41,6 +46,7 @@ impl MemoryGraphStore {
             seen_edges: HashSet::new(),
             file_states: HashMap::new(),
             checkpoint: None,
+            ownership_ledgers: BTreeMap::new(),
         }
     }
 
@@ -243,5 +249,35 @@ impl IndexStateStore for MemoryGraphStore {
             dirty,
             deleted,
         })
+    }
+}
+
+/// M59 S2 P2-2：内存账本契约。
+///
+/// 内存库没有「未启用 ownership」这个状态：它由调用方直接喂账本，所以
+/// `ownership_ledgers` 恒返回 `Some`。`replace` 只做 key/`origin_file`
+/// 一致性校验——内存里没有项目绑定，「绑定是否匹配」在这里无从判断，也不该
+/// 假装能判断（真正的绑定校验在 redb / grafeo 的打开入口上）。
+impl OwnershipStore for MemoryGraphStore {
+    fn ownership_ledgers(&self) -> Option<&BTreeMap<String, FileContributionLedger>> {
+        Some(&self.ownership_ledgers)
+    }
+
+    fn replace_ownership_ledgers(
+        &mut self,
+        ledgers: BTreeMap<String, FileContributionLedger>,
+    ) -> GraphStoreResult<()> {
+        for (path, ledger) in &ledgers {
+            if path != &ledger.origin_file {
+                return Err(crate::graph_store::GraphStoreError::InvalidArgument {
+                    message: format!(
+                        "来源账本 key {path} 与 payload origin_file {} 不一致",
+                        ledger.origin_file
+                    ),
+                });
+            }
+        }
+        self.ownership_ledgers = ledgers;
+        Ok(())
     }
 }
