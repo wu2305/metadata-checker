@@ -2307,6 +2307,30 @@ impl GraphWriteStore for GraphDB {
     }
 }
 
+/// M59 S2 P2-2：`GraphDB` 以「有账本 ⟺ 以 ownership 入口打开」实现账本契约。
+///
+/// 未绑定句柄返回 `None`（而不是空账本）：空账本会被编排层当成「这个库贡献
+/// 为零」进而把整图清空，二者语义完全不同。`replace` 在未启用 ownership 的
+/// 句柄上直接报错——真正会走到那里的只有编排层串错入口。
+impl crate::graph_store::OwnershipStore for GraphDB {
+    fn ownership_ledgers(
+        &self,
+    ) -> Option<&std::collections::BTreeMap<String, FileContributionLedger>> {
+        GraphDB::ownership_ledgers(self)
+    }
+
+    fn replace_ownership_ledgers(
+        &mut self,
+        ledgers: std::collections::BTreeMap<String, FileContributionLedger>,
+    ) -> crate::graph_store::GraphStoreResult<()> {
+        GraphDB::replace_ownership_ledgers(self, ledgers).map_err(|error| {
+            crate::graph_store::GraphStoreError::InvalidArgument {
+                message: format!("来源账本替换失败：{error:#}"),
+            }
+        })
+    }
+}
+
 impl IndexStateStore for GraphDB {
     fn load_file_states(&self) -> GraphStoreResult<HashMap<String, FileState>> {
         GraphDB::load_file_states(self).map_err(|e| GraphStoreError::ReadFailed {

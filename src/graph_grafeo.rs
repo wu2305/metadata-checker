@@ -1432,6 +1432,24 @@ impl IndexStateStore for GrafeoGraphStore {
     }
 }
 
+/// M59 S2 P2-2：账本契约（`graph_store::OwnershipStore`）在 grafeo 上的实现。
+///
+/// 与 `GraphDB` 的同名实现共用一套语义：未启用 ownership 的句柄读到 `None`
+/// 而不是空账本，`replace` 先校验快照再替换。差别只在承载方式——这边是
+/// `origin_file:` 前缀的 `IndexState` 节点，redb 是 `OWNERSHIP_LEDGER_TABLE`。
+impl crate::graph_store::OwnershipStore for GrafeoGraphStore {
+    fn ownership_ledgers(&self) -> Option<&BTreeMap<String, FileContributionLedger>> {
+        GrafeoGraphStore::ownership_ledgers(self)
+    }
+
+    fn replace_ownership_ledgers(
+        &mut self,
+        ledgers: BTreeMap<String, FileContributionLedger>,
+    ) -> GraphStoreResult<()> {
+        GrafeoGraphStore::replace_ownership_ledgers(self, ledgers)
+    }
+}
+
 #[cfg(feature = "cli-local")]
 impl crate::scanner::indexer::IndexScanStore for GrafeoGraphStore {
     fn load_scanner_diagnostic_entries(&self) -> GraphStoreResult<Vec<(String, Vec<u8>)>> {
