@@ -2167,10 +2167,12 @@ impl GraphRuntime {
     /// **额外**把原因写进 `metadata_checker.graph.backend_unavailable` 字段——
     /// 只看计数的看板会把 `0/0` 读成空库，带上这条字段就不会。
     ///
-    /// 门控 `any(telemetry, cli-local)`：生产构建靠前者，回归测试（只开
-    /// `cli-local`）要能直接断言这条出口，否则「不可用不报 0/0」就成了无法
-    /// 用测试证明的口头承诺。函数体不依赖 telemetry 的任何设施。
-    #[cfg(any(feature = "telemetry", feature = "cli-local"))]
+    /// 门控与调用点一致（`telemetry`）：本函数唯一的消费者是 `query()` 里的
+    /// span 记录，而那段本身就在 `#[cfg(feature = "telemetry")]` 下。把它开成
+    /// `any(telemetry, cli-local)` 只会让只开 `cli-local` 的构建多一个
+    /// `dead_code` 警告——那正是本包要清掉的东西。`status()` 不经过这里：
+    /// 它自己把不可用原因写进 `last_reload_error`，那条出口与 telemetry 无关。
+    #[cfg(feature = "telemetry")]
     fn telemetry_graph_sizes(&self) -> (usize, usize, Option<String>) {
         match (
             crate::graph_store::GraphReadStore::node_count(&self.graph),
