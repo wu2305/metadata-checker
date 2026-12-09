@@ -1282,8 +1282,28 @@ grafeo 后端先把读侧句柄 `close()` 掉，本轮从 `prepare` 到 `install
 runtime 的图处于 `Closed`。**窗口内不得读 runtime 图**，代码顺序保证只在 install 之后读
 （第 5 步只用 `prepared.graph` 与 read model；第 6/7 步的全部读都在 install 之后）。
 
-同步 `persist` 失败时**必须把候选图装回去**（`install_replacement` 后再返回 Err），否则
-runtime 会永久停在 `Closed`，下一轮所有读路径都报 `GRAPH_BACKEND_CLOSED`。
+同步 `persist` 失败时**必须把 runtime 的句柄装回来**，否则它会永久停在 `Closed`，
+下一轮所有读路径都报 `GRAPH_BACKEND_CLOSED`。
+
+**怎么装回来（复核 P0-1/P1-1 后的定稿口径）**：不从内存里「装回候选图」，而是关掉
+候选句柄后**从磁盘重开读侧句柄**，所有失败出口（`prepare` / `prepare_replacement` /
+同步 `persist` / deferred `persist`）走同一条恢复路径。理由是 grafeo 逐条直写、没有
+事务：失败轮里候选文件可能只写进一半，把这份未确认的内存态 install 成活图，等于
+宣称「活图 == durable」，而这恰恰是不成立的。重开读回的是 durable 的真实内容，配合
+「失败轮不推进 checkpoint」，下一轮同一批事件重投把差补齐。
+
+实现上这是 `GraphLockReleaseGuard` 的 `Drop`（编排器里 RAII 兜住整个窗口），不是
+逐处手写恢复——手写漏一处就是永久卡死。
+
+### 无事务边界的收敛口径（不得不说清的一条）
+
+`persist_index` 里 checkpoint 的写入排在 `sync_ownership_records` **之前**。若在
+checkpoint 之后、账本同步之前失败，而源文件自那次提交以来没有再变脏，下一轮
+`diff_file_states` 会对全部文件走 no-op 出口——既不进重建分支、也不重算账本，
+因此**不会**自动收敛。只有源文件再次变脏、或走强制重建，图与账本才会一致。
+彻底的崩溃恢复与按 `origin_file` 的孤儿 GC 留给 P2-4。同一口径写在
+`src/scanner/indexer.rs`（`apply_ownership_changes`）、`src/graph_store.rs`
+（`IndexedGraph::persist_commit`）与 `src/graph_grafeo.rs`（`persist_index`）的注释里。
 
 ### 行为变更（显式记录）
 

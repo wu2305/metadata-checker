@@ -32,7 +32,8 @@ pub use fixture_source::FixtureMetaFilesChangeSource;
 pub use mirror::{MirrorApplyReport, apply_changeset_to_mirror};
 #[cfg(feature = "cli-local")]
 pub use orchestrator::{
-    DiffRefreshOrchestrator, DiffRefreshReport, DiffRefreshTiming, LongLivedPersistPolicy,
+    DIFF_REFRESH_REPORT_SCHEMA_VERSION, DiffRefreshOrchestrator, DiffRefreshReport,
+    DiffRefreshTiming, LongLivedPersistPolicy,
 };
 #[cfg(feature = "cli-local")]
 pub use source::MetaFilesChangeSource;

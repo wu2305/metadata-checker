@@ -62,6 +62,14 @@ pub const CODE_GRAPH_OWNERSHIP_CONFLICT: &str = "GRAPH_OWNERSHIP_CONFLICT";
 /// （`answer_impact = none`）；受影响的是**下一次打开**：未 checkpoint 的 WAL
 /// 与残留锁都可能让后续句柄开不出来。
 pub const CODE_GRAPH_BACKEND_CLOSE_FAILED: &str = "GRAPH_BACKEND_CLOSE_FAILED";
+/// M59 S2 P2-3 复核（P0-1）：diff-refresh 的句柄释放窗口结束后，runtime 没能
+/// 把读侧句柄装回来（候选安装失败 + 从磁盘重开也失败）。
+///
+/// 这是**持续不可用**：此后每一次查询都只会拿到 `GRAPH_BACKEND_CLOSED`，直到
+/// 进程重启。因此它是 Warning 而非 Info，但**不是**答案错误——runtime 响亮报错，
+/// 不会把「读不到」伪装成「库是空的」。`answer_impact = none` 的理由正是这一点：
+/// 拿不到答案与给出错误答案是两件事，前者不需要降低后者之外的置信度。
+pub const CODE_GRAPH_BACKEND_REOPEN_FAILED: &str = "GRAPH_BACKEND_REOPEN_FAILED";
 
 /// answer_impact 映射
 ///
@@ -88,6 +96,9 @@ pub fn answer_impact_for(code: &str) -> &'static str {
         CODE_RUNTIME_READ_MODEL_DEGRADED => IMPACT_NONE,
         // 句柄关闭失败只影响后续打开，不改变本轮图内容
         CODE_GRAPH_BACKEND_CLOSE_FAILED => IMPACT_NONE,
+        // 重开失败：runtime 响亮报错（不是给出错误答案），查询失败与答案正确性
+        // 是两件事，这里不额外降级答案置信度
+        CODE_GRAPH_BACKEND_REOPEN_FAILED => IMPACT_NONE,
         CODE_GRAPH_DB_NODE_DECODE_FAILED => IMPACT_PARTIAL,
         CODE_GRAPH_DB_EDGE_DECODE_FAILED => IMPACT_PARTIAL,
         CODE_GRAPH_DB_EDGE_DANGLING_ENDPOINT => IMPACT_PARTIAL,
@@ -184,7 +195,9 @@ pub fn severity_for(code: &str) -> DiagnosticSeverity {
         // 来源冲突：图仍可用（择一构建），但归属不可信
         | CODE_GRAPH_OWNERSHIP_CONFLICT
         // 句柄关闭失败：本轮图已换新，但 checkpoint / 文件锁可能悬着
-        | CODE_GRAPH_BACKEND_CLOSE_FAILED => DiagnosticSeverity::Warning,
+        | CODE_GRAPH_BACKEND_CLOSE_FAILED
+        // 重开失败：runtime 持续不可用，直到进程重启
+        | CODE_GRAPH_BACKEND_REOPEN_FAILED => DiagnosticSeverity::Warning,
         // read model 构建失败属异常信号（非按设计），但只是性能层降级，
         // 答案正确性不受影响由 answer_impact=none 表达
         CODE_RUNTIME_READ_MODEL_DEGRADED => DiagnosticSeverity::Warning,

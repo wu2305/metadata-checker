@@ -10,8 +10,14 @@
 //!   manifest 变更后通过 `SessionManager::write_manifest` 落盘。
 //! - `source` / `provider` 以 trait object 注入；fixture 与 BI 真源共用同一编排。
 //! - 单轮语义为「一次 tick」：退避/定时循环由上层（M55）负责。
-//! - 失败语义：mirror/prepare/commit 任一失败直接返回 Err，checkpoint 不推进、
-//!   旧 runtime 保持可用；re-warm 是 best-effort，失败只记入 `warm_failures`。
+//! - 失败语义：mirror/prepare/commit 任一失败直接返回 Err，checkpoint 不推进；
+//!   re-warm 是 best-effort，失败只记入 `warm_failures`。
+//! - **失败后的 runtime 必须可用**（M59 S2 P2-3 复核 P0-1）：grafeo 的独占文件
+//!   锁要求本轮先交还读侧句柄，而 `prepare` 之后的每一步都在「句柄已交还」的
+//!   窗口里。因此窗口由 [`GraphLockReleaseGuard`] 包住：正常路径由
+//!   `install_replacement` 装回新句柄，异常路径由 `Drop` 从磁盘重开读侧句柄。
+//!   **绝不**允许返回 Err 时 runtime 还停在 `RuntimeGraphBackend::Closed`——
+//!   那会让之后每一轮 refresh 与每一次查询都只报 `GRAPH_BACKEND_CLOSED`。
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -44,6 +50,15 @@ pub struct DiffRefreshTiming {
     pub swap_ms: u128,
     pub rewarm_ms: u128,
 }
+
+/// `DiffRefresh` 报告对外机器契约的当前版本。
+///
+/// **1.1（M59 S2 P2-3）**：`persist_report` 的后端专属字段 `bytes_written` 与
+/// `v2_shadow_state` 收进了 `backend_facts`（redb 下是对象，grafeo 下是
+/// `null`）。这是**破坏性的形状变更**——按 1.0 读 `persist_report.bytes_written`
+/// 的调用方会在 grafeo 上拿到 `null`、在 redb 上拿到 `null`（字段已经移位），
+/// 所以版本号必须一起跳，不能让两种形状共用一个版本号。
+pub const DIFF_REFRESH_REPORT_SCHEMA_VERSION: &str = "1.1";
 
 /// 一轮 diff refresh 的结果报告。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -124,6 +139,51 @@ type WarmFn = Box<dyn FnMut(&mut GraphRuntime, &[(String, String)]) -> Result<Ba
 /// 记录第几次调用。
 type PersistFn = Box<dyn FnMut(&mut dyn PersistCommitStore, &IndexCommit) -> Result<PersistReport>>;
 
+/// 「读侧句柄已交还、候选尚未装上」这段窗口的 RAII 兜底（M59 S2 P2-3 复核 P0-1）。
+///
+/// 为什么需要 guard：`release_graph_lock()` 之后到 `install_replacement()` 之前，
+/// runtime 处于 `RuntimeGraphBackend::Closed`。这中间有两类失败出口——`?` 提前
+/// 返回，以及 `persist` 失败路径——**每一处都要把句柄还回来**。逐处手写易漏，
+/// 而漏一次的代价是永久的：之后所有查询与所有 refresh 轮都只报
+/// `GRAPH_BACKEND_CLOSED`，进程只能重启。
+///
+/// 把「还句柄」写成 `Drop` 就变成不可能漏的：正常路径上 `install_replacement`
+/// 已经装回新句柄（`Drop` 里发现不是 `Closed`，什么都不做）；异常路径上
+/// `Drop` 发现还停在 `Closed`，从磁盘重开读侧句柄。
+///
+/// 重开而不是「回滚内存态」：旧句柄已在 release 时 `close()`（grafeo 关闭不可逆），
+/// 能拿回来的只有 durable 那一份。于是失败轮的活图 == durable 内容，与
+/// 「checkpoint 未推进 ⇒ 下一轮同一批事件重投」的收敛方式对得上。
+///
+/// `RefCell` 而不是 `&mut`：`Drop` 拿不到 `&mut self`，而 `refresh_once` 在窗口内
+/// 还要继续可变借用 runtime（`prepare_replacement` 是 `&self`，但 `persist_pending`
+/// 要 `&mut`）。用 `RefCell` 在窗口内借出、在 `Drop` 里再借一次，借用期不重叠。
+struct GraphLockReleaseGuard<'a> {
+    runtime: &'a std::cell::RefCell<GraphRuntime>,
+}
+
+impl<'a> GraphLockReleaseGuard<'a> {
+    /// 释放独占文件锁并接管「确保装回句柄」的责任。
+    fn acquire(runtime: &'a std::cell::RefCell<GraphRuntime>) -> Self {
+        runtime.borrow_mut().release_graph_lock();
+        Self { runtime }
+    }
+}
+
+impl Drop for GraphLockReleaseGuard<'_> {
+    fn drop(&mut self) {
+        // 借用冲突只可能来自「guard 在借用期内被 drop」——本模块的顺序保证不会
+        // 发生；真发生时 `try_borrow_mut` 失败也不能 panic（那会盖掉真正的错误），
+        // 改为留下诊断由调用方在下一轮看见。
+        let Ok(mut runtime) = self.runtime.try_borrow_mut() else {
+            return;
+        };
+        if let Err(error) = runtime.reopen_graph_backend() {
+            runtime.mark_graph_backend_reopen_failed(&error);
+        }
+    }
+}
+
 /// 差量刷新编排器（持有方见模块注释的生命周期假设）。
 pub struct DiffRefreshOrchestrator {
     session_manager: SessionManager,
@@ -172,7 +232,7 @@ impl DiffRefreshOrchestrator {
         pending_dirty_total: usize,
     ) -> DiffRefreshReport {
         DiffRefreshReport {
-            schema_version: "1.0".to_string(),
+            schema_version: DIFF_REFRESH_REPORT_SCHEMA_VERSION.to_string(),
             kind: "DiffRefresh".to_string(),
             scope: RefreshScope::default(),
             change_count,
@@ -273,6 +333,16 @@ impl DiffRefreshOrchestrator {
 
     /// 执行一轮差量刷新（一次 tick）。
     pub fn refresh_once(&mut self) -> Result<DiffRefreshReport> {
+        // 0. 上一轮若把 runtime 留在 `Closed`（重开也失败），先就地把它修好。
+        //
+        // 放在最前面而不是靠 guard：guard 只覆盖「本轮开了窗口」这一种情况，
+        // 而上一轮的 `Drop` 可能在重开时失败。这里重开失败就**直接返回 Err**
+        // 并把原因记进诊断——继续往下走只会在读 checkpoint 那一步拿到一个
+        // 没有解释的 `GRAPH_BACKEND_CLOSED`。
+        if let Err(error) = self.runtime.reopen_graph_backend() {
+            self.runtime.mark_graph_backend_reopen_failed(&error);
+            return Err(error).context("reopen graph backend before diff refresh round");
+        }
         let mut timing = DiffRefreshTiming::default();
 
         // 1. load checkpoint → poll 或 bootstrap
@@ -320,9 +390,17 @@ impl DiffRefreshOrchestrator {
                 let persisting_conflicts = self.runtime.ownership_conflict_node_ids();
                 if self.should_persist_pending() {
                     let stage = Instant::now();
-                    let persist_report = self
-                        .persist_pending()
-                        .context("persist pending graph and checkpoint")?;
+                    // 空 ChangeSet 分支不在「释放窗口」里：runtime 就是 self 持有的
+                    // 那一个，临时裹一层 `RefCell` 以满足 `persist_pending` 的签名，
+                    // 用完立即换回。窗口内那条路径传的是 guard 持有的 cell。
+                    let runtime_cell = std::cell::RefCell::new(std::mem::replace(
+                        &mut self.runtime,
+                        GraphRuntime::placeholder_for_release_window(&self.graph_db_path),
+                    ));
+                    let persisted_pending = self.persist_pending(&runtime_cell);
+                    std::mem::swap(&mut self.runtime, runtime_cell.into_inner());
+                    let persist_report =
+                        persisted_pending.context("persist pending graph and checkpoint")?;
                     timing.commit_ms = stage.elapsed().as_millis();
                     // M59-2 B：pending 已落库，登记此前 deferred 轮成功 prepare 的
                     // 文件为「已索引」——空 ChangeSet 轮同样可能触发 pending 落库。
@@ -432,24 +510,51 @@ impl DiffRefreshOrchestrator {
         // **grafeo 必须先放开 runtime 的读侧句柄**：它取排他文件锁，句柄还在时
         // 候选 `prepare` 打不开同一个路径。松手之后本轮走到 `install_replacement`
         // 之前，`self.runtime.graph` 都处于 `Closed` 状态——这段窗口里**不得**
-        // 读 runtime 图，代码顺序保证只在 install 之后读（见下面 5/6 步）。
+        // 读 runtime 图，代码顺序保证只在 install 之后读（见下面 5/6/7 步）。
         //
-        // 释放失败不中止本轮：它只意味着 checkpoint 没落 / 锁没解开，随后的
-        // `prepare` 会用它自己的错误说明真实问题（撞锁 → 明确的 open failed），
-        // 比在这里吞掉更清楚。诊断由 `close_current_graph_backend` 挂上。
-        self.runtime.release_graph_lock()?;
+        // 释放动作交给 [`GraphLockReleaseGuard`]：它不仅调
+        // `release_graph_lock()`，还接管「无论从哪条路径离开这段窗口，都必须把
+        // 句柄装回去」的责任。逐处手写恢复出口漏一次就会让 runtime 永久卡在
+        // `Closed`（复核 P0-1）——`prepare` / `prepare_replacement` 的每个 `?`、
+        // 同步 `persist` 的失败分支都在窗口内，靠 RAII 兜住。
+        //
+        // 释放本身不中止本轮：关闭失败只意味着 checkpoint 没落 / 锁没解开，
+        // 随后的 `prepare` 会用它自己的错误说明真实问题（撞锁 → 明确的 open
+        // failed），比在这里吞掉更清楚。诊断由 `close_current_graph_backend`
+        // 挂上。
+        //
+        // **为什么是 `RefCell`**：窗口内后面还要可变借用 runtime（`persist_pending`
+        // 与 install 都要），而 `Drop` 又拿不到 `&mut self`。把 runtime 临时移进
+        // `RefCell` 就能同时满足两者；借用期互不重叠，`Drop` 里 `try_borrow_mut`
+        // 一定成功。
+        //
+        // 占位 runtime 只活在这一次 `refresh_once` 里：窗口结束时（正常 install /
+        // 异常 `Drop`）用 `std::mem::replace` 把真 runtime 换回 `self.runtime`，
+        // `Drop` 之后再访问 `self.runtime` 才是安全的。因此下面每一处
+        // `self.runtime` 的用法都必须在窗口关闭之后。
+        let runtime_cell = std::cell::RefCell::new(GraphRuntime::placeholder_for_release_window(
+            &self.graph_db_path,
+        ));
+        std::mem::swap(&mut self.runtime, runtime_cell.get_mut());
+        let lock_guard = GraphLockReleaseGuard::acquire(&runtime_cell);
         let stage = Instant::now();
-        let prepared = if let Some(project_binding) = self.runtime.project_binding.as_ref() {
-            ProjectIndexer::prepare_for_project(
-                &project_mirror_root(&self.session_dir),
-                &self.graph_db_path,
-                project_binding,
-            )
-            .context("prepare candidate ownership graph")?
-        } else {
-            // legacy runtime 仅保留给旧低层测试/迁移前调用；生产 session runtime 必须绑定。
-            ProjectIndexer::prepare(&project_mirror_root(&self.session_dir), &self.graph_db_path)
+        let prepared = {
+            let runtime = runtime_cell.borrow();
+            if let Some(project_binding) = runtime.project_binding.as_ref() {
+                ProjectIndexer::prepare_for_project(
+                    &project_mirror_root(&self.session_dir),
+                    &self.graph_db_path,
+                    project_binding,
+                )
+                .context("prepare candidate ownership graph")?
+            } else {
+                // legacy runtime 仅保留给旧低层测试/迁移前调用；生产 session runtime 必须绑定。
+                ProjectIndexer::prepare(
+                    &project_mirror_root(&self.session_dir),
+                    &self.graph_db_path,
+                )
                 .context("prepare legacy candidate graph")?
+            }
         };
         timing.prepare_ms = stage.elapsed().as_millis();
 
@@ -468,8 +573,10 @@ impl DiffRefreshOrchestrator {
                 }
             }
         }
-        let replacement = self
-            .runtime
+        // read model 只基于 warm cache + 候选图，不需要 runtime 的图句柄——
+        // 窗口内读 `Closed` 的 runtime 图正是 P0-1 之前最隐蔽的那类 bug。
+        let replacement = runtime_cell
+            .borrow()
             .prepare_replacement(prepared.graph.as_read_store(), &invalidation_ids)
             .context("prepare replacement read model")?;
         // re-warm 目标：当前 warm cache 中受影响页面的 (page_id, budget) 条目；
@@ -520,12 +627,16 @@ impl DiffRefreshOrchestrator {
         // 下一轮真实 bootstrap 就判 unchanged ⇒ 空 ChangeSet 分支推水位 ⇒
         // 文件永久不再重试。写入推迟到 durable 落库成功之后（见
         // `commit_indexed_hashes`）。
+        //
+        // 同一条理由也适用于 `commit` 本身：它在下面要被移进候选句柄
+        // （`install_replacement`）或 pending 状态，所以 `reported_checkpoint`
+        // 必须在移动**之前**取。
         self.stage_indexed_paths(&prepared.parse_failures);
+        let reported_checkpoint = commit.checkpoint.clone();
 
         let mut persisted = false;
         let mut persist_report = None;
         let mut pending_dirty_total = 0usize;
-        let reported_checkpoint = commit.checkpoint.clone();
         let invalidated_pages = replacement.invalidated_pages.clone();
         let page_dep_index_coverage = replacement.page_dep_index_coverage;
 
@@ -546,20 +657,24 @@ impl DiffRefreshOrchestrator {
             //
             // 两条路径的语义差异（M59 S2 P2-3 明确保留）：
             // - **synchronous**：提交的是 `candidate`（尚未装进 runtime 的候选图），
-            //   先落库、成功后才 install，失败时运行时活图不动；
+            //   先落库、成功后才 install；
             // - **deferred**：candidate 已 install 成活图，提交的是 runtime 持有的
             //   那个句柄（见 `persist_pending`）。
             // 两者共用 `PersistFn`，但操作对象不同——合并成「永远提交候选图」会让
             // deferred 路径在下一轮丢失活图上的累积改动。
-            // 失败时**必须**把候选图装回去：grafeo 的句柄在第 4 步已被放开，
-            // 不装回去 runtime 会一直停在 `Closed`，下一轮所有读路径都会报
-            // `GRAPH_BACKEND_CLOSED`。装回去的图是候选图（未必等于 durable 的
-            // 内容，durable 可能没写成功），所以失败轮同时**不推进 checkpoint**
-            // —— 下一轮同一批事件会重新投递，把差补齐。
+            //
+            // 失败恢复（复核 P0-1 返修）：**不再把失败轮里未经确认落盘的候选图
+            // install 成活图**。早先的写法是「persist 失败 → 把 candidate 装回去」，
+            // 那个判据是「不做会卡死在 `Closed`」，但装回去等于宣称「活图就是这份
+            // 候选态」，而 durable 里可能只写进去一半（grafeo 逐条直写，没有事务）。
+            // 现在改成：关掉候选句柄、让 `GraphLockReleaseGuard` 从**磁盘**重开读侧
+            // 句柄——活图因此与 durable 真实内容一致，失败轮同时**不推进
+            // checkpoint**，下一轮同一批事件重新投递把差补齐。这与 `prepare` /
+            // `prepare_replacement` 失败的恢复路径是同一条。
             let report = match (self.persist_fn)(candidate.commit_store_mut(), &commit) {
                 Ok(report) => report,
                 Err(error) => {
-                    self.runtime.install_replacement(candidate, replacement);
+                    drop(candidate);
                     return Err(error).context("persist graph and checkpoint commit");
                 }
             };
@@ -567,7 +682,11 @@ impl DiffRefreshOrchestrator {
             persisted = true;
             persist_report = Some(report);
             stage = Instant::now();
-            self.runtime.install_replacement(candidate, replacement);
+            // 同步路径在窗口内就把候选图装回 runtime，guard 的 `Drop` 因此
+            // 无事可做（发现挂的是候选图而不是占位句柄）。
+            runtime_cell
+                .borrow_mut()
+                .install_replacement(candidate, replacement);
             timing.swap_ms = stage.elapsed().as_millis();
             self.clear_pending_state();
             // M59-2 B：durable 已落库，此刻才把本轮成功解析的文件记为「已索引」。
@@ -582,7 +701,9 @@ impl DiffRefreshOrchestrator {
             self.refresh_live_scanner_diagnostics();
         } else {
             let mut stage = Instant::now();
-            self.runtime.install_replacement(candidate, replacement);
+            runtime_cell
+                .borrow_mut()
+                .install_replacement(candidate, replacement);
             timing.swap_ms = stage.elapsed().as_millis();
             // M59-2 B：deferred 失败轮的 pending 水位必须与 commit.checkpoint
             // 停在同一提交边界上——bootstrap 轮失败 ⇒ None（下一轮重新
@@ -607,8 +728,12 @@ impl DiffRefreshOrchestrator {
             self.refresh_live_scanner_diagnostics();
             if self.should_persist_pending() {
                 stage = Instant::now();
+                // deferred 提交写的是**运行时活图**（候选图已在上面 install），
+                // 因此这里必须借 `runtime_cell`——`self.runtime` 此刻还是占位句柄。
+                // 失败轮同样不推进 pending 水位（见 `persist_pending` 的文档）；
+                // guard 的 `Drop` 会从磁盘重开读侧句柄，让活图与 durable 一致。
                 let report = self
-                    .persist_pending()
+                    .persist_pending(&runtime_cell)
                     .context("persist deferred graph and checkpoint")?;
                 timing.commit_ms = stage.elapsed().as_millis();
                 persisted = true;
@@ -620,6 +745,14 @@ impl DiffRefreshOrchestrator {
                 pending_dirty_total = self.pending_dirty_node_ids.len();
             }
         }
+
+        // 窗口关闭：此处之后 `self.runtime` 才是那个真的 runtime。
+        //
+        // `std::mem::swap` 之后 guard 的 `Drop` 看到的是 runtime 里的真实句柄，
+        // 正常路径（两种 persist 模式都已 install）下它是 no-op；异常提前返回时
+        // （`Drop` 先于下一行执行）它负责从磁盘重开。
+        std::mem::swap(&mut self.runtime, runtime_cell.get_mut());
+        drop(lock_guard);
 
         // 7. best-effort batch warm：失败只记 warm_failures，不影响已推进的 checkpoint
         let stage = Instant::now();
@@ -729,7 +862,17 @@ impl DiffRefreshOrchestrator {
     }
 
     /// 执行 pending 结果的 durable 持久化；成功后清理 pending 状态用于后续轮次。
-    fn persist_pending(&mut self) -> Result<PersistReport> {
+    ///
+    /// `runtime` 由调用方给出而不是读 `self.runtime`：deferred 路径在
+    /// 「图后端释放窗口」里被触发，那个窗口内真 runtime 被临时移进了编排器
+    /// 局部持有的 `RefCell`（见 [`GraphLockReleaseGuard`]），而 `self.runtime`
+    /// 只是一份占位值。写成 `&RefCell<GraphRuntime>` 而不是 `&mut GraphRuntime`：
+    /// pending commit 是 `&mut self` 的借用，同时还要可变借用 runtime，两者都
+    /// 在 `self` 之外/之内分不开，只能按需借。
+    fn persist_pending(
+        &mut self,
+        runtime: &std::cell::RefCell<GraphRuntime>,
+    ) -> Result<PersistReport> {
         let commit = self
             .pending_commit
             .as_mut()
@@ -741,8 +884,15 @@ impl DiffRefreshOrchestrator {
         commit.scanner_deleted_paths = self.pending_scanner_deleted_paths.clone();
         // deferred 路径写的是**运行时活图**（candidate 早已 install 成 live），
         // 所以这里取的是 runtime 持有的后端而不是候选图句柄。
-        let report = (self.persist_fn)(self.runtime.graph.commit_store_mut()?, commit)
-            .context("persist pending graph and checkpoint")?;
+        let report = (self.persist_fn)(
+            runtime
+                .borrow_mut()
+                .graph
+                .commit_store_mut()
+                .context("graph backend unavailable while persisting pending changes")?,
+            commit,
+        )
+        .context("persist pending graph and checkpoint")?;
         self.clear_pending_state();
         // durable 已更新且 overlay 清空，live 缓存直接反映最新持久化口径
         self.refresh_live_scanner_diagnostics();

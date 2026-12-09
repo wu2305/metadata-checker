@@ -16,8 +16,12 @@
 
 #![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
 
+use metadata_checker::diff_refresh::{DiffRefreshCheckpoint, SourceCursor};
 use metadata_checker::graph::{EdgeType, NodeType};
-use metadata_checker::graph_store::GraphReadStore;
+use metadata_checker::graph_grafeo::GrafeoGraphStore;
+use metadata_checker::graph_store::{
+    GraphReadStore, IndexCommit, IndexStateStore, PersistCommitStore,
+};
 use metadata_checker::ownership::ProjectBinding;
 use metadata_checker::runtime::{GraphRuntime, RuntimeMode, RuntimeQueryRequest};
 use metadata_checker::scanner::indexer::ProjectIndexer;
@@ -470,10 +474,63 @@ fn grafeo_runtime_rejects_redb_handle_but_exposes_persist_contract() {
         format!("{error}").contains("GRAPH_BACKEND_UNSUPPORTED"),
         "应为 GRAPH_BACKEND_UNSUPPORTED，实际：{error}"
     );
+
+    // B-P1-2：`is_ok()` 只证明「能拿到一个 trait object」，证明不了它**真的能提交**。
+    // 这里经这条契约实打实提交一次，再重开验证数据与 checkpoint 都落了盘——
+    // 否则「契约可用」可以是一条永远返回 Err 的空实现，而测试照样绿。
+    let states_before = grafeo.graph.load_file_states().expect("file states before");
     assert!(
-        grafeo.graph.commit_store_mut().is_ok(),
-        "diff-refresh 的提交契约在 grafeo 上必须可用"
+        !states_before.is_empty(),
+        "提交前应已有一轮扫描留下的 file states"
     );
+    let checkpoint = DiffRefreshCheckpoint {
+        active: SourceCursor::new(900, vec!["active:file-probe:1".into()]),
+        deleted: SourceCursor::new(0, Vec::new()),
+    };
+    // 造一份「只改 checkpoint」的提交：图内容不动，只验提交通路能把一条
+    // 侧状态真正写进 durable。
+    let states = states_before.clone();
+    let commit = IndexCommit {
+        file_states: states.clone(),
+        dirty_nodes: Vec::new(),
+        deleted_nodes: Vec::new(),
+        checkpoint: Some(checkpoint.clone()),
+        delta: None,
+        scanner_entries: Vec::new(),
+        scanner_deleted_paths: Vec::new(),
+    };
+    let report = grafeo
+        .graph
+        .commit_store_mut()
+        .expect("commit store")
+        .persist_commit(&commit)
+        .expect("grafeo 提交契约必须真的能提交");
+    assert_eq!(
+        report.changed_file_states,
+        states.len(),
+        "提交报告必须是真实口径，而不是空实现的全零"
+    );
+    assert!(
+        report.backend_facts.is_none(),
+        "grafeo 的 persist_report.backend_facts 必须是 None（不是零值占位）"
+    );
+    // 释放独占文件锁后重开：数据与 checkpoint 都得在。
+    let db_path = grafeo.graph_db_path.clone();
+    drop(grafeo);
+    let reopened = GrafeoGraphStore::open(&db_path).expect("reopen grafeo after commit");
+    assert_eq!(
+        reopened
+            .load_diff_refresh_checkpoint()
+            .expect("checkpoint after commit"),
+        Some(checkpoint),
+        "经提交契约写入的 checkpoint 必须真的落到 durable"
+    );
+    assert_eq!(
+        IndexStateStore::load_file_states(&reopened).expect("states after commit"),
+        states,
+        "经提交契约写入的 file states 必须真的落到 durable"
+    );
+    reopened.close().expect("close reopened grafeo");
 }
 
 /// 状态读通道：file_states / checkpoint / scanner entries 都能从 grafeo 的

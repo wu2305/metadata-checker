@@ -14,7 +14,9 @@ use metadata_checker::diff_refresh::{DiffRefreshCheckpoint, SourceCursor};
 use metadata_checker::graph::GraphDB;
 use metadata_checker::graph_store::{GraphReadStore, IndexStateStore};
 use metadata_checker::scanner::indexer::ProjectIndexer;
-use redb::{ReadableDatabase, ReadableTable};
+// `begin_read` / `open_table` 走的是 `&Database` 的固有方法，不需要 trait 导入——
+// 早先这两个 trait 被 import 但从未使用（`unused_import` 警告）。
+use redb::ReadableTable;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 

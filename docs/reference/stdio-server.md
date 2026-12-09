@@ -58,7 +58,18 @@ metadata-checker --serve-stdio --project-dir /path/to/project
 }
 ```
 
-成功的 `result` 包含 `schema_version="1.0"`、`kind="DiffRefresh"`、`change_count`、`checkpoint`、`persist_report`、`warm_failures` 和 `timing`。`persist_report` 是实际持久化统计；空 poll 不重写 graph 时为 `null`。认证失败不自动重登，调用方应结束当前进程并重新绑定。
+成功的 `result` 包含 `schema_version="1.1"`、`kind="DiffRefresh"`、`change_count`、`checkpoint`、`persist_report`、`warm_failures` 和 `timing`。`persist_report` 是实际持久化统计；空 poll 不重写 graph 时为 `null`。认证失败不自动重登，调用方应结束当前进程并重新绑定。
+
+`schema_version` 在 **1.1** 有一次破坏性变更：`persist_report` 的后端专属字段
+`bytes_written` 与 `v2_shadow_state` 收进了 `persist_report.backend_facts`。
+
+| 后端 | `persist_report.backend_facts` |
+|---|---|
+| redb（默认，`.graphdb`） | 对象，含 `bytes_written`（u64）与 `v2_shadow_state`（`current` / `stale`） |
+| grafeo（`.grafeo`） | `null`——该后端没有写字节计数，也没有 v2 影子层；用 `null` 表达「本后端不提供该口径」，**不是** 0 |
+
+按 1.0 读顶层 `persist_report.bytes_written` / `.v2_shadow_state` 的调用方必须改读
+`persist_report.backend_facts.*`，并且必须处理 `null`。
 
 字段说明：
 

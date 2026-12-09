@@ -808,3 +808,69 @@ mod page_dependency_index_degradation {
         );
     }
 }
+
+/// C-P1-1：`Closed` 不得被 `status()` 静默伪装成 `0/0` 空库。
+///
+/// `RuntimeGraphBackend::Closed` 是「句柄被取走、还没装回来」的瞬态，**不是**空库。
+/// 早先 `status()` 用 `unwrap_or_default()` 把读失败铺成 `0/0`，消费侧无从区分
+/// 「库是空的」和「库此刻读不到」——那正是最难查的那类症状。
+///
+/// 这里手工把 runtime 切成 `Closed`（生产路径由 `release_graph_lock` 造成，且
+/// 现在保证一定装回来），断言 `status()` 明确透出不可用原因。
+#[test]
+fn test_runtime_status_does_not_disguise_closed_backend_as_empty_graph() {
+    let (_temp_dir, db_path) = common::build_fixture_graphdb();
+    let mut runtime = GraphRuntime::load(&db_path).expect("load must succeed");
+    let healthy = runtime.status();
+    assert!(healthy.node_count > 0, "前置条件：健康 runtime 应有节点");
+    assert!(
+        healthy.last_reload_error.is_none(),
+        "前置条件：健康 runtime 不应带 reload 错误"
+    );
+
+    // 模拟「句柄已被取走、尚未装回」。
+    runtime.release_graph_lock();
+    assert!(
+        matches!(
+            runtime.graph,
+            metadata_checker::runtime::RuntimeGraphBackend::Closed
+        ),
+        "redb 上 release_graph_lock 之后同样必须停在 Closed（不变式：调用方负责装回）"
+    );
+
+    let closed = runtime.status();
+    assert_eq!(
+        (closed.node_count, closed.edge_count),
+        (0, 0),
+        "Closed 时计数只能报 0（字段类型没有 Option 形态）"
+    );
+    let reason = closed
+        .last_reload_error
+        .as_deref()
+        .expect("Closed 必须在 last_reload_error 里明确透出不可用原因，而不是只报 0/0");
+    assert!(
+        reason.contains("GRAPH_BACKEND_UNAVAILABLE") || reason.contains("GRAPH_BACKEND_CLOSED"),
+        "不可用原因必须是稳定错误码，实际：{reason}"
+    );
+
+    // 恢复出口：从磁盘重开读侧句柄后 status 回到真实计数。
+    assert!(
+        runtime.reopen_graph_backend().expect("reopen must succeed"),
+        "Closed 上 reopen 应真的重开一个句柄"
+    );
+    let recovered = runtime.status();
+    assert_eq!(
+        (recovered.node_count, recovered.edge_count),
+        (healthy.node_count, healthy.edge_count),
+        "重开后计数必须回到真实值"
+    );
+    assert!(
+        recovered.last_reload_error.is_none(),
+        "重开后不得再报不可用：{:?}",
+        recovered.last_reload_error
+    );
+    assert!(
+        !runtime.reopen_graph_backend().expect("idempotent reopen"),
+        "已可用的后端上 reopen 必须是 no-op（否则会多开一个句柄）"
+    );
+}

@@ -926,6 +926,13 @@ fn grafeo_ownership_runtime_still_rejects_wrong_or_missing_binding() {
     let fixture = Fixture::new("gate", true, Some(binding.clone()));
     let mirror = fixture.mirror();
 
+    // B-P1-3：拒载前后逐项比对持久事实快照，证明**零污染**。
+    //
+    // 「被拒了」只是必要条件。真正要证明的是：一次失败的打开没有改动图、账本、
+    // file states、scanner 诊断 entry 与 checkpoint 中的任何一个字节。打开侧若
+    // 在拒载之前先写入了什么（比如回放 WAL 时补写 marker），这里就会现形。
+    let before = fixture.persisted();
+
     let intruder = ProjectBinding::new("another-project").expect("binding");
     let mismatch = GraphRuntime::load_with_project_dir_and_mode_for_project(
         &fixture.db_path,
@@ -952,6 +959,24 @@ fn grafeo_ownership_runtime_still_rejects_wrong_or_missing_binding() {
         "期望未绑定拒载，实际：{unbound:#}"
     );
 
+    let after = fixture.persisted();
+    assert_eq!(
+        after.graph, before.graph,
+        "错绑定/未绑定拒载前后图必须逐项相同（零污染）"
+    );
+    assert_eq!(
+        after.side, before.side,
+        "拒载前后 file states 与 scanner 诊断 entry 必须逐项相同（零污染）"
+    );
+    assert_eq!(
+        after.ledgers, before.ledgers,
+        "拒载前后来源账本必须逐项相同（零污染）"
+    );
+    assert_eq!(
+        after.checkpoint, before.checkpoint,
+        "拒载前后 checkpoint 必须相同（零污染）"
+    );
+
     // 正确绑定必须能加载（这条是闸门的另一半：不能把所有入口都拒掉）。
     let loaded = GraphRuntime::load_with_project_dir_and_mode_for_project(
         &fixture.db_path,
@@ -964,4 +989,357 @@ fn grafeo_ownership_runtime_still_rejects_wrong_or_missing_binding() {
         loaded.graph.ownership_ledgers().is_some(),
         "绑定加载后的 runtime 必须能读出账本（原来 grafeo 恒为 None）"
     );
+}
+
+// ------------------------------------------------------------------ deferred 模式
+
+/// 跑一轮 **deferred** refresh（非 one-shot）：本轮只 install 候选图，不落盘。
+fn refresh_once_deferred(
+    fixture: &Fixture,
+    events: &str,
+    provider: StubProvider,
+    policy: metadata_checker::diff_refresh::LongLivedPersistPolicy,
+) -> Result<metadata_checker::diff_refresh::DiffRefreshReport> {
+    let source = FixtureMetaFilesChangeSource::from_json_str(events)?;
+    let runtime = fixture.load_runtime();
+    let mut orchestrator = DiffRefreshOrchestrator::new(
+        fixture.manager.clone(),
+        fixture.session_dir.clone(),
+        fixture.manifest.clone(),
+        Box::new(source),
+        Box::new(provider),
+        runtime,
+    );
+    // 不调 `set_one_shot_mode(true)`：LongLived runtime 默认就是 Deferred。
+    orchestrator.set_persist_policy(policy);
+    orchestrator.refresh_once()
+}
+
+/// B-P1-1：`.grafeo` 的 **deferred** 模式（非 one-shot）走完整闭环。
+///
+/// 与 one-shot 用例的差别不是「少了一条断言」，而是**两套持久化时序**：
+/// deferred 先把候选图 install 成活图、再按阈值/轮次把活图提交落盘。之前
+/// 只有 synchronous 覆盖，等于只验了「先落盘后切换」那一条；「先切换后落盘」
+/// 这条路径上 runtime 的句柄替换、pending 累积与提交对象（活图而非候选图）
+/// 全都没被测过。
+///
+/// 判据：触发落盘 → `close()` → 重开，图 / file states / checkpoint / 账本
+/// 四项都必须与 redb 逐项一致，并且与本轮 live 读到的内容一致。
+#[test]
+fn grafeo_deferred_diff_refresh_persists_on_threshold_and_reopens_clean() -> Result<()> {
+    let binding = ProjectBinding::new("m59-p2-3-deferred").expect("binding");
+    let fixture = Fixture::new("deferred", true, Some(binding));
+    fixture.seed_checkpoint();
+
+    // 轮 1：阈值未到 ⇒ 只 install，不落盘。
+    let first = refresh_once_deferred(
+        &fixture,
+        &dirty_page_a_events(),
+        provider_after_dirty_a(),
+        metadata_checker::diff_refresh::LongLivedPersistPolicy {
+            dirty_node_threshold: usize::MAX,
+            max_pending_rounds: 10,
+        },
+    )?;
+    assert_eq!(first.change_count, 1, "deferred 轮 1 应消费该事件");
+    assert!(
+        !first.persisted,
+        "deferred 模式下阈值未到不得落盘：{first:?}"
+    );
+    assert_eq!(first.persist_report, None, "未落盘 ⇒ 没有 persist_report");
+    assert!(
+        first.pending_dirty_total > 0,
+        "deferred 轮 1 必须留下 pending 脏节点：{first:?}"
+    );
+    // 落盘前 durable 里不得出现本轮内容（否则「deferred」名不副实）。
+    let before_persist = fixture.persisted();
+    assert_eq!(
+        before_persist.checkpoint, first.checkpoint,
+        "deferred 轮 1 报告的水位必须来自 pending，而不是 durable"
+    );
+    assert!(
+        !before_persist
+            .graph
+            .iter()
+            .any(|line| line.contains("p2-3-a1")),
+        "未落盘前 durable 图里不得有本轮的新内容"
+    );
+
+    // 轮 2：阈值 0 ⇒ 任何脏节点都触发 persist_pending，提交的是**活图**。
+    let second = refresh_once_deferred(
+        &fixture,
+        &empty_events(),
+        provider_after_dirty_a(),
+        metadata_checker::diff_refresh::LongLivedPersistPolicy {
+            dirty_node_threshold: 0,
+            max_pending_rounds: 10,
+        },
+    )?;
+    assert!(
+        second.persisted,
+        "阈值 0 的空 ChangeSet 轮必须把 pending 落盘：{second:?}"
+    );
+    assert!(
+        second.persist_report.is_some(),
+        "落盘轮必须带真实 persist_report：{second:?}"
+    );
+    assert_eq!(
+        second.pending_dirty_total, 0,
+        "落盘后 pending 必须清空：{second:?}"
+    );
+    let report = second.persist_report.expect("persist report");
+    assert!(
+        report.backend_facts.is_none(),
+        "grafeo 的 persist_report.backend_facts 必须是 None（不是零值占位）"
+    );
+
+    // 重开：四项持久事实必须完整，且与本轮 live 内容一致。
+    let after = fixture.persisted();
+    assert!(
+        after.graph.iter().any(|line| line.contains("p2-3-a1")),
+        "落盘重开后图里必须有本轮内容"
+    );
+    assert_eq!(
+        after.checkpoint, second.checkpoint,
+        "落盘后 durable 水位必须与报告一致"
+    );
+    assert_eq!(
+        after.side,
+        fixture.persisted().side,
+        "重开两次读到的 file states 与诊断必须稳定"
+    );
+    assert!(
+        !after.ledgers.is_empty(),
+        "ownership 库落盘后账本必须还在"
+    );
+
+    // 与 redb 的 deferred 闭环逐项一致：同一份语料、同一串事件。
+    let redb_fixture = Fixture::new("deferred-redb", false, None);
+    redb_fixture.seed_checkpoint();
+    let redb_first = refresh_once_deferred(
+        &redb_fixture,
+        &dirty_page_a_events(),
+        provider_after_dirty_a(),
+        metadata_checker::diff_refresh::LongLivedPersistPolicy {
+            dirty_node_threshold: usize::MAX,
+            max_pending_rounds: 10,
+        },
+    )?;
+    assert!(!redb_first.persisted, "redb deferred 轮 1 同样不得落盘");
+    let redb_second = refresh_once_deferred(
+        &redb_fixture,
+        &empty_events(),
+        provider_after_dirty_a(),
+        metadata_checker::diff_refresh::LongLivedPersistPolicy {
+            dirty_node_threshold: 0,
+            max_pending_rounds: 10,
+        },
+    )?;
+    assert!(redb_second.persisted, "redb deferred 轮 2 必须落盘");
+    let redb_after = redb_fixture.persisted();
+    assert_eq!(
+        after.graph, redb_after.graph,
+        "deferred 落盘重开后两后端的图必须一致"
+    );
+    assert_eq!(
+        after.side, redb_after.side,
+        "deferred 落盘重开后两后端的 file states 必须一致"
+    );
+    assert_eq!(
+        after.checkpoint, redb_after.checkpoint,
+        "deferred 落盘重开后两后端的 checkpoint 必须一致"
+    );
+    Ok(())
+}
+
+// ------------------------------------------------------------------ P0-1 回归
+
+/// P0-1 回归（synchronous）：`persist` 失败后 runtime **不得卡死在 `Closed`**。
+///
+/// 失败轮之后要验三件事，缺一条都不算修好：
+/// 1. 查询立刻可用（不是报 `GRAPH_BACKEND_CLOSED`）；
+/// 2. `status()` 报的是真实计数，不是「不可用」；
+/// 3. 下一轮刷新能正常完成并把差补齐。
+///
+/// 还有一条更细的判据：失败轮的活图必须等于 **durable 的真实内容**，而不是
+/// 「候选图（可能只写进去一半）」。因此这里断言失败后查不到本轮新增的标记，
+/// 而成功轮之后才查得到。
+#[test]
+fn grafeo_persist_failure_does_not_strand_runtime_in_closed() -> Result<()> {
+    let binding = ProjectBinding::new("m59-p2-3-p0-1-persist").expect("binding");
+    let fixture = Fixture::new("p0-1-persist", true, Some(binding));
+    fixture.seed_checkpoint();
+    let mirror = fixture.mirror();
+
+    let source = FixtureMetaFilesChangeSource::from_json_str(&dirty_page_a_events())?;
+    let runtime = fixture.load_runtime();
+    let mut orchestrator = DiffRefreshOrchestrator::new(
+        fixture.manager.clone(),
+        fixture.session_dir.clone(),
+        fixture.manifest.clone(),
+        Box::new(source),
+        Box::new(provider_after_dirty_a()),
+        runtime,
+    );
+    orchestrator.set_one_shot_mode(true);
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts_for_hook = std::sync::Arc::clone(&attempts);
+    orchestrator.set_persist_fn(Box::new(move |store, commit| {
+        if attempts_for_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(anyhow!("injected persist failure"));
+        }
+        store
+            .persist_commit(commit)
+            .map_err(|error| anyhow!("{error}"))
+    }));
+
+    let first = orchestrator.refresh_once();
+    assert!(first.is_err(), "注入的持久化失败必须让本轮以 Err 结束");
+
+    // 1. 查询立刻可用：卡死在 `Closed` 时这里会拿到 GRAPH_BACKEND_CLOSED。
+    let hot = orchestrator
+        .runtime_mut()
+        .query(page_query_request(PAGE_A))
+        .expect("失败后 runtime 必须仍然可查询，而不是停在 Closed");
+    let hot_json = serde_json::to_string(&hot.result).expect("serialize query result");
+    assert!(
+        !hot_json.contains("p2-3-a1"),
+        "失败轮的活图必须等于 durable 内容，不得把未确认落盘的候选态装成活图：{hot_json}"
+    );
+
+    // 2. status 报真实计数，且不得把不可用伪装成空库。
+    let status = orchestrator.runtime().status();
+    assert!(
+        status.node_count > 0 && status.edge_count > 0,
+        "失败后 status 必须读到真实图规模（实际 {}/{}）：读不到时 status 会把 \
+         GRAPH_BACKEND_UNAVAILABLE 写进 last_reload_error",
+        status.node_count,
+        status.edge_count
+    );
+    assert!(
+        !status
+            .last_reload_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("GRAPH_BACKEND_UNAVAILABLE"),
+        "失败轮之后图后端必须已恢复，status 不该再报不可用：{status:?}"
+    );
+
+    // 3. 下一轮同一批事件重新投递（checkpoint 未推进）并真正落库。
+    let second = orchestrator
+        .refresh_once()
+        .expect("恢复轮必须成功，而不是继续卡在 Closed");
+    assert_eq!(
+        second.change_count, 1,
+        "checkpoint 未推进 ⇒ 同一批事件必须重投（实际 {}）",
+        second.change_count
+    );
+    assert!(second.persisted, "恢复轮必须完成 durable 提交");
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "持久化钩子应被调用两次（失败一次、成功一次）"
+    );
+    let live_checkpoint = orchestrator
+        .runtime()
+        .graph
+        .load_diff_refresh_checkpoint()?;
+    assert_eq!(
+        live_checkpoint, second.checkpoint,
+        "恢复轮后活图上的 checkpoint 必须与报告一致"
+    );
+    // 判据全部取完再放掉 orchestrator：它还持着 grafeo 的独占文件锁。
+    drop(orchestrator);
+
+    // 重开确认恢复轮真的落进 durable（不是只在内存里）。
+    let persisted = fixture.persisted();
+    assert!(
+        persisted.graph.iter().any(|line| line.contains("p2-3-a1")),
+        "恢复轮的内容必须已经落进 durable 图"
+    );
+    let _ = mirror;
+    Ok(())
+}
+
+/// P0-1 回归（prepare 失败）：候选图根本打不开时，runtime 同样不得卡在 `Closed`。
+///
+/// 这条覆盖的是另一类失败出口：synchronous `persist` 失败至少还有候选图可以
+/// 处理，而 `prepare` 失败时**连候选图都没有**——早先的「装回候选图」方案在这
+/// 里无从下手，只能从磁盘重开。用错绑定触发：它会在候选 `open` 阶段就被
+/// `GRAPH_PROJECT_BINDING_MISMATCH` 拒掉。
+#[test]
+fn grafeo_prepare_failure_does_not_strand_runtime_in_closed() -> Result<()> {
+    let binding = ProjectBinding::new("m59-p2-3-p0-1-prepare").expect("binding");
+    let fixture = Fixture::new("p0-1-prepare", true, Some(binding));
+    fixture.seed_checkpoint();
+    let mirror = fixture.mirror();
+
+    let source = FixtureMetaFilesChangeSource::from_json_str(&dirty_page_a_events())?;
+    let runtime = fixture.load_runtime();
+    let mut orchestrator = DiffRefreshOrchestrator::new(
+        fixture.manager.clone(),
+        fixture.session_dir.clone(),
+        fixture.manifest.clone(),
+        Box::new(source),
+        Box::new(provider_after_dirty_a()),
+        runtime,
+    );
+    orchestrator.set_one_shot_mode(true);
+    // 把 runtime 的绑定换成错的：候选 `prepare_for_project` 会在打开阶段被拒。
+    orchestrator.runtime_mut().project_binding =
+        Some(ProjectBinding::new("wrong-project").expect("binding"));
+
+    let failed = orchestrator.refresh_once();
+    assert!(
+        failed.is_err(),
+        "错绑定必须让本轮 prepare 失败，而不是静默沿用旧图"
+    );
+    let message = format!("{:#}", failed.expect_err("prepare failure"));
+    assert!(
+        message.contains("GRAPH_PROJECT_BINDING_MISMATCH"),
+        "期望绑定不匹配，实际：{message}"
+    );
+
+    // 关键：失败之后 runtime 不得停在 `Closed`。
+    let status = orchestrator.runtime().status();
+    assert!(
+        status.node_count > 0,
+        "prepare 失败后 runtime 必须从磁盘重开读侧句柄（实际节点数 {}）",
+        status.node_count
+    );
+    let hot = orchestrator
+        .runtime_mut()
+        .query(page_query_request(PAGE_A))
+        .expect("prepare 失败后 runtime 必须仍然可查询");
+    assert!(
+        serde_json::to_string(&hot.result).is_ok(),
+        "查询结果必须可序列化（说明读路径真的走通了）"
+    );
+
+    // 修回正确绑定后，下一轮必须正常完成。
+    let mut orchestrator = DiffRefreshOrchestrator::new(
+        fixture.manager.clone(),
+        fixture.session_dir.clone(),
+        fixture
+            .manager
+            .read_manifest("s1")
+            .expect("read manifest after failure"),
+        Box::new(FixtureMetaFilesChangeSource::from_json_str(
+            &dirty_page_a_events(),
+        )?),
+        Box::new(provider_after_dirty_a()),
+        fixture.load_runtime(),
+    );
+    orchestrator.set_one_shot_mode(true);
+    let recovered = orchestrator.refresh_once()?;
+    assert!(
+        recovered.persisted,
+        "绑定修回后下一轮必须正常落库：{recovered:?}"
+    );
+    let persisted = fixture.persisted();
+    assert!(
+        persisted.graph.iter().any(|line| line.contains("p2-3-a1")),
+        "恢复轮的内容必须落进 durable 图"
+    );
+    Ok(())
 }

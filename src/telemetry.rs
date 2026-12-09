@@ -193,12 +193,24 @@ pub fn runtime_query_span(
         "metadata_checker.human" = human,
         "metadata_checker.graph.nodes" = graph_nodes,
         "metadata_checker.graph.edges" = graph_edges,
+        "metadata_checker.graph.backend_unavailable" = tracing::field::Empty,
         "metadata_checker.status" = tracing::field::Empty,
         "metadata_checker.timing.query_compute_ms" = tracing::field::Empty,
         "metadata_checker.timing.serialize_ms" = tracing::field::Empty,
         "metadata_checker.timing.total_ms" = tracing::field::Empty,
         "metadata_checker.output.bytes" = tracing::field::Empty,
     )
+}
+
+/// 记录「图后端不可用」：span 上的节点/边计数是占位 0，不是空库。
+///
+/// 为什么需要单独一条记录：`metadata_checker.graph.nodes` / `.edges` 是 `u64`，
+/// 表达不了「没有这个值」。后端处于 `Closed`（句柄被取走、尚未装回）或读计数
+/// 失败时，只报 `0/0` 会被看板读成「库是空的」——那正是最难查的那类症状。
+/// 因此这条字段是**存在即异常**的标记，与 `metadata_checker.status` 正交。
+#[cfg(feature = "telemetry")]
+pub fn record_graph_backend_unavailable(span: &tracing::Span, reason: &str) {
+    span.record("metadata_checker.graph.backend_unavailable", reason);
 }
 
 /// 记录 graph 加载结果。

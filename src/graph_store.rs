@@ -615,8 +615,14 @@ impl IndexedGraph {
     /// 无事务边界（诚实记录，不在本包修）：grafeo 提交是逐条直写，中途失败会留下
     /// 部分落库的侧状态；而 grafeo 的候选 `prepare` 本身就是直写，所以 synchronous
     /// 路径在 `persist` 失败时，候选文件里可能已有一份未带 checkpoint 的图。
-    /// 重放靠「checkpoint 未推进 ⇒ 下一轮同一批事件重投」收敛；崩溃恢复与按
-    /// `origin_file` 的孤儿清理是 P2-4。
+    ///
+    /// **不要把「下一轮重投」读成「下一轮一定修好」**（与
+    /// `scanner::indexer::apply_ownership_changes` 的无事务边界一节同口径）：
+    /// `persist_index` 里 checkpoint 的写入排在 `sync_ownership_records` **之前**，
+    /// 若在 checkpoint 之后、账本同步之前失败，而源文件自那次提交以来没有再变脏，
+    /// 下一轮 `diff_file_states` 会对全部文件走 no-op 出口——既不进重建分支、也
+    /// 不重算账本，于是**不会**自动收敛。只有源文件再次变脏、或走强制重建，图
+    /// 与账本才会一致。彻底的崩溃恢复与按 `origin_file` 的孤儿清理是 P2-4。
     pub fn persist_commit(&mut self, commit: &IndexCommit) -> GraphStoreResult<PersistReport> {
         match self {
             #[cfg(feature = "cli-local")]

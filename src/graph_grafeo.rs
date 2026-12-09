@@ -22,8 +22,12 @@
 //!
 //! M59 S2 P2-1 起，本模块还承载 **ownership 落盘层**（项目绑定 marker + 来源账本）：
 //! 与 `graph_redb` 的 `open_with_ownership` / `replace_ownership_ledgers` /
-//! `ownership_ledgers` 同名能力，落在同一批 `IndexState` 节点上。扫描编排侧
-//! （`src/scanner/`）此包不动，`.grafeo` + ownership 的入口仍 fail-closed。
+//! `ownership_ledgers` 同名能力，落在同一批 `IndexState` 节点上。
+//!
+//! P2-2 之后扫描编排（`src/scanner/`）也接了这条落盘层，P2-3 又把候选图与提交
+//! 抽象成后端无关的契约，因此 `.grafeo` + ownership 的扫描 / 候选 / 提交 / runtime
+//! 读侧**都已打通**；唯一的例外是 ownership 绑定语义只对已绑定库成立，未绑定
+//! 入口进绑定库仍按 `GRAPH_PROJECT_BINDING_REQUIRED` 拒载（那是设计，不是缺口）。
 
 use crate::diff_refresh::DiffRefreshCheckpoint;
 use crate::graph::{Edge, FileState, Node, NodeType};
@@ -1426,9 +1430,15 @@ impl IndexStateStore for GrafeoGraphStore {
 
         // M59 S2 P2-1：账本与 marker 的落盘排在侧状态之后、清脏集合之前。
         // 排在侧状态之后的理由：账本是「这些文件贡献了哪些事实」的记录，
-        // 事实本身（节点/边/file_states）先落到库里，账本才有指向的对象；
-        // 万一账本写失败，留下的也只是「图新、账本旧」，下轮全量重放即可收敛。
+        // 事实本身（节点/边/file_states）先落到库里，账本才有指向的对象。
         // 非 ownership 句柄在这里是 no-op，普通扫描不受影响。
+        //
+        // **失败边界照实写**：账本写失败留下的是「图新、账本旧」，但**不会**
+        // 自动收敛——checkpoint 已经在上一步写进去了，而源文件若没有再变脏，
+        // 下一轮 `diff_file_states` 会对全部文件走 no-op 出口，既不重建也不重算
+        // 账本。只有源文件再次变脏、或强制重建才会一致；崩溃恢复留给 P2-4。
+        // 这与 `graph_store::IndexedGraph::persist_commit` 与
+        // `scanner::indexer::apply_ownership_changes` 的无事务边界一节同口径。
         self.sync_ownership_records()?;
 
         self.dirty_nodes.clear();

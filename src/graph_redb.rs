@@ -2337,9 +2337,9 @@ impl IndexStateStore for GraphDB {
     }
 
     fn persist_index(&mut self, commit: IndexCommit) -> GraphStoreResult<IndexReport> {
-        GraphDB::persist_commit(self, &commit).map_err(|e| GraphStoreError::WriteFailed {
-            reason: format!("{}", e),
-        })?;
+        // 与 `PersistCommitStore` 走同一个翻译函数：扫描侧与 diff-refresh 侧
+        // 看到同一份错误码口径，不会一条通路报 STALE、另一条报 WRITE_FAILED。
+        GraphDB::persist_commit(self, &commit).map_err(persist_error_to_store_error)?;
         Ok(IndexReport {
             indexed: commit.file_states.len(),
             unchanged: commit
@@ -2362,10 +2362,41 @@ impl crate::graph_store::PersistCommitStore for GraphDB {
         &mut self,
         commit: &crate::graph_store::IndexCommit,
     ) -> GraphStoreResult<crate::graph_store::PersistReport> {
-        GraphDB::persist_commit(self, commit).map_err(|error| GraphStoreError::WriteFailed {
-            reason: format!("{error:#}"),
-        })
+        GraphDB::persist_commit(self, commit).map_err(persist_error_to_store_error)
     }
+}
+
+/// 把 `GraphDB::persist_commit` 的 `anyhow::Error` 翻译成结构化 `GraphStoreError`。
+///
+/// 为什么不能一律塌成 `GraphStoreError::WriteFailed`（`GRAPH_DB_WRITE_FAILED`）：
+/// 提交链路上有几类**语义完全不同**的失败，调用方（以及诊断层）是**按错误码
+/// 分流**的——
+/// - `GRAPH_OWNERSHIP_SCHEMA_STALE`：库的 marker 残缺/版本不符，只能从源重建；
+/// - `GRAPH_PROJECT_BINDING_REQUIRED` / `GRAPH_PROJECT_BINDING_MISMATCH`：打开
+///   方式不对（没带绑定 / 带错绑定），换个入口就好，库本身没坏。
+///
+/// 把这三类压成「写失败」会让上层失去可执行的下一步：既没法提示「用绑定入口
+/// 重开」，也分不清「库坏了」与「入口错了」。因此这里先按稳定前缀还原成
+/// `InvalidArgument`（message 原样保留错误码前缀，下游按前缀分流的口径不变），
+/// 其余的才落 `WriteFailed`。
+///
+/// 前缀判定而不是 `downcast`：这几类错误来自 `anyhow::bail!` / `ensure!`
+/// 的字符串，没有可 downcast 的具体类型；而前缀是两后端共用的稳定契约
+/// （`graph_grafeo` 的 `ownership_stale` 同口径）。
+fn persist_error_to_store_error(error: anyhow::Error) -> GraphStoreError {
+    let message = format!("{error:#}");
+    const STABLE_PREFIXES: [&str; 3] = [
+        "GRAPH_OWNERSHIP_SCHEMA_STALE",
+        "GRAPH_PROJECT_BINDING_REQUIRED",
+        "GRAPH_PROJECT_BINDING_MISMATCH",
+    ];
+    if STABLE_PREFIXES
+        .iter()
+        .any(|prefix| message.contains(prefix))
+    {
+        return GraphStoreError::InvalidArgument { message };
+    }
+    GraphStoreError::WriteFailed { reason: message }
 }
 
 // M59-3 C2：redb 与 grafeo 共享同一条非 ownership 扫描编排，

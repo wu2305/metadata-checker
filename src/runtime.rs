@@ -224,6 +224,13 @@ impl RuntimeGraphBackend {
     /// 库里有冲突账本、status 却说没有。改走 `OwnershipStore` 契约后两后端同口径：
     /// 有账本给账本，没有给 `None`（**不是空账本**，两者的区别是「未启用
     /// ownership」与「启用了但还没扫到任何文件」）。
+    ///
+    /// `Closed` 同样给 `None`——但要分清它与上面两种 `None` 的区别：句柄被取走
+    /// 时这条通道**没有结论**（读不了账本），而 `None` 的既有语义是「未启用
+    /// ownership」。这不会把冲突静默伪装成空集：refresh 窗口内不得读 runtime 图
+    /// 由编排器顺序保证，窗口外的 `Closed` 已经由 [`Self::reopen_graph_backend`]
+    /// 之外的所有路径堵死（见 `CLOSED_BACKEND_MESSAGE` 的说明），读到冲突的地方
+    /// 不会停在 `Closed`。
     pub fn ownership_ledgers(
         &self,
     ) -> Option<&std::collections::BTreeMap<String, crate::ownership::FileContributionLedger>> {
@@ -349,7 +356,10 @@ impl RuntimeGraphBackend {
     ///
     /// 为什么落在这里而不是 `Drop`：grafeo 的 `close()` 落 checkpoint 并释放
     /// 文件锁，`Drop` 里既没法报告失败、也没法把失败挂进 `load_diagnostics`。
-    /// 只在已知的替换点显式调用，责任边界清楚。
+    /// 只在两个已知的替换点显式调用，责任边界清楚：
+    /// - `install_replacement`：新句柄接手同一路径之前；
+    /// - [`GraphRuntime::release_graph_lock`]：diff-refresh 本轮先交还读侧句柄，
+    ///   让同一个进程内的候选 `prepare` 能拿到那把独占锁。
     ///
     /// redb 分支直接放行：redb 的写入在事务提交时已落盘，没有常驻文件锁，
     /// 也没有需要 checkpoint 的 WAL。
@@ -977,6 +987,54 @@ impl GraphRuntime {
         })
     }
 
+    /// 构造一个**只用于填充「图后端释放窗口」的占位 runtime**。
+    ///
+    /// 之所以要这个构造器：diff-refresh 在 `release_graph_lock()` 之后要把
+    /// runtime 临时移进 `RefCell`（窗口里既要 `&runtime` 又要 `&mut runtime`，
+    /// 而兜底重开的 `Drop` 又拿不到 `&mut self`），`std::mem::swap` 需要一个
+    /// 同类型的临时值。
+    ///
+    /// 占位值的特点，与其说「约束」不如说「既然窗口内不许读它，就别假装它
+    /// 能读」：
+    /// - 图后端是 `Closed`（碰它就把 `GRAPH_BACKEND_CLOSED` 报出来）；
+    /// - `load_count == 0`、无 read model、无诊断、无来源冲突；
+    /// - **保留** `graph_db_path` 与项目目录，因为窗口内真正要读的只有路径；
+    ///   绑定与运行模式由调用方在换回真 runtime 之后才需要，占位值不填免得
+    ///   让人以为窗口里能读到它们。
+    ///
+    /// 不要用它当「空 runtime」：它不是加载失败的结果，也不该出现在窗口之外。
+    pub fn placeholder_for_release_window(graph_db_path: &Path) -> Self {
+        Self {
+            graph: RuntimeGraphBackend::Closed,
+            graph_db_path: graph_db_path.to_path_buf(),
+            project_binding: None,
+            project_dir: graph_db_path.parent().map(|parent| parent.to_path_buf()),
+            loaded_at: SystemTime::now(),
+            graph_file_mtime: None,
+            graph_file_size: 0,
+            load_count: 0,
+            graph_load_ms: 0,
+            reload_count: 0,
+            last_reload_error: None,
+            graph_fingerprint: GraphFingerprint {
+                path: graph_db_path.to_path_buf(),
+                mtime: None,
+                size: 0,
+                content_prefix_hash: 0,
+            },
+            dense_snapshot: None,
+            dense_snapshot_build_ms: 0,
+            availability_facts_build_ms: 0,
+            page_dependency_index_build_ms: 0,
+            dense_snapshot_enabled: false,
+            runtime_mode: RuntimeMode::OneShot,
+            read_model: None,
+            read_model_build_ms: 0,
+            load_diagnostics: Vec::new(),
+            ownership_conflicts: Vec::new(),
+        }
+    }
+
     /// 兼容旧签名：从 graph_db_path.parent() 推导 project_dir
     pub fn load(graph_db_path: impl AsRef<Path>) -> Result<Self> {
         Self::load_with_project_dir(graph_db_path, None::<&Path>)
@@ -1309,19 +1367,80 @@ impl GraphRuntime {
     /// 由 install 装回来。这与 redb 无关：redb 的锁是 `acquire_graph_db_lock`
     /// 那种「短持有」的写锁，runtime 的只读句柄不占它。
     ///
-    /// 返回 Err 只表示**关闭本身**失败（checkpoint 未落），不影响调用方继续——
-    /// 见 `diff_refresh` 编排器里的降级处理。
-    pub fn release_graph_lock(&mut self) -> Result<()> {
+    /// 本方法**不返回 `Result`**：关闭失败一律降级成
+    /// `GRAPH_BACKEND_CLOSE_FAILED` 诊断挂到 `load_diagnostics` 上（见
+    /// [`Self::close_current_graph_backend`]）。早先的签名带 `Result` 但三个分支
+    /// 恒返回 `Ok(())`，注释却写「失败返回 Err、编排器有降级处理」——那是个
+    /// 只会误导调用方的装饰性返回值，已去掉。
+    ///
+    /// **不变式**：返回后 `self.graph` 处于 `Closed`。调用方必须保证在
+    /// [`Self::install_replacement`] 或 [`Self::reopen_graph_backend`] 之前
+    /// **不读** runtime 图——`Closed` 上所有读路径都响亮报
+    /// `GRAPH_BACKEND_CLOSED`，不会静默返回空图。
+    pub fn release_graph_lock(&mut self) {
         match &self.graph {
-            RuntimeGraphBackend::Redb(_) => Ok(()),
+            RuntimeGraphBackend::Redb(_) => {}
             #[cfg(feature = "grafeo-store")]
-            RuntimeGraphBackend::Grafeo(_) => {
-                self.close_current_graph_backend();
-                Ok(())
-            }
+            RuntimeGraphBackend::Grafeo(_) => self.close_current_graph_backend(),
             // 已经释放过：幂等，不重复关闭。
-            RuntimeGraphBackend::Closed => Ok(()),
+            RuntimeGraphBackend::Closed => {}
         }
+    }
+
+    /// 从磁盘重开读侧句柄，把 `Closed` 的 runtime 拉回可用状态。
+    ///
+    /// 为什么需要这条出口：[`Self::release_graph_lock`] 之后，`prepare` /
+    /// `prepare_replacement` / `persist` 任何一步失败都会让本轮提前返回，而那些
+    /// 失败点里**没有候选图可以装回去**——候选图可能压根没打开，也可能已经在
+    /// 失败路径上被丢弃。少了这条出口，`Closed` 就是永久的：之后每一轮 refresh
+    /// 与每一次查询都只报 `GRAPH_BACKEND_CLOSED`，进程只能重启。
+    ///
+    /// 重开而不是回滚到旧句柄：旧句柄已经在 `release_graph_lock` 里 `close()` 掉
+    /// （grafeo 的关闭不可逆，文件锁与 WAL 归属已交还），能拿回来的只有磁盘上的
+    /// 那一份。因此**重开读回的是 durable 的真实内容**，不是被丢掉的内存态——
+    /// 这正是同步 `persist` 失败后需要的结果：活图与 durable 一致，下一轮同一批
+    /// 事件重新投递把差补齐（checkpoint 未推进）。
+    ///
+    /// 打开方式与加载期完全同源（[`Self::open_grafeo_graph_backend`] /
+    /// `GraphDB::open_*`），不是「随手 `open` 一下」：错绑定、未绑定、marker 残缺
+    /// 的库在这里仍然被拒载。
+    ///
+    /// 重开失败时 runtime 依然停在 `Closed`（没有更好的状态可选），错误原样上抛
+    /// ——静默降级成某个默认后端才是真正会把「库读不到」伪装成「库是空的」。
+    ///
+    /// 只在 `Closed` 上动作：`Redb` / `Grafeo` 分支是 no-op（幂等），避免调用方
+    /// 用「恢复」当成「重开一个已经好着的句柄」——那会多开一个句柄、撞上 grafeo
+    /// 的独占文件锁。
+    ///
+    /// 返回 `true` 表示确实重开了一个句柄，`false` 表示原本就可用（no-op）。
+    pub fn reopen_graph_backend(&mut self) -> Result<bool> {
+        if !matches!(self.graph, RuntimeGraphBackend::Closed) {
+            return Ok(false);
+        }
+        let reopened = if crate::graph_store::is_grafeo_db_path(&self.graph_db_path) {
+            Self::open_grafeo_graph_backend(&self.graph_db_path, self.project_binding.as_ref())?
+        } else {
+            RuntimeGraphBackend::Redb(match self.project_binding.as_ref() {
+                Some(binding) => {
+                    GraphDB::open_readonly_with_ownership(&self.graph_db_path, binding).map_err(
+                        |error| {
+                            anyhow::anyhow!("GraphDB bound reopen failed: {error:#}")
+                        },
+                    )?
+                }
+                None => GraphDB::open_or_diagnostic(&self.graph_db_path).map_err(|e| {
+                    anyhow::anyhow!(
+                        "GraphDB reopen failed: {}",
+                        serde_json::to_string(&e).unwrap_or_default()
+                    )
+                })?,
+            })
+        };
+        self.graph = reopened;
+        // 重开的句柄来自 durable，图内容可能与 `Closed` 之前的活图不同（正是
+        // 失败轮的意义），账本与冲突结论必须按新句柄重算，不能留着旧口径。
+        self.refresh_ownership_conflicts();
+        Ok(true)
     }
 
     /// 关闭当前图后端句柄，把关闭失败降级为 `GRAPH_BACKEND_CLOSE_FAILED` 诊断。
@@ -1360,6 +1479,25 @@ impl GraphRuntime {
         scanner_diagnostics: Vec<crate::output::Diagnostic>,
     ) {
         replace_scanner_diagnostics_segment(&mut self.load_diagnostics, scanner_diagnostics);
+    }
+
+    /// M59 S2 P2-3 复核（P0-1）：重开读侧句柄失败时记录稳定 warning。
+    ///
+    /// 走到这里意味着 runtime 将在进程剩余生命周期内持续不可用（所有读路径
+    /// 报 `GRAPH_BACKEND_CLOSED`），所以必须留下诊断，而不是只把错误吞进
+    /// 一次性的 `Err`。同 code 先移除再追加，重复失败不堆叠。
+    pub fn mark_graph_backend_reopen_failed(&mut self, error: &anyhow::Error) {
+        self.load_diagnostics
+            .retain(|diag| diag.code != crate::diagnostics::CODE_GRAPH_BACKEND_REOPEN_FAILED);
+        self.load_diagnostics
+            .push(crate::diagnostics::envelope_diagnostic(
+                crate::diagnostics::CODE_GRAPH_BACKEND_REOPEN_FAILED,
+                1,
+                crate::output::schema::Location::default(),
+                format!(
+                    "Graph backend handle could not be reinstalled after the diff-refresh replacement window; every further query will fail with {CLOSED_BACKEND_MESSAGE}: {error:#}"
+                ),
+            ));
     }
 
     /// M58.3 复核返修：live scanner 诊断缓存刷新失败时记录稳定 warning。
@@ -1499,15 +1637,23 @@ impl GraphRuntime {
         #[cfg(feature = "telemetry")]
         let command_label = format!("{:?}", request.command);
         #[cfg(feature = "telemetry")]
+        let (telemetry_nodes, telemetry_edges, telemetry_unavailable) = self.telemetry_graph_sizes();
+        #[cfg(feature = "telemetry")]
         let query_span = crate::telemetry::runtime_query_span(
             &command_label,
             &request.target,
             &request.budget,
             request.intent.as_deref(),
             request.human,
-            crate::graph_store::GraphReadStore::node_count(&self.graph).unwrap_or_default(),
-            crate::graph_store::GraphReadStore::edge_count(&self.graph).unwrap_or_default(),
+            telemetry_nodes,
+            telemetry_edges,
         );
+        // C-P1-1：图后端不可用时把原因挂到 span 上，`0/0` 不再孤零零地看起来
+        // 像空库。
+        #[cfg(feature = "telemetry")]
+        if let Some(reason) = telemetry_unavailable.as_deref() {
+            crate::telemetry::record_graph_backend_unavailable(&query_span, reason);
+        }
         #[cfg(feature = "telemetry")]
         let _query_guard = query_span.enter();
 
@@ -1962,27 +2108,88 @@ impl GraphRuntime {
     }
 
     /// 获取当前 runtime 状态快照
+    ///
+    /// M59 S2 P2-3 复核（C-P1-1）：图后端读不出计数时**不再**用
+    /// `unwrap_or_default()` 把它铺成 `0/0`。`0/0` 与「空库」在消费侧无法区分，
+    /// 而 `Closed` 恰恰不是空库——它是「句柄被取走、这一轮还没装回来」。把
+    /// `GRAPH_BACKEND_CLOSED` 写进 `last_reload_error` 是唯一能让调用方看见真相
+    /// 的字段（`node_count` / `edge_count` 的类型不能再变成 `Option`，那会改机器
+    /// 契约）。计数仍报 0，但不再是「看起来像空库的 0」。
     pub fn status(&self) -> RuntimeStatus {
         let loaded_at_secs = self
             .loaded_at
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        // 两个计数要么都读到，要么都记不可用：只报「节点 0、边 3」这种半真
+        // 结果比报错更难查。
+        let (node_count, edge_count, backend_error) =
+            match (
+                crate::graph_store::GraphReadStore::node_count(&self.graph),
+                crate::graph_store::GraphReadStore::edge_count(&self.graph),
+            ) {
+                (Ok(nodes), Ok(edges)) => (nodes, edges, None),
+                (node_error, edge_error) => (
+                    0,
+                    0,
+                    Some(format!(
+                        "GRAPH_BACKEND_UNAVAILABLE: status counts unavailable: {}{}",
+                        node_error
+                            .err()
+                            .map(|error| format!("node_count: {error}; "))
+                            .unwrap_or_default(),
+                        edge_error
+                            .err()
+                            .map(|error| format!("edge_count: {error}"))
+                            .unwrap_or_default(),
+                    )),
+                ),
+            };
         RuntimeStatus {
             graph_db_path: self.graph_db_path.clone(),
             loaded_at: loaded_at_secs,
             load_count: self.load_count,
             reload_count: self.reload_count,
-            node_count: crate::graph_store::GraphReadStore::node_count(&self.graph)
-                .unwrap_or_default(),
-            edge_count: crate::graph_store::GraphReadStore::edge_count(&self.graph)
-                .unwrap_or_default(),
+            node_count,
+            edge_count,
             graph_file_mtime: self.graph_file_mtime,
             graph_file_size: self.graph_file_size,
-            last_reload_error: self.last_reload_error.clone(),
+            // 图后端不可用的原因不能被「上次 reload 成功」抹掉：两者同时存在时
+            // 都要报，先报不可用（它是当下事实，reload 错误是历史）。
+            last_reload_error: backend_error.or_else(|| self.last_reload_error.clone()),
             runtime_mode: self.runtime_mode,
             read_model_ready: self.read_model.is_some(),
             load_diagnostics: self.load_diagnostics.clone(),
+        }
+    }
+
+    /// telemetry 用的图规模：读不到就如实标不可用，不报 `0/0`。
+    ///
+    /// span 字段是 `u64`，没法表达「没有值」，因此不可用时把节点/边都记 0 并
+    /// **额外**把原因写进 `metadata_checker.graph.backend_unavailable` 字段——
+    /// 只看计数的看板会把 `0/0` 读成空库，带上这条字段就不会。
+    ///
+    /// 门控 `any(telemetry, cli-local)`：生产构建靠前者，回归测试（只开
+    /// `cli-local`）要能直接断言这条出口，否则「不可用不报 0/0」就成了无法
+    /// 用测试证明的口头承诺。函数体不依赖 telemetry 的任何设施。
+    #[cfg(any(feature = "telemetry", feature = "cli-local"))]
+    fn telemetry_graph_sizes(&self) -> (usize, usize, Option<String>) {
+        match (
+            crate::graph_store::GraphReadStore::node_count(&self.graph),
+            crate::graph_store::GraphReadStore::edge_count(&self.graph),
+        ) {
+            (Ok(nodes), Ok(edges)) => (nodes, edges, None),
+            (node_error, edge_error) => (
+                0,
+                0,
+                Some(
+                    node_error
+                        .err()
+                        .map(|error| format!("{error}"))
+                        .or_else(|| edge_error.err().map(|error| format!("{error}")))
+                        .unwrap_or_else(|| CLOSED_BACKEND_MESSAGE.to_string()),
+                ),
+            ),
         }
     }
 }

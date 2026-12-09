@@ -480,7 +480,7 @@ fn prepare_on_grafeo_path_builds_candidate_and_persists() {
     let grafeo_db = grafeo_path(&dir);
     let redb_db = redb_path(&dir);
 
-    let mut prepared = ProjectIndexer::prepare(&project, &grafeo_db).expect("grafeo candidate");
+    let prepared = ProjectIndexer::prepare(&project, &grafeo_db).expect("grafeo candidate");
     assert!(
         matches!(prepared.graph, IndexedGraph::Grafeo(_)),
         "候选图必须是 grafeo 后端，而不是被降级成 redb"
