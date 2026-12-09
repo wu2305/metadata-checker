@@ -562,9 +562,9 @@ impl DiffRefreshOrchestrator {
         // 异常 `Drop`）用 `std::mem::replace` 把真 runtime 换回 `self.runtime`，
         // `Drop` 之后再访问 `self.runtime` 才是安全的。因此下面每一处
         // `self.runtime` 的用法都必须在窗口关闭之后。
-        let runtime_cell = Rc::new(RefCell::new(
-            GraphRuntime::placeholder_for_release_window(&self.graph_db_path),
-        ));
+        let runtime_cell = Rc::new(RefCell::new(GraphRuntime::placeholder_for_release_window(
+            &self.graph_db_path,
+        )));
         std::mem::swap(&mut self.runtime, &mut runtime_cell.borrow_mut());
         let lock_guard = GraphLockReleaseGuard::acquire(Rc::clone(&runtime_cell));
         // 窗口体的每一处 `?` 都在这里被接住：先让 guard 的 `Drop` 把句柄装回去，
@@ -937,10 +937,7 @@ impl DiffRefreshOrchestrator {
     /// 只是一份占位值。写成 `&RefCell<GraphRuntime>` 而不是 `&mut GraphRuntime`：
     /// pending commit 是 `&mut self` 的借用，同时还要可变借用 runtime，两者都
     /// 在 `self` 之外/之内分不开，只能按需借。
-    fn persist_pending(
-        &mut self,
-        runtime: &Rc<RefCell<GraphRuntime>>,
-    ) -> Result<PersistReport> {
+    fn persist_pending(&mut self, runtime: &Rc<RefCell<GraphRuntime>>) -> Result<PersistReport> {
         let commit = self
             .pending_commit
             .as_mut()
@@ -1038,10 +1035,7 @@ impl DiffRefreshOrchestrator {
     /// 里调用它，那时 `self.runtime` 只是一份占位值。读占位值的结果是
     /// `GRAPH_BACKEND_CLOSED` → 走失败分支 → 旧（空）缓存被留下，于是 live 诊断
     /// 在整轮里是空的：这正是「窗口内读 `self.runtime`」那类静默 bug。
-    fn refresh_live_scanner_diagnostics(
-        &mut self,
-        runtime: &Rc<RefCell<GraphRuntime>>,
-    ) {
+    fn refresh_live_scanner_diagnostics(&mut self, runtime: &Rc<RefCell<GraphRuntime>>) {
         let result = (|| -> Result<Vec<crate::output::Diagnostic>> {
             // `Ref` 必须落成 `let`：写成 `runtime.borrow().graph...` 时它活到语句末，
             // 而同一条语句的 `?` 提前返回会让 `Ref` 在返回途中才释放——外层随后
