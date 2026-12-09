@@ -1136,7 +1136,8 @@ impl DiffRefreshOrchestrator {
                 entries.retain(|(path, _)| !staged_paths.contains(path.as_str()));
                 entries.extend(staged);
             }
-            let entries = Self::merge_scanner_diagnostic_sources(&entries, pending, pending_deleted);
+            let entries =
+                Self::merge_scanner_diagnostic_sources(&entries, pending, pending_deleted);
             ProjectIndexer::merge_scanner_diagnostic_entries(&entries)
                 .context("merge live scanner diagnostic entries")
         })();
