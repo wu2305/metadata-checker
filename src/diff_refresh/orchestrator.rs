@@ -183,8 +183,12 @@ impl Drop for GraphLockReleaseGuard {
         let Ok(mut runtime) = self.runtime.try_borrow_mut() else {
             return;
         };
+        eprintln!("DEBUG-GUARD-DROP started");
         if let Err(error) = runtime.reopen_graph_backend() {
+            eprintln!("DEBUG-GUARD-DROP reopen failed: {error:#}");
             runtime.mark_graph_backend_reopen_failed(&error);
+        } else {
+            eprintln!("DEBUG-GUARD-DROP reopened ok");
         }
     }
 }
