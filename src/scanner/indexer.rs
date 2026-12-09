@@ -782,7 +782,7 @@ fn collect_incident_edges(
 /// M59 S2 P2-2 起 ownership 扫描也走这两个实现：账本读写由
 /// [`crate::graph_store::OwnershipStore`] 承担（图侧借用上直接调用），
 /// 本 trait 不再需要回退具体类型。
-pub(crate) trait IndexScanStore:
+pub trait IndexScanStore:
     GraphReadStore + GraphWriteStore + IndexStateStore + crate::graph_store::GraphStoreWithOwnership
 {
     /// 全库 per-file scanner 诊断计数 entry

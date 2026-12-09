@@ -25,7 +25,7 @@ use metadata_checker::graph_store::{
 };
 use metadata_checker::ownership::{FileContributionLedger, ProjectBinding};
 use metadata_checker::scanner::IndexReportWithDiagnostics;
-use metadata_checker::scanner::indexer::ProjectIndexer;
+use metadata_checker::scanner::indexer::{IndexScanStore, ProjectIndexer};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -174,7 +174,11 @@ fn graph_lines(store: &impl GraphReadStore) -> (Vec<String>, Vec<String>) {
 }
 
 /// 侧状态快照（file states + scanner 诊断 entry），两个入口共用。
-fn side_state_lines(store: &impl IndexStateStore) -> (Vec<String>, Vec<String>) {
+///
+/// 诊断 entry 的读口只在 `IndexScanStore` 上（`IndexStateStore` 没有），所以签名
+/// 取 `IndexScanStore`：它已把 `GraphReadStore`/`GraphWriteStore`/`IndexStateStore`
+/// 收成 supertrait。
+fn side_state_lines(store: &impl IndexScanStore) -> (Vec<String>, Vec<String>) {
     // file_state 逐字段展开：`node_ids` 也要比——只比 hash/size 的话，
     // 「两个后端都把 node_ids 记成空」这类一致地错不会被发现。
     let mut file_state_lines: Vec<String> = store
@@ -211,7 +215,7 @@ fn side_state_lines(store: &impl IndexStateStore) -> (Vec<String>, Vec<String>) 
 }
 
 fn collect(
-    store: &(impl GraphReadStore + OwnershipStore + IndexStateStore),
+    store: &(impl GraphReadStore + OwnershipStore + IndexScanStore),
 ) -> (
     Vec<String>,
     Vec<String>,
@@ -277,7 +281,7 @@ fn collect(
 /// `ledgers` 恒为空——`facts_of` 要求 `ownership_ledgers()` 存在，普通库返回
 /// `None` 会 panic，所以不能直接复用它。结构体复用是为了让「被拒前后」的比对
 /// 直接复用同一批断言口径。
-fn facts_of_plain(store: &(impl GraphReadStore + IndexStateStore)) -> StoreFacts {
+fn facts_of_plain(store: &impl IndexScanStore) -> StoreFacts {
     let (nodes, edges) = graph_lines(store);
     let (file_states, scanner_entries) = side_state_lines(store);
     StoreFacts {
@@ -290,7 +294,7 @@ fn facts_of_plain(store: &(impl GraphReadStore + IndexStateStore)) -> StoreFacts
 }
 
 /// 一个后端的全部可观测事实，两后端走同一份 [`collect`]。
-fn facts_of(store: &(impl GraphReadStore + OwnershipStore + IndexStateStore)) -> StoreFacts {
+fn facts_of(store: &(impl GraphReadStore + OwnershipStore + IndexScanStore)) -> StoreFacts {
     let (nodes, edges, ledgers, file_states, scanner_entries) = collect(store);
     StoreFacts {
         nodes,
