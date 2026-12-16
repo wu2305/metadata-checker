@@ -11,12 +11,13 @@
 //!
 //! 每个场景在 redb 与 grafeo 两个后端上各跑一遍（两者共用同一套扫描编排）。
 
-use metadata_checker::graph::{FileState, GraphDB, Node, NodeType};
+use metadata_checker::graph::{EdgeType, FileState, GraphDB, Node, NodeType};
 use metadata_checker::graph_grafeo::GrafeoGraphStore;
 use metadata_checker::graph_store::{
     GraphReadStore, GraphWriteStore, IndexCommit, IndexStateStore,
 };
-use metadata_checker::scanner::indexer::ProjectIndexer;
+use metadata_checker::ownership::ProjectBinding;
+use metadata_checker::scanner::indexer::{IndexScanStore, ProjectIndexer};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -98,25 +99,30 @@ fn plain_page(title: &str) -> String {
 /// 规范化快照：节点带全部属性，边按四元组加元数据，另附未解析引用的逐次记录。
 /// 比对内容而不是计数——计数挡不住「丢一条边同时多一条占位边」。
 fn snapshot(db: &Path) -> Vec<String> {
-    let mut lines = if db.extension().is_some_and(|ext| ext == "grafeo") {
-        graph_lines(&GrafeoGraphStore::open(db).expect("open grafeo"))
-    } else {
-        graph_lines(&GraphDB::open(db).expect("open redb"))
-    };
-    let entries = if db.extension().is_some_and(|ext| ext == "grafeo") {
-        GrafeoGraphStore::open(db)
-            .expect("open grafeo")
-            .load_scanner_diagnostic_entries()
-            .expect("entries")
-    } else {
-        GraphDB::open(db)
-            .expect("open redb")
-            .load_scanner_diagnostic_entries()
-            .expect("entries")
-    };
-    lines.extend(unresolved_records(&entries));
-    lines.sort();
-    lines
+    snapshot_with_binding(db, None)
+}
+
+fn snapshot_with_binding(db: &Path, binding: Option<&ProjectBinding>) -> Vec<String> {
+    fn read(store: &impl IndexScanStore) -> Vec<String> {
+        let mut lines = graph_lines(store);
+        lines.extend(unresolved_records(
+            &store.load_scanner_diagnostic_entries().expect("entries"),
+        ));
+        lines.sort();
+        lines
+    }
+
+    let grafeo = db.extension().is_some_and(|ext| ext == "grafeo");
+    match (grafeo, binding) {
+        (true, Some(binding)) => {
+            read(&GrafeoGraphStore::open_with_ownership(db, binding).expect("open bound grafeo"))
+        }
+        (false, Some(binding)) => {
+            read(&GraphDB::open_with_ownership(db, binding).expect("open bound redb"))
+        }
+        (true, None) => read(&GrafeoGraphStore::open(db).expect("open grafeo")),
+        (false, None) => read(&GraphDB::open(db).expect("open redb")),
+    }
 }
 
 fn graph_lines(store: &dyn GraphReadStore) -> Vec<String> {
@@ -286,7 +292,7 @@ fn target_appearing_later_turns_the_diagnostic_into_an_edge() {
         assert_eq!(
             incremental
                 .iter()
-                .any(|l| l.starts_with("N|param:ghost/order_id")),
+                .any(|l| l.starts_with("N|param:app/ghost.spg|order_id|")),
             true,
             "{backend}：目标存在时 link 参数节点照旧"
         );
@@ -401,12 +407,187 @@ fn rewriting_a_page_reparses_referrers_of_referrers() {
     }
 }
 
+/// 两个目录中同名页参数不串线；同一个目标页的两个调用方与页内赋值共用参数。
+#[test]
+fn link_params_are_scoped_to_target_paths_and_survive_independent_caller_changes() {
+    use serde_json::json;
+
+    const LEFT: &str = "param:app/left/detail.spg|order_id";
+    const RIGHT: &str = "param:app/right/detail.spg|order_id";
+    let caller = |targets: &[&str]| {
+        let actions: Vec<_> = targets.iter().enumerate().map(|(index, _)| json!({
+            "id": format!("go{index}"), "actionType": "link", "triggerType": "click",
+            "targetType": "app", "path": index, "data": [{"name": "order_id", "value": format!("{index}")}]
+        })).collect();
+        json!({
+            "referenceResources": targets,
+            "canvas": {"id": "canvas", "type": "canvas",
+                       "components": [{"id": "btn", "type": "button", "actions": actions}]}
+        })
+        .to_string()
+    };
+    let left_page = json!({
+        "canvas": {"id": "canvas", "type": "canvas", "components": [
+            {"id": "btn", "type": "button", "actions": [{"id": "set",
+             "actionType": "setParamValue", "triggerType": "click",
+             "params": [{"name": "order_id", "value": "42"}]}]}
+        ]}
+    })
+    .to_string();
+
+    for backend in BACKENDS {
+        for bound in [false, true] {
+            let dir = unique_dir("path-scoped-param");
+            let project = dir.join("proj");
+            let binding = ProjectBinding::new("param-scope").expect("binding");
+            let db = dir.join(backend);
+            let read = |path: &Path| snapshot_with_binding(path, bound.then_some(&binding));
+            let scan = |path: &Path| {
+                if bound {
+                    ProjectIndexer::scan_for_project(&project, path, &binding).expect("bound scan");
+                } else {
+                    ProjectIndexer::scan(&project, path).expect("legacy scan");
+                }
+            };
+
+            write(&project, "app/left/detail.spg", &left_page);
+            write(&project, "app/right/detail.spg", &plain_page("right"));
+            write(
+                &project,
+                "app/a.spg",
+                &caller(&["left/detail.spg", "right/detail.spg"]),
+            );
+            write(&project, "app/b.spg", &caller(&["left/detail.spg"]));
+            scan(&db);
+            let initial = read(&db);
+            for expected in [
+                format!("E|action:app/a.spg|btn|go0->{LEFT}|PassesParam|0|"),
+                format!("E|action:app/a.spg|btn|go1->{RIGHT}|PassesParam|1|"),
+                format!("E|action:app/b.spg|btn|go0->{LEFT}|PassesParam|0|"),
+                format!("E|action:app/left/detail.spg|btn|set->{LEFT}|ActionSetsParam|42|"),
+            ] {
+                assert_eq!(
+                    initial
+                        .iter()
+                        .filter(|line| line.starts_with(&expected))
+                        .count(),
+                    1,
+                    "{backend} / {bound}：要求依据边 {expected}; {initial:#?}"
+                );
+            }
+            assert_eq!(
+                initial
+                    .iter()
+                    .filter(|line| line.starts_with("N|param:"))
+                    .count(),
+                2
+            );
+
+            // 只改调用方；目标页文件与 B 仍在，清掉无人引用的 RIGHT 而不误删 LEFT。
+            write(&project, "app/a.spg", &plain_page("no actions"));
+            scan(&db);
+            let changed = read(&db);
+            assert_eq!(changed.iter().any(|line| line.contains(RIGHT)), false);
+            assert_eq!(
+                changed.iter().any(|line| line.starts_with(&format!(
+                    "E|action:app/b.spg|btn|go0->{LEFT}|PassesParam|0|"
+                ))),
+                true
+            );
+            let fresh_db = dir.join("fresh").join(backend);
+            std::fs::create_dir_all(fresh_db.parent().expect("parent")).expect("mkdir");
+            scan(&fresh_db);
+            assert_same("只改调用方", &read(&fresh_db), &changed);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// s3 库同时带着有边的旧参数和早先残留的无边旧参数；两个目标页均仍实际存在。
+#[test]
+fn scanner_upgrade_retires_both_live_and_orphan_legacy_link_params() {
+    let dir = unique_dir("s3-parameter-upgrade");
+    let project = dir.join("proj");
+    write(&project, "app/a.spg", &page_a());
+    write(&project, "app/b.spg", &plain_page("B"));
+    write(&project, "app/ghost.spg", &plain_page("G"));
+    let db = dir.join("graph.graphdb");
+    ProjectIndexer::scan(&project, &db).expect("scan");
+    let expected = snapshot(&db);
+    {
+        let mut store = GraphDB::open(&db).expect("open");
+        let mut states = store.load_file_states().expect("states");
+        for state in states.values_mut() {
+            state.file_hash = state.file_hash.replacen("s4-", "s3-", 1);
+        }
+        let canonical = "param:app/ghost.spg|order_id";
+        let legacy = "param:ghost/order_id";
+        let mut link = GraphReadStore::get_node_edges(&store, "action:app/a.spg|btn|go_x")
+            .expect("edges")
+            .expect("action")
+            .outgoing
+            .into_iter()
+            .find_map(|view| (view.edge.edge_type == EdgeType::PassesParam).then_some(view.edge))
+            .expect("pass edge");
+        assert_eq!(link.to, canonical);
+        GraphWriteStore::remove_nodes_by_ids(&mut store, &[canonical.to_string()])
+            .expect("remove s4 param");
+        let orphan = "param:b/stale";
+        for (id, path, name) in [
+            (legacy, "app/ghost.spg", "order_id"),
+            (orphan, "app/b.spg", "stale"),
+        ] {
+            store
+                .upsert_node(Node {
+                    id: id.to_string(),
+                    node_type: NodeType::Field,
+                    path: path.to_string(),
+                    name: name.to_string(),
+                    meta: None,
+                    origin_file: None,
+                })
+                .expect("plant s3 parameter");
+        }
+        link.to = legacy.to_string();
+        GraphWriteStore::add_edge(&mut store, link).expect("insert legacy edge");
+        IndexStateStore::persist_index(
+            &mut store,
+            IndexCommit {
+                file_states: states,
+                dirty_nodes: vec![legacy.to_string(), orphan.to_string()],
+                deleted_nodes: vec![canonical.to_string()],
+                checkpoint: None,
+                delta: None,
+                scanner_entries: vec![],
+                scanner_deleted_paths: vec![],
+            },
+        )
+        .expect("persist s3 graph");
+    }
+    assert_eq!(
+        snapshot(&db)
+            .iter()
+            .any(|line| line.contains("->param:ghost/order_id|PassesParam|")),
+        true
+    );
+    let report = ProjectIndexer::scan(&project, &db).expect("upgrade");
+    assert_eq!(report.dirty, 3);
+    assert_same("s3 升级", &expected, &snapshot(&db));
+    assert_eq!(
+        ProjectIndexer::scan(&project, &db)
+            .expect("scan again")
+            .dirty,
+        0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 把库改成旧语义版本留下的样子：指纹换成旧版本，并补回旧版本为 `ghost.spg` 留下的占位。
 fn plant_legacy_stubs<S: GraphWriteStore + IndexStateStore>(store: &mut S) {
     let mut states: HashMap<String, FileState> =
         IndexStateStore::load_file_states(store).expect("states");
     for state in states.values_mut() {
-        state.file_hash = state.file_hash.replacen("s3-", "s2-", 1);
+        state.file_hash = state.file_hash.replacen("s4-", "s2-", 1);
     }
     let stub = |id: &str, node_type: NodeType, name: &str| Node {
         id: id.to_string(),
