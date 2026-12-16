@@ -104,7 +104,9 @@ fn open_bound(db: &Path, binding: &ProjectBinding) -> Result<Box<dyn GraphReadSt
             db, binding,
         )?));
     }
-    Ok(Box::new(GraphDB::open_readonly_with_ownership(db, binding)?))
+    Ok(Box::new(GraphDB::open_readonly_with_ownership(
+        db, binding,
+    )?))
 }
 
 /// 逐次扫描、重新打开图库并查询，按源夹具单独判定本轮组件。
