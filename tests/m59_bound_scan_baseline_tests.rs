@@ -2,12 +2,13 @@
 #![cfg(feature = "cli-local")]
 
 use anyhow::{Context, Result, ensure};
-use metadata_checker::graph::GraphDB;
+use metadata_checker::graph::{EdgeType, GraphDB};
 use metadata_checker::graph_store::GraphReadStore;
 use metadata_checker::ownership::ProjectBinding;
 use serde::Deserialize;
 use serde_json::json;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -30,7 +31,7 @@ const TABLE: &str = include_str!("fixtures/m59_grafeo_source_facts/db/orders.tbl
 struct Workspace(PathBuf);
 
 impl Workspace {
-    fn new(backend: &str, extra_pages: usize, sample: usize) -> Result<Self> {
+    fn new(backend: &str, extra_pages: usize, sample: usize, fanout: bool) -> Result<Self> {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let root = std::env::temp_dir().join(format!(
             "m59-bound-scan-{backend}-{extra_pages}-{sample}-{}-{stamp}",
@@ -45,9 +46,11 @@ impl Workspace {
         fs::write(project.join("app/b.spg"), PAGE_B)?;
         fs::write(project.join("db/orders.tbl"), TABLE)?;
         if extra_pages > 0 {
-            fs::create_dir(project.join("extra"))?;
+            let prefix = if fanout { "app" } else { "extra" };
+            fs::create_dir_all(project.join(prefix))?;
+            let payload = if fanout { PAGE_A } else { PAGE_B };
             for index in 0..extra_pages {
-                fs::write(project.join(format!("extra/page-{index}.spg")), PAGE_B)?;
+                fs::write(project.join(format!("{prefix}/page-{index}.spg")), payload)?;
             }
         }
         Ok(work)
@@ -110,8 +113,14 @@ fn open_bound(db: &Path, binding: &ProjectBinding) -> Result<Box<dyn GraphReadSt
 }
 
 /// 逐次扫描、重新打开图库并查询，按源夹具单独判定本轮组件。
-fn run_sample(backend: &str, extra_pages: usize, sample: usize, emit: bool) -> Result<()> {
-    let work = Workspace::new(backend, extra_pages, sample)?;
+fn run_sample(
+    backend: &str,
+    extra_pages: usize,
+    sample: usize,
+    emit: bool,
+    fanout: bool,
+) -> Result<()> {
+    let work = Workspace::new(backend, extra_pages, sample, fanout)?;
     let project = work.project();
     let db = work.0.join(format!("project.{backend}"));
     let binding = ProjectBinding::new(PROJECT_REF.to_string())?;
@@ -135,7 +144,13 @@ fn run_sample(backend: &str, extra_pages: usize, sample: usize, emit: bool) -> R
         match stage {
             "cold_build" => assert_eq!(counts.dirty, counts.indexed),
             "unchanged" => assert_eq!(counts.dirty, 0),
-            _ => assert_eq!(counts.dirty > 0, true, "{backend} {stage}"),
+            "whitespace_only" => assert_eq!(counts.dirty, 1, "{backend} {stage}"),
+            "replace_stable_cardinality" => assert_eq!(
+                counts.dirty,
+                2 + if fanout { extra_pages } else { 0 },
+                "{backend} {stage}"
+            ),
+            _ => unreachable!(),
         }
         let cardinality = (counts.node_count, counts.edge_count);
         assert_eq!(
@@ -152,6 +167,16 @@ fn run_sample(backend: &str, extra_pages: usize, sample: usize, emit: bool) -> R
         let page_query_us = start.elapsed().as_micros();
         assert_eq!(output["summary"]["page_id"].as_str(), Some(PAGE));
 
+        let neighbors = graph.get_node_edges(PAGE)?.context("目标页邻接缺失")?;
+        assert_eq!(
+            neighbors
+                .incoming
+                .iter()
+                .filter(|view| view.edge.edge_type == EdgeType::EmbedsPage)
+                .count(),
+            1 + if fanout { extra_pages } else { 0 },
+            "{backend} {stage} 嵌入页引用数量"
+        );
         assert_eq!(graph.get_node(PAGE)?.is_some(), true);
         assert_eq!(graph.get_node(expected_label)?.is_some(), true);
         let other = if expected_label == OLD_LABEL {
@@ -162,10 +187,14 @@ fn run_sample(backend: &str, extra_pages: usize, sample: usize, emit: bool) -> R
         assert_eq!(graph.get_node(other)?.is_some(), false);
 
         if emit {
-            eprintln!(
+            // 直写 stderr 让通过的测试也保留结构化观测；没有性能阈值。
+            writeln!(
+                std::io::stderr().lock(),
                 "M59_BOUND_SCAN_BASELINE {}",
                 json!({
-                    "schema_version": "1.0",
+                    "schema_version": "1.1",
+                    "debug_assertions": cfg!(debug_assertions),
+                    "shape": if fanout { "fanout" } else { "independent" },
                     "backend": backend,
                     "extra_pages": extra_pages,
                     "sample": sample,
@@ -178,7 +207,7 @@ fn run_sample(backend: &str, extra_pages: usize, sample: usize, emit: bool) -> R
                     "reopen_bound_store_wall_us": reopen_us,
                     "first_page_query_wall_us": page_query_us
                 })
-            );
+            )?;
         }
     }
 
@@ -188,7 +217,18 @@ fn run_sample(backend: &str, extra_pages: usize, sample: usize, emit: bool) -> R
 #[test]
 fn bound_scan_smoke_follows_fixture_through_noop_and_same_count_replacement() -> Result<()> {
     for &backend in BACKENDS {
-        run_sample(backend, 0, 0, false)?;
+        run_sample(backend, 0, 0, false, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bound_scan_ci_diagnostic_curve_preserves_edges_and_dirty_scope() -> Result<()> {
+    for &backend in BACKENDS {
+        for extra_pages in [0, 64, 512] {
+            run_sample(backend, extra_pages, 0, true, false)?;
+        }
+        run_sample(backend, 512, 0, true, true)?;
     }
     Ok(())
 }
@@ -200,7 +240,7 @@ fn bound_scan_release_curve() -> Result<()> {
         for extra_pages in [0, 64, 512] {
             // 每个样本独立建库；不依赖前一个样本的最终状态。
             for sample in 0..5 {
-                run_sample(backend, extra_pages, sample, true)?;
+                run_sample(backend, extra_pages, sample, true, false)?;
             }
         }
     }
