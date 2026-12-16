@@ -902,3 +902,22 @@ Baseline impact: yes。
 2. **整图重建**：多来源账本聚合后，在内存中执行整图确定性重建（`rebuild_graph_from_ledgers`），确保跨文件边、共享目标生命周期（引用存在时保留占位节点，唯一引用者删除时回收）、页面局部模型隔离（同一 dwtable source 跨页不塌陷且不降为 PhysicalTable）与来源撤销的确定性语义；
 3. **全量持久化**：将重建后的整图全量持久化至底层图存储（redb/dense）。
 由于该机制取代了原有的旧细粒度图增量 patch 路径，旧增量持久化性能结论（如亚毫秒级局部 patch）不再适用，不得沿用旧增量性能结论。建图耗时与图整体规模相关，交接 M59-3/Grafeo 时以本轮整图重建/全量持久化为新的性能基线参照。
+
+## M59 项目绑定构图基线入口
+
+`m59_bound_scan_baseline_tests` 使用独立临时工作区，通过真实 `--build-graph --project-ref`
+入口构建 redb 和 Grafeo，覆盖首建、空刷、仅尾部空白、节点总数不变的组件 ID 替换。
+默认验收走三文件夹具，不对不同机器的耗时作断言。手工曲线用同一夹具加 0/64/512 个
+无关页面，逐个样本重新建库，保留全部逐次记录。
+
+在 CNB 工作区运行：
+
+```bash
+cargo test --test m59_bound_scan_baseline_tests
+cargo test --profile release-fast --test m59_bound_scan_baseline_tests -- --ignored --nocapture
+```
+
+`M59_BOUND_SCAN_BASELINE` JSON 分开记录 CLI 构图墙钟（含进程启动）、绑定只读图库重开、
+同句柄首个页面查询，以及本轮发现/失效文件和图基数。它不区分内部的解析与持久化成本；
+文件失效数不是物理写入数。这里既不测长驻 runtime 或并发查询，也不测崩溃恢复。
+Baseline impact：新增测量入口，不改变生产扫描或查询路径；历史未绑定基线不直接横比。
