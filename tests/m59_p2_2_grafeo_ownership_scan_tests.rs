@@ -619,6 +619,8 @@ fn unreadable_redb_file_state_stops_scan_and_prepare_before_mutation() {
     const STATES: redb::TableDefinition<&str, Vec<u8>> = redb::TableDefinition::new("file_states");
 
     fn read_state(db_path: &Path) -> Vec<u8> {
+        use redb::ReadableDatabase as _;
+
         let db = redb::Database::open(db_path).unwrap();
         let txn = db.begin_read().unwrap();
         let table = txn.open_table(STATES).unwrap();
