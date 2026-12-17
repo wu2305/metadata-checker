@@ -412,7 +412,8 @@ fn non_object_tbl_roots_are_rejected_before_any_graph_write() {
 }
 
 #[test]
-fn non_object_tbl_preserves_fields_but_explicit_empty_dimensions_removes_them() -> anyhow::Result<()> {
+fn non_object_tbl_preserves_fields_but_explicit_empty_dimensions_removes_them() -> anyhow::Result<()>
+{
     let project_dir = unique_temp_dir("non-object-tbl");
     std::fs::create_dir_all(project_dir.join("data"))?;
     let tbl_path = project_dir.join("data/orders.tbl");
