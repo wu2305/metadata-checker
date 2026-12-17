@@ -655,9 +655,10 @@ fn unreadable_redb_file_state_stops_scan_and_prepare_before_mutation() {
     )
     .err()
     .expect("scan must reject unreadable state");
-    let prepare = ProjectIndexer::prepare_for_project(&pair.project, &pair.redb_path, &pair.binding)
-        .err()
-        .expect("prepare must reject unreadable state");
+    let prepare =
+        ProjectIndexer::prepare_for_project(&pair.project, &pair.redb_path, &pair.binding)
+            .err()
+            .expect("prepare must reject unreadable state");
     for error in [scan, prepare] {
         let error = format!("{error:#}");
         assert_eq!(
