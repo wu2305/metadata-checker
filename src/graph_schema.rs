@@ -1066,7 +1066,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 "A model source filter: Condition -> the model's implicit field totalRowCount__, operation DependsOn.",
             ),
         ],
-        absent_when: "Only symbols the expression parser recognises (component, param, user, system, model field) produce edges; other text is not tracked. A filter on a dwtable source that nothing else on the page references loses its Condition -> model owner edge: the scanner writes condition edges before it creates that Model node, and the store drops an edge whose endpoint is missing. The Condition node and its DependsOn edge to totalRowCount__ are still there.",
+        absent_when: "Only symbols the expression parser recognises (component, param, user, system, model field) produce edges; other text is not tracked.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::DataflowInput,
