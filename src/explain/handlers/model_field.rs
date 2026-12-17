@@ -462,7 +462,6 @@ pub(in crate::explain) fn explain_field_graph(
         }
     }
 
-    let read_count = readers.len();
     let det_count = determined_by.len();
     if let Some(ref model) = parent_model
         && let Some(model_neighbors) = graph.get_node_edges(&model.id).ok().flatten()
@@ -529,6 +528,7 @@ pub(in crate::explain) fn explain_field_graph(
         }
     }
 
+    let read_count = readers.len();
     let write_count = writers.len();
     let has_read = read_count > 0;
     let has_write = write_count > 0;
@@ -924,7 +924,7 @@ pub(in crate::explain) fn explain_field_graph(
                     "Field {} is read by {} components/actions",
                     node.id, read_count
                 ),
-                "Incoming Reads/ActionReads edges to field",
+                "Incoming Reads/ActionReads to field or parent model edges with matching field_path",
             )
             .with_confidence(crate::output::Confidence::High)
             .with_node_id(&node.id),
