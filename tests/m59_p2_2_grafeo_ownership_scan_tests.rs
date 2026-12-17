@@ -503,7 +503,11 @@ fn unused_dwtable_source_preserves_filter_owner_after_refresh() {
                 .iter()
                 .filter(|view| {
                     view.edge.edge_type == EdgeType::DependsOn
-                        && view.edge.meta.as_ref().and_then(|meta| meta["operation"].as_str())
+                        && view
+                            .edge
+                            .meta
+                            .as_ref()
+                            .and_then(|meta| meta["operation"].as_str())
                             == Some("Conditions")
                 })
                 .collect();
