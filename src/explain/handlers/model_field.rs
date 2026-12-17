@@ -10,7 +10,7 @@ use anyhow::Result;
 use serde_json::Value;
 use std::io::{self, Write};
 
-use super::super::find_parent_page;
+use super::super::{find_parent_page, make_ref};
 
 /// 把字段的血缘归纳成一句话：这个字段的值是从哪些字段、经过哪一段传过来的。
 ///
@@ -374,6 +374,25 @@ fn explain_param_graph(
     Ok(serde_json::to_value(output)?)
 }
 
+// 同一字段解释内，模型边和字段边只有目标不同才是同一次读取的两个投影。
+type FieldReadKey<'a> = (
+    &'a str,
+    &'a crate::graph::EdgeType,
+    Option<&'a str>,
+    Option<&'a Value>,
+    Option<&'a str>,
+);
+
+fn field_read_key(edge: &crate::graph::Edge) -> FieldReadKey<'_> {
+    (
+        &edge.from,
+        &edge.edge_type,
+        edge.field_path.as_deref(),
+        edge.meta.as_ref(),
+        edge.origin_file.as_deref(),
+    )
+}
+
 pub(in crate::explain) fn explain_field_graph(
     graph: &dyn GraphReadStore,
     node: &crate::graph::Node,
@@ -396,7 +415,15 @@ pub(in crate::explain) fn explain_field_graph(
         }
     });
 
+    let mut direct_reads = std::collections::HashSet::new();
     let mut readers = Vec::new();
+    let reader_ref = |source: &crate::graph::Node, edge: &crate::graph::Edge| {
+        let page = find_parent_page(graph, &source.id);
+        let mut reader = make_ref(source, edge, Some(&source.path));
+        reader["page"] = serde_json::json!(page.as_ref().map(|p| &p.name));
+        reader["page_id"] = serde_json::json!(page.as_ref().map(|p| &p.id));
+        reader
+    };
     let mut writers = Vec::new();
     let mut produced_by = Vec::new();
     let mut determined_by = Vec::new();
@@ -404,17 +431,8 @@ pub(in crate::explain) fn explain_field_graph(
     for (source, edge) in &incoming {
         match edge.edge_type {
             crate::graph::EdgeType::Reads | crate::graph::EdgeType::ActionReads => {
-                let page = find_parent_page(graph, &source.id);
-                readers.push(serde_json::json!({
-                    "id": source.id,
-                    "name": source.name,
-                    "type": format!("{:?}", source.node_type),
-                    "edge_type": format!("{:?}", edge.edge_type),
-                    "field_path": edge.field_path,
-                    "source_file": source.path,
-                    "page": page.as_ref().map(|p| p.name.clone()),
-                    "page_id": page.as_ref().map(|p| p.id.clone()),
-                }));
+                direct_reads.insert(field_read_key(edge));
+                readers.push(reader_ref(source, edge));
             }
             crate::graph::EdgeType::Writes | crate::graph::EdgeType::ActionWrites => {
                 let page = find_parent_page(graph, &source.id);
@@ -475,24 +493,11 @@ pub(in crate::explain) fn explain_field_graph(
                 crate::graph::EdgeType::Reads | crate::graph::EdgeType::ActionReads
             ) && edge
                 .field_path
-                .as_ref()
-                .map(|fp| {
-                    let parts: Vec<&str> = fp.split('.').collect();
-                    parts.last() == Some(&field_name)
-                })
-                .unwrap_or(false)
+                .as_deref()
+                .is_some_and(|path| path.rsplit('.').next() == Some(field_name))
+                && !direct_reads.contains(&field_read_key(edge))
             {
-                let page = find_parent_page(graph, &source.id);
-                readers.push(serde_json::json!({
-                    "id": source.id,
-                    "name": source.name,
-                    "type": format!("{:?}", source.node_type),
-                    "edge_type": format!("{:?}", edge.edge_type),
-                    "field_path": edge.field_path,
-                    "source_file": source.path,
-                    "page": page.as_ref().map(|p| p.name.clone()),
-                    "page_id": page.as_ref().map(|p| p.id.clone()),
-                }));
+                readers.push(reader_ref(source, edge));
             }
             if matches!(
                 edge.edge_type,
@@ -528,7 +533,12 @@ pub(in crate::explain) fn explain_field_graph(
         }
     }
 
-    let read_count = readers.len();
+    // 摘要按读取者计数，明细保留同一读取者的不同表达式槽位。
+    let read_count = readers
+        .iter()
+        .filter_map(|reader| reader["id"].as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
     let write_count = writers.len();
     let has_read = read_count > 0;
     let has_write = write_count > 0;
@@ -985,7 +995,7 @@ pub(in crate::explain) fn explain_field_graph(
                 out,
                 "
 --- Read By ({}) ---",
-                readers.len()
+                read_count
             )?;
             for r in &readers {
                 writeln!(out, "  {:?}", r)?;
