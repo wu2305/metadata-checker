@@ -673,8 +673,8 @@ fn unreadable_redb_file_state_stops_scan_and_prepare_before_mutation() {
         after.load_scanner_diagnostic_entries().unwrap(),
         diagnostics_before
     );
-    assert_eq!(after.get_node("model:a").unwrap().is_some(), true);
-    assert_eq!(after.get_node("model:b").unwrap().is_some(), true);
+    assert_eq!(after.get_node("model:a").is_some(), true);
+    assert_eq!(after.get_node("model:b").is_some(), true);
     assert_eq!(after.ownership_ledgers().unwrap().contains_key(A), true);
     assert_eq!(after.ownership_ledgers().unwrap().contains_key(B), true);
     drop(after);
@@ -684,8 +684,8 @@ fn unreadable_redb_file_state_stops_scan_and_prepare_before_mutation() {
     let report = pair.redb_scan_with_diagnostics();
     assert_eq!((report.report.dirty, report.report.deleted), (0, 1));
     let after = GraphDB::open_readonly_with_ownership(&pair.redb_path, &pair.binding).unwrap();
-    assert_eq!(after.get_node("model:a").unwrap().is_none(), true);
-    assert_eq!(after.get_node("model:b").unwrap().is_some(), true);
+    assert_eq!(after.get_node("model:a").is_none(), true);
+    assert_eq!(after.get_node("model:b").is_some(), true);
     assert_eq!(after.ownership_ledgers().unwrap().contains_key(A), false);
     assert_eq!(after.ownership_ledgers().unwrap().contains_key(B), true);
     drop(after);
