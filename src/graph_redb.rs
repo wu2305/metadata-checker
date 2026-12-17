@@ -1956,9 +1956,10 @@ impl GraphDB {
         let mut states = HashMap::new();
         for item in table.iter()? {
             let (key, value) = item?;
-            if let Ok(state) = serde_json::from_slice::<FileState>(value.value().as_slice()) {
-                states.insert(key.value().to_string(), state);
-            }
+            let path = key.value();
+            let state = serde_json::from_slice::<FileState>(value.value().as_slice())
+                .with_context(|| format!("Failed to decode file state for {path}"))?;
+            states.insert(path.to_string(), state);
         }
         Ok(states)
     }
