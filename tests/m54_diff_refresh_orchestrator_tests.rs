@@ -1284,21 +1284,29 @@ fn bootstrap_rejects_unreadable_file_state_without_writing_checkpoint() {
     const BAD: &[u8] = b"{broken";
     const STATES: TableDefinition<&str, Vec<u8>> = TableDefinition::new("file_states");
 
-    fn read_states(path: &Path) -> [Vec<u8>; 2] {
+    fn read_states(path: &Path, keys: [&str; 2]) -> [Vec<u8>; 2] {
         let db = redb::Database::open(path).unwrap();
         let txn = db.begin_read().unwrap();
         let table = txn.open_table(STATES).unwrap();
-        [A, B].map(|key| table.get(key).unwrap().unwrap().value())
+        keys.map(|key| table.get(key).unwrap().unwrap().value())
     }
 
     let (manager, session_dir, manifest, db_path) = setup_session("bootstrap-unreadable-state");
     let root = manager.root().to_path_buf();
     let manifest_path = manager.manifest_path("s1");
     let manifest_before = fs::read(&manifest_path).unwrap();
-    let healthy = read_states(&db_path);
     let graph = GraphDB::open_readonly(&db_path).unwrap();
     assert_eq!(graph.load_diff_refresh_checkpoint().unwrap(), None);
+    let states = graph.load_file_states().unwrap();
+    let keys = [A, B].map(|relative| {
+        states
+            .keys()
+            .find(|key| key.replace('\\', "/") == relative)
+            .expect("fixture file state")
+            .as_str()
+    });
     drop(graph);
+    let healthy = read_states(&db_path, keys);
     let runtime = GraphRuntime::load_with_project_dir_and_mode(
         &db_path,
         Some(project_mirror_root(&session_dir)),
@@ -1310,7 +1318,7 @@ fn bootstrap_rejects_unreadable_file_state_without_writing_checkpoint() {
         let txn = db.begin_write().unwrap();
         {
             let mut table = txn.open_table(STATES).unwrap();
-            table.insert(A, BAD.to_vec()).unwrap();
+            table.insert(keys[0], BAD.to_vec()).unwrap();
         }
         txn.commit().unwrap();
     }
@@ -1342,13 +1350,16 @@ fn bootstrap_rejects_unreadable_file_state_without_writing_checkpoint() {
         "{error}"
     );
     assert_eq!(
-        error.contains("Failed to decode file state for app/page_a.spg"),
+        error.contains(&format!("Failed to decode file state for {}", keys[0])),
         true,
         "{error}"
     );
     drop(orchestrator);
 
-    assert_eq!(read_states(&db_path), [BAD.to_vec(), healthy[1].clone()]);
+    assert_eq!(
+        read_states(&db_path, keys),
+        [BAD.to_vec(), healthy[1].clone()]
+    );
     assert_eq!(fs::read(&manifest_path).unwrap(), manifest_before);
     let graph = GraphDB::open_readonly(&db_path).unwrap();
     assert_eq!(graph.load_diff_refresh_checkpoint().unwrap(), None);

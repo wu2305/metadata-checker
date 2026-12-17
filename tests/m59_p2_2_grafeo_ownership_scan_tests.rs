@@ -591,7 +591,7 @@ fn cross_page_local_models_and_shared_table_match_across_backends() {
 /// 合法空的文件状态不是读故障，普通扫描和不绑定的候选准备仍可冷启动。
 #[test]
 fn empty_redb_file_state_is_valid_for_ordinary_scan_and_prepare() {
-    const A: &str = "tables/a.tbl";
+    const A: &str = "a.tbl";
     let pair = Pair::new("empty-file-state-ordinary");
     pair.write(A, &table_json("a", &["value"]));
     let store = GraphDB::open(&pair.redb_path).expect("initialize empty tables");
@@ -613,8 +613,8 @@ fn empty_redb_file_state_is_valid_for_ordinary_scan_and_prepare() {
 /// 损坏的来源状态不能把已删除的文件留在图里并把扫描标为成功。
 #[test]
 fn unreadable_redb_file_state_stops_scan_and_prepare_before_mutation() {
-    const A: &str = "tables/a.tbl";
-    const B: &str = "tables/b.tbl";
+    const A: &str = "a.tbl";
+    const B: &str = "b.tbl";
     const BAD: &[u8] = b"{broken";
     const STATES: redb::TableDefinition<&str, Vec<u8>> = redb::TableDefinition::new("file_states");
 
@@ -661,7 +661,7 @@ fn unreadable_redb_file_state_stops_scan_and_prepare_before_mutation() {
     for error in [scan, prepare] {
         let error = format!("{error:#}");
         assert_eq!(
-            error.contains("Failed to decode file state for tables/a.tbl"),
+            error.contains("Failed to decode file state for a.tbl"),
             true,
             "{error}"
         );
