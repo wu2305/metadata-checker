@@ -792,3 +792,86 @@ fn prepare_still_fails_closed_on_grafeo() {
     };
     assert!(format!("{error:#}").contains("GRAPH_BACKEND_UNSUPPORTED"));
 }
+
+/// 相同端点与表达式的两个槽位必须可分别撤销，且来源证据必须落盘。
+#[test]
+fn ownership_refresh_preserves_independent_expression_slots() {
+    const PAGE: &str = "app/slots.spg";
+    const READER: &str = "comp:app/slots.spg|reader";
+    const TARGET: &str = "comp:app/slots.spg|target";
+    const EXPR: &str = "${target}";
+
+    fn fixture(show: bool) -> String {
+        let mut reader = serde_json::json!({"id": "reader", "type": "text", "value": EXPR});
+        if show {
+            reader["visible"] = serde_json::json!(EXPR);
+        }
+        serde_json::json!({
+            "canvas": {"id": "canvas", "type": "canvas", "components": [
+                reader, {"id": "target", "type": "text"}
+            ]}
+        })
+        .to_string()
+    }
+
+    fn slots<'a>(edges: impl Iterator<Item = &'a Edge>) -> Vec<(&'a str, &'a str)> {
+        let mut rows = Vec::new();
+        for edge in edges.filter(|edge| {
+            edge.from == READER
+                && edge.to == TARGET
+                && edge.edge_type == metadata_checker::graph::EdgeType::DependsOn
+        }) {
+            assert_eq!(edge.field_path.as_deref(), Some("comp:target.value"));
+            assert_eq!(edge.origin_file.as_deref(), Some(PAGE));
+            let meta = edge.meta.as_ref().expect("expression evidence");
+            assert_eq!(meta["source_expr"].as_str(), Some(EXPR));
+            assert_eq!(meta["source_file"].as_str(), Some(PAGE));
+            rows.push((
+                meta["source_field"].as_str().expect("slot"),
+                meta["json_path"].as_str().expect("locator"),
+            ));
+        }
+        rows.sort_unstable();
+        rows
+    }
+
+    fn assert_slots(graph: &(impl GraphReadStore + OwnershipStore), show: bool) {
+        let mut expected = vec![("value", "canvas.components[0].value")];
+        if show {
+            expected.push(("visible", "canvas.components[0].visible"));
+        }
+        assert_eq!(graph.get_node(TARGET).unwrap().unwrap().id, TARGET);
+        let neighbors = graph.get_node_edges(READER).unwrap().unwrap();
+        assert_eq!(
+            slots(neighbors.outgoing.iter().map(|view| &view.edge)),
+            expected
+        );
+        let ledger = &graph.ownership_ledgers().unwrap()[PAGE];
+        assert_eq!(slots(ledger.edges.iter().map(|item| &item.edge)), expected);
+    }
+
+    fn check_pair(pair: &Pair, show: bool) {
+        let redb = GraphDB::open_readonly_with_ownership(&pair.redb_path, &pair.binding).unwrap();
+        assert_slots(&redb, show);
+        let grafeo =
+            GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding)
+                .unwrap();
+        assert_slots(&grafeo, show);
+        grafeo.close().unwrap();
+    }
+
+    let pair = Pair::new("source-slot-evidence");
+    for show in [true, false, true] {
+        let contents = fixture(show);
+        pair.write(PAGE, &contents);
+        pair.scan_both();
+        check_pair(&pair, show);
+
+        let fresh = Pair::new("fresh-slot-evidence");
+        fresh.write(PAGE, &contents);
+        fresh.scan_both();
+        check_pair(&fresh, show);
+        std::fs::remove_dir_all(fresh.project.parent().unwrap()).unwrap();
+    }
+    std::fs::remove_dir_all(pair.project.parent().unwrap()).unwrap();
+}
