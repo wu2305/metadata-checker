@@ -985,3 +985,163 @@ fn embedded_dataflows_keep_distinct_declared_table_paths_after_reopen() {
     assert_paths(&grafeo);
     grafeo.close().expect("close grafeo");
 }
+
+/// 重开同时校验图与侧状态，覆盖实际落盘边界。
+fn reopen_pair(pair: &Pair) -> [StoreFacts; 2] {
+    let redb =
+        GraphDB::open_readonly_with_ownership(&pair.redb_path, &pair.binding).expect("reopen redb");
+    let grafeo = GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding)
+        .expect("reopen grafeo");
+    let facts = [facts_of(&redb), facts_of(&grafeo)];
+    grafeo.close().expect("close grafeo");
+    facts
+}
+
+/// 不只比较两端：重试必须仍脏，真正没有改动的轮次必须安静。
+fn scan_expect_changes(
+    pair: &Pair,
+    dirty: usize,
+    deleted: usize,
+) -> [IndexReportWithDiagnostics; 2] {
+    let reports = [
+        pair.redb_scan_with_diagnostics(),
+        pair.grafeo_scan_with_diagnostics(),
+    ];
+    for result in &reports {
+        assert_eq!(result.report.dirty, dirty);
+        assert_eq!(result.report.deleted, deleted);
+    }
+    reports
+}
+
+/// 即使关系不变，冲突诊断更新和来源账本也必须落盘。
+#[test]
+fn unchanged_graph_does_not_hide_added_or_removed_definition_conflict() {
+    let pair = Pair::new("same-graph-conflict");
+    let table = table_json("dup", &[]);
+    let conflict = ["GRAPH_OWNERSHIP_CONFLICT|model:dup|2".to_string()];
+    pair.write("a/dup.tbl", &table);
+    scan_expect_changes(&pair, 1, 0);
+    let before = reopen_pair(&pair);
+    for original in &before {
+        assert_eq!(original.nodes.len(), 1);
+        assert!(original.nodes[0].starts_with("N|model:dup|Model|a/dup.tbl|"));
+        assert_eq!(original.ledgers.len(), 1);
+        assert_eq!(original.file_states.len(), 1);
+    }
+    pair.write("b/dup.tbl", &table);
+    for dirty in [1, 0] {
+        for result in scan_expect_changes(&pair, dirty, 0) {
+            assert_eq!(conflict_fingerprints(&result), conflict);
+        }
+        for (current, original) in reopen_pair(&pair).iter().zip(&before) {
+            assert_eq!(current.nodes, original.nodes);
+            assert_eq!(current.edges, original.edges);
+            assert_eq!(current.ledgers.len(), 2);
+            assert!(current.ledgers[1].starts_with("b/dup.tbl|"));
+            assert_eq!(current.file_states.len(), 2);
+            assert!(current.file_states[1].starts_with("F|b/dup.tbl|b/dup.tbl|"));
+        }
+    }
+    pair.remove("b/dup.tbl");
+    for result in scan_expect_changes(&pair, 0, 1) {
+        assert!(conflict_fingerprints(&result).is_empty());
+    }
+    for (current, original) in reopen_pair(&pair).iter().zip(&before) {
+        assert_eq!(current.nodes, original.nodes);
+        assert_eq!(current.edges, original.edges);
+        assert_eq!(current.ledgers, original.ledgers);
+        assert_eq!(current.file_states, original.file_states);
+        assert_eq!(current.scanner_entries, original.scanner_entries);
+    }
+}
+
+/// 从持久化诊断的计数验证失败状态，不依赖渲染后的诊断码。
+fn has_persisted_parse_failure(facts: &StoreFacts, source: &str) -> bool {
+    let prefix = format!("S|{source}|");
+    facts
+        .scanner_entries
+        .iter()
+        .filter_map(|entry| entry.strip_prefix(&prefix))
+        .any(|payload| {
+            let entry: serde_json::Value = serde_json::from_str(payload).expect("scanner entry");
+            entry["parse_failed"].as_u64() == Some(1)
+        })
+}
+
+#[test]
+fn malformed_revision_keeps_last_good_facts_and_retryable_state() {
+    let pair = Pair::new("last-good-graph");
+    let source = "data/only.tbl";
+    let table = table_json("only", &["id"]);
+    let parse_code = "SCANNER_FILE_PARSE_FAILED";
+    pair.write(source, &table);
+    scan_expect_changes(&pair, 1, 0);
+    let before = reopen_pair(&pair);
+    for original in &before {
+        assert_eq!(original.edges.len(), 1);
+        assert!(original.edges[0].starts_with("E|model:only->field:only.id|Contains|"));
+        assert_eq!(original.ledgers.len(), 1);
+        assert_eq!(original.file_states.len(), 1);
+    }
+    pair.write(source, "{broken");
+    for _ in 0..2 {
+        for result in scan_expect_changes(&pair, 1, 0) {
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|item| item.code == parse_code)
+            );
+        }
+        for (current, original) in reopen_pair(&pair).iter().zip(&before) {
+            assert_eq!(current.nodes, original.nodes);
+            assert_eq!(current.edges, original.edges);
+            assert_eq!(current.ledgers, original.ledgers);
+            assert_eq!(current.file_states, original.file_states);
+            assert!(has_persisted_parse_failure(current, source));
+        }
+    }
+    pair.write(source, &table);
+    for result in scan_expect_changes(&pair, 0, 0) {
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|item| item.code == parse_code)
+        );
+    }
+    for (current, original) in reopen_pair(&pair).iter().zip(&before) {
+        assert_eq!(current.nodes, original.nodes);
+        assert_eq!(current.edges, original.edges);
+        assert_eq!(current.ledgers, original.ledgers);
+        assert_eq!(current.file_states, original.file_states);
+        assert!(!has_persisted_parse_failure(current, source));
+    }
+}
+
+/// 空白编辑不动图，但账本版本必须与新文件指纹同步；不能只更新文件大小。
+#[test]
+fn whitespace_revision_updates_ledger_and_file_fingerprint_without_changing_graph() {
+    let pair = Pair::new("whitespace-revision");
+    let source = "data/only.tbl";
+    let table = table_json("only", &["id"]);
+    pair.write(source, &table);
+    scan_expect_changes(&pair, 1, 0);
+    let before = reopen_pair(&pair);
+    pair.write(source, &format!("{table}\n"));
+    for dirty in [1, 0] {
+        scan_expect_changes(&pair, dirty, 0);
+        for (current, original) in reopen_pair(&pair).iter().zip(&before) {
+            assert_eq!(current.nodes, original.nodes);
+            assert_eq!(current.edges, original.edges);
+            assert_eq!(current.scanner_entries, original.scanner_entries);
+            assert_eq!(current.file_states.len(), 1);
+            assert_eq!(current.ledgers.len(), 1);
+            let hash = current.file_states[0].split('|').nth(3).expect("hash");
+            assert!(!hash.is_empty());
+            assert_ne!(original.file_states[0].split('|').nth(3), Some(hash));
+            assert!(current.ledgers[0].starts_with(&format!("{source}|rev={hash}|")));
+        }
+    }
+}
