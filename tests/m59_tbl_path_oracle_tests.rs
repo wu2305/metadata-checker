@@ -33,8 +33,9 @@ fn model(field: &str) -> Value {
 /// 只读取目标 DataFlow 对所声明路径发布的输入，不把整图中的 A 当作错误。
 fn input_paths(graph: &impl GraphReadStore) -> Vec<String> {
     let response = build_query_dataflow_output(graph, "model:out").unwrap();
-    let details = response.details.expect("out must resolve as a DataFlow");
-    let inputs = details["inputs"].as_array().expect("expected inputs");
+    let inputs = response["details"]["inputs"]
+        .as_array()
+        .expect("expected DataFlow input details");
     let mut paths: Vec<String> = inputs
         .iter()
         .filter(|input| input["field_path"] == REF)
