@@ -805,7 +805,11 @@ fn reopen_pair(pair: &Pair) -> [StoreFacts; 2] {
 }
 
 /// 不只比较两端：重试必须仍脏，真正没有改动的轮次必须安静。
-fn scan_expect_changes(pair: &Pair, dirty: usize, deleted: usize) -> [IndexReportWithDiagnostics; 2] {
+fn scan_expect_changes(
+    pair: &Pair,
+    dirty: usize,
+    deleted: usize,
+) -> [IndexReportWithDiagnostics; 2] {
     let reports = [
         pair.redb_scan_with_diagnostics(),
         pair.grafeo_scan_with_diagnostics(),
@@ -890,7 +894,12 @@ fn malformed_revision_keeps_last_good_facts_and_retryable_state() {
     pair.write(source, "{broken");
     for _ in 0..2 {
         for result in scan_expect_changes(&pair, 1, 0) {
-            assert!(result.diagnostics.iter().any(|item| item.code == parse_code));
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|item| item.code == parse_code)
+            );
         }
         for (current, original) in reopen_pair(&pair).iter().zip(&before) {
             assert_eq!(current.nodes, original.nodes);
@@ -902,7 +911,12 @@ fn malformed_revision_keeps_last_good_facts_and_retryable_state() {
     }
     pair.write(source, &table);
     for result in scan_expect_changes(&pair, 0, 0) {
-        assert!(!result.diagnostics.iter().any(|item| item.code == parse_code));
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|item| item.code == parse_code)
+        );
     }
     for (current, original) in reopen_pair(&pair).iter().zip(&before) {
         assert_eq!(current.nodes, original.nodes);
