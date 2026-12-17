@@ -400,3 +400,45 @@ fn deleting_a_never_valid_tbl_removes_its_orphaned_warning() -> anyhow::Result<(
     std::fs::remove_dir_all(&project_dir).ok();
     Ok(())
 }
+
+#[test]
+fn non_object_tbl_roots_are_rejected_before_any_graph_write() {
+    for content in ["null", "[]", "0", "\"not a table\""] {
+        let mut store = MemoryGraphStore::new();
+        let error = process_tbl_file_from_string(&mut store, "data/orders.tbl", content)
+            .expect_err("非对象根不是表定义");
+        assert!(error.to_string().contains("must have a JSON object root"));
+    }
+}
+
+#[test]
+fn non_object_tbl_preserves_fields_but_explicit_empty_dimensions_removes_them() -> anyhow::Result<()> {
+    let project_dir = unique_temp_dir("non-object-tbl");
+    std::fs::create_dir_all(project_dir.join("data"))?;
+    let tbl_path = project_dir.join("data/orders.tbl");
+    let db_path = project_dir.join("graph.db");
+    let original = valid_tbl(false);
+    std::fs::write(&tbl_path, &original)?;
+    ProjectIndexer::scan_with_diagnostics(&project_dir, &db_path)?;
+    let baseline = snapshot(&db_path);
+    assert!(!baseline.edges.is_empty());
+
+    for content in ["null", "[]", "0", "\"not a table\""] {
+        std::fs::write(&tbl_path, content)?;
+        let report = ProjectIndexer::scan_with_diagnostics(&project_dir, &db_path)?;
+        assert_eq!(code_hits(&report.diagnostics, CODE_PARSE_FAILED).len(), 1);
+        assert_eq!(snapshot(&db_path), baseline, "坏根不得移除最后有效的字段");
+    }
+    std::fs::write(&tbl_path, &original)?;
+    let repaired = ProjectIndexer::scan_with_diagnostics(&project_dir, &db_path)?;
+    assert!(code_hits(&repaired.diagnostics, CODE_PARSE_FAILED).is_empty());
+    assert_eq!(snapshot(&db_path), baseline);
+
+    std::fs::write(&tbl_path, r#"{"version":"1.0","dimensions":[]}"#)?;
+    let emptied = ProjectIndexer::scan_with_diagnostics(&project_dir, &db_path)?;
+    assert!(code_hits(&emptied.diagnostics, CODE_PARSE_FAILED).is_empty());
+    assert!(model_present(&db_path));
+    assert!(snapshot(&db_path).edges.is_empty());
+    std::fs::remove_dir_all(&project_dir).ok();
+    Ok(())
+}
