@@ -360,7 +360,11 @@ impl DiffRefreshOrchestrator {
                 } else {
                     let bootstrap_checkpoint: DiffRefreshCheckpoint =
                         changeset.next_watermark.clone().into();
-                    let file_states = self.runtime.graph.load_file_states().unwrap_or_default();
+                    let file_states = self
+                        .runtime
+                        .graph
+                        .load_file_states()
+                        .context("load file states before bootstrap checkpoint")?;
                     let stage = Instant::now();
                     // bootstrap 持久化仍是 GraphDB 具体化路径；grafeo 后端在此
                     // 显式失败（fail-closed），不写半态。
