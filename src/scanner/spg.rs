@@ -983,6 +983,25 @@ fn add_model_write_with_scope(
     Ok(())
 }
 
+/// 参数身份取所属页面的完整路径；赋值、读取和跨页传参指向同一节点。
+/// 节点只描述使用到的参数，不代表源文件声明了该参数。
+fn add_page_param(graph: &mut dyn GraphWriteStore, page_path: &str, name: &str) -> Result<String> {
+    let id = crate::graph_identity::page_local_node_id(
+        crate::graph_identity::NodeIdKind::Param,
+        page_path,
+        name,
+    )?;
+    add_node(
+        graph,
+        id.clone(),
+        NodeType::Field,
+        page_path.replace('\\', "/"),
+        name.to_string(),
+        Some(serde_json::json!({"kind": "param"})),
+    )?;
+    Ok(id)
+}
+
 /// 兼容旧签名：按旧全局身份建图（无页面局部 id），保持既有测试与 CLI 行为。
 pub fn process_spg_file_from_value(
     graph: &mut dyn GraphWriteStore,
@@ -1433,16 +1452,7 @@ pub fn process_spg_file_in_catalog(
                             )?;
                         }
                         crate::superpage::RefType::Param(param_name) => {
-                            let param_id =
-                                format!("param:{}|{}", rel_path.replace(r"\", "/"), param_name);
-                            add_node(
-                                graph,
-                                param_id.clone(),
-                                NodeType::Field,
-                                rel_path.to_string(),
-                                param_name.clone(),
-                                Some(serde_json::json!({"kind": "param"})),
-                            )?;
+                            let param_id = add_page_param(graph, rel_path, &param_name)?;
                             let edge_meta = serde_json::json!({
                                 "reason": format!(
                                     "Component '{}' depends on param '{}' via field '{}'",
@@ -1809,19 +1819,9 @@ pub fn process_spg_file_in_catalog(
 
                         // Process parameter passing via data array
                         for (param_name, param_value) in &action.data {
-                            // 参数节点与 PassesParam 边挂在目标页面名下，目标解析不了就没有
-                            if let (Some(target_rel), Some(target_name)) =
-                                (&resolved_target, &target_name)
-                            {
-                                let param_id = format!("param:{}/{}", target_name, param_name);
-                                add_node(
-                                    graph,
-                                    param_id.clone(),
-                                    NodeType::Field,
-                                    target_rel.clone(),
-                                    param_name.clone(),
-                                    None,
-                                )?;
+                            // 目标解析不了就不建传参边；有目标时与其页内参数共用身份。
+                            if let Some(target_rel) = &resolved_target {
+                                let param_id = add_page_param(graph, target_rel, param_name)?;
                                 let pass_meta = serde_json::json!({
                                     "reason": format!("Link action passes param '{}'", param_name),
                                     "actor_kind": "action",
@@ -1877,16 +1877,7 @@ pub fn process_spg_file_in_catalog(
                 }
                 "setParamValue" => {
                     for (param_name, param_value) in &action.params {
-                        let param_id =
-                            format!("param:{}|{}", rel_path.replace("\\", "/"), param_name);
-                        add_node(
-                            graph,
-                            param_id.clone(),
-                            NodeType::Field,
-                            rel_path.to_string(),
-                            param_name.clone(),
-                            None,
-                        )?;
+                        let param_id = add_page_param(graph, rel_path, param_name)?;
                         let sets_meta = serde_json::json!({
                             "reason": format!("setParamValue sets param '{}'", param_name),
                             "actor_kind": "action",
@@ -2240,15 +2231,7 @@ pub fn process_spg_file_in_catalog(
             // 就是事实，不存在凭空造节点的问题。
             let (target_node_id, target_property) = match kind {
                 "param" => {
-                    let param_id = format!("param:{}|{}", rel_path.replace(r"\", "/"), target_id);
-                    add_node(
-                        graph,
-                        param_id.clone(),
-                        NodeType::Field,
-                        rel_path.to_string(),
-                        target_id.to_string(),
-                        Some(serde_json::json!({"kind": "param"})),
-                    )?;
+                    let param_id = add_page_param(graph, rel_path, target_id)?;
                     (param_id, None)
                 }
                 "model" => {

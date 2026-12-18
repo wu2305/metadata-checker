@@ -72,7 +72,7 @@ A data model: a physical table (.tbl), a dataflow, a model referenced by a page,
 
 A table field, or a non-table symbol: a page parameter, a user property or a system variable.
 
-- id: field:<model>.<field> | field:<model>.* (stands for all fields of the model; target of loadData-style writes) | field:<page path>|<model>.<field> (ownership-bound graphs only; see the Model notes) | param:<page path>|<param name> | param:<page name>/<param name> (parameter of a referenced page) | user:<namespace>.<name> (the part after $; the namespace is usually user, but =$project.name gives user:project.name) | system:<name>
+- id: field:<model>.<field> | field:<model>.* (stands for all fields of the model; target of loadData-style writes) | field:<page path>|<model>.<field> (ownership-bound graphs only; see the Model notes) | param:<page path>|<param name> | param:<page name>/<param name> (legacy link parameter; not emitted by the current scanner) | user:<namespace>.<name> (the part after $; the namespace is usually user, but =$project.name gives user:project.name) | system:<name>
 - path: The path of the model the field belongs to (the .tbl path for field:, or the .spg path for a field of a dataflow embedded in a page), the page path for param:, and 'system' for user: and system:.
 - meta keys (open: other keys can occur):
   - `kind` (string): param | user_property | system_var on non-table symbols; implicit on the model's totalRowCount__ field.
@@ -327,7 +327,7 @@ A link action passes a value into a parameter of the target page.
   - `target_field` (string): Parameter name.
   - `source_expr` (string): Value expression.
 - produced by:
-  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A link(app) action with a resolved target page: one Action -> param:<page name>/<param> edge per data entry.
+  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A link(app) action with a resolved target page: one Action -> param:<page path>|<param> edge per data entry. The endpoint shares identity with reads and assignments of that parameter on the target page.
 - when absent: Only link actions that carry parameters and whose target resolves produce it.
 
 ### ActionSetsParam
@@ -533,7 +533,7 @@ Declared in the enum, not yet written by the scanner. It will link a table dataf
 - **dangling-page**: A Page node with no Contains edge is not necessarily a reference to a missing file: a scanned page with no canvas has none either. In a project scan every Page node is backed by a scanned file, which has an IndexState record with key 'file_state:<path>'; a link or embed to a page that does not exist produces no Page node (see absent_when of ActionNavigates and EmbedsPage). A graph built by an older scanner version may still hold Page nodes without that record until its next scan, which removes them.
 - **depends-on-is-overloaded**: DependsOn has two meanings, told apart by meta.operation: 'Conditions' means the Condition node belongs to its owner (Condition -> owner); 'DependsOn' means the source depends on the target symbol.
 - **field-write-is-not-always-a-write**: FieldWrite edges are written next to Writes, ActionWrites, ActionValidates and ActionLoadsData. Read meta.operation before calling one a write: ActionValidates is a validation, ActionLoadsData (target field:<model>.*) is a load or reset.
-- **field-nodes-include-symbols**: Field nodes include page parameters (param:), user properties (user:) and system variables (system:), not only table fields (field:). The id prefix tells them apart and is authoritative; meta.kind is set only on nodes created from an expression or condition, so a parameter created only by a link or setParamValue action has no meta.
+- **field-nodes-include-symbols**: Field nodes include page parameters (param:), user properties (user:) and system variables (system:), not only table fields (field:). The id prefix tells them apart and is authoritative; Newly scanned parameter nodes have meta.kind = param; the node alone does not prove a parameter declaration.
 - **field-path-varies**: r.field_path does not mean the same thing on every edge type: usually <model>.<field>, but an expression on PassesParam / ActionSetsParam, a page path on ActionNavigates / EmbedsPage, a table path on DataflowInput / DataflowOutput. See each edge type's field_path_meaning.
 - **model-filters-are-conditions**: Filters configured on a model are Condition nodes owned by that model (DependsOn edge with meta.operation = Conditions, json_path starting with sources[...].filter). Read their raw_expr for the filter fields and values.
 - **scripts-are-listed-not-read**: Script nodes and their ExecutesScript / LinksScript edges say that a script exists and who points at it. Nothing in the scan says what a script reads, writes or changes: a script without further edges is not known to be harmless, and a page whose script action is bound may still have its components changed at run time.
