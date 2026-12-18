@@ -408,7 +408,7 @@ fn computed_dimension_meta_keys_are_declared() {
 }
 
 /// 契约里写明的「缺失」与边界形态必须和扫描器的真实产出一致：
-/// 裸模型引用的 field_path、非 `user` 命名空间的用户属性 id、被丢弃的 Condition 属主边、
+/// 裸模型引用的 field_path、非 `user` 命名空间的用户属性 id、Condition 属主与表达式依赖、
 /// 指向不存在组件的显隐控制、以及没有 canvas 的已扫描页面。
 #[test]
 fn documented_boundary_cases_match_the_scanner() {
@@ -482,12 +482,22 @@ fn documented_boundary_cases_match_the_scanner() {
         "MATCH (a:Node)-[r:DependsOn]->(b:Node) WHERE a.id = 'comp:a.spg|txt' AND b.id STARTS WITH 'user:' RETURN b.id",
     );
     assert_eq!(users, vec![vec![Value::String("user:project.name".into())]]);
-    // 没有别处引用的 dwtable 源：Condition 节点在，但属主边（连到 model:model1）被丢弃
-    let owner_edges = gql_rows(
+    // 没有组件引用的 dwtable 来源仍有属主边；同端点的表达式引用是独立证据。
+    let condition_edges = gql_rows(
         &db,
-        "MATCH (c:Node)-[r:DependsOn]->(m:Node) WHERE m.id = 'model:model1' RETURN c.id",
+        "MATCH (c:Node)-[r:DependsOn]->(m:Node) WHERE m.id = 'model:model1' RETURN c.id, r.field_path",
     );
-    assert_eq!(owner_edges, Vec::<Vec<Value>>::new());
+    assert_eq!(condition_edges.len(), 2);
+    for locator in ["sources[0].filter.clauses[0].exp", "model:model1.status"] {
+        assert_eq!(
+            condition_edges.contains(&vec![
+                Value::String("cond:a.spg|model1#filter#0#exp".into()),
+                Value::String(locator.into()),
+            ]),
+            true,
+            "缺少筛选证据：{locator}"
+        );
+    }
     let filter_conditions = gql_rows(
         &db,
         "MATCH (c:Node) WHERE c.id = 'cond:a.spg|model1#filter#0#exp' RETURN c.id",
