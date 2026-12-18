@@ -6,6 +6,19 @@ use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::path::Path;
 
+/// 只接受对象根。文件读不出来与显式清空字段是两种不同的状态。
+pub(super) fn parse_table_metadata(rel_path: &str, content: &str) -> Result<serde_json::Value> {
+    if content.trim().is_empty() {
+        bail!("Table metadata file {rel_path} is empty (not a valid table definition)");
+    }
+    let value: serde_json::Value = serde_json::from_str(content)
+        .with_context(|| format!("Failed to parse table metadata JSON for {rel_path}"))?;
+    if !value.is_object() {
+        bail!("Table metadata file {rel_path} must have a JSON object root");
+    }
+    Ok(value)
+}
+
 pub fn process_tbl_file_from_string(
     graph: &mut dyn GraphWriteStore,
     rel_path: &str,
@@ -29,18 +42,7 @@ pub fn process_tbl_file_with_schema(
     // 遮蔽入参：下面的函数体原样使用 `graph`，写入全部经过守卫
     let graph: &mut dyn GraphWriteStore = &mut guard;
     let mut node_ids = std::collections::HashSet::new();
-    // M59-B3：空内容与非法 JSON 曾各自 `return Ok(空集)`。调用方无从分辨
-    // 「这个表没有任何模型」和「这个文件根本没读出来」，而两者在先删后建的
-    // 增量路径上后果完全不同：后者会把旧模型图删干净、再记录 file hash，
-    // 于是下一轮内容不变直接跳过——损坏被永久固化成「模型不存在」。
-    // 现在两条都是**响亮**的失败；indexer 在解析阶段先行拦截并转成
-    // `SCANNER_FILE_PARSE_FAILED` 诊断（旧图保留、文件保持脏）。
-    if content.trim().is_empty() {
-        bail!("Table metadata file {rel_path} is empty (not a valid table definition)");
-    }
-
-    let value: serde_json::Value = serde_json::from_str(content)
-        .with_context(|| format!("Failed to parse table metadata JSON for {rel_path}"))?;
+    let value = parse_table_metadata(rel_path, content)?;
 
     // Use file stem as model identifier
     let model_name = Path::new(rel_path)
