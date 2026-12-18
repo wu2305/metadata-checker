@@ -1,24 +1,8 @@
 #!/usr/bin/env bash
 #
-# sync-to-github.sh —— 把当前仓库（CNB）全量镜像到 GitHub。
-#
-# 触发方式：由 .cnb.yml 的 main.push 流水线阶段自动调用。
-#
-# 密钥来源：CNB 密钥仓库 metadata-checker-keys 的 github-mirror.yml，
-# 经 .cnb.yml imports 注入为环境变量（不在此处硬编码、不打印）：
-#   GITHUB_MIRROR_URL    目标 GitHub 仓库地址；未配置时默认 https://github.com/wu2305/metadata-checker.git
-#   GITHUB_MIRROR_TOKEN  具备 repo 写权限的 GitHub PAT（脚本以 x-access-token 形式注入）
-#
-# 行为：先拉取 CNB(origin) 的全部分支与标签到本地，再用带 --prune 的显式
-#       heads/tags refspec 镜像到 GitHub（远端多余分支/标签删除）。
-#       不用 `git push --mirror`：--mirror 会尝试删除 GitHub 的 refs/pull/* 等
-#       隐藏引用，一旦 GitHub 上开过 PR 就会报 "deny updating a hidden ref"
-#       使整条推送失败；显式 refspec 只覆盖 refs/heads/* 与 refs/tags/*，
-#       不触碰 refs/pull/*、refs/notes/*。
-#       隔离命名空间 github-sync/* 与 github-sync-tags/* 只在 CNB 内部使用，
-#       推送前先删除本地同名引用，避免回流到 GitHub。
-#       token 未配置时优雅跳过（打印 GITHUB_SYNC_SKIP 并以 0 退出），
-#       避免 token 尚未在 CNB 后台配置时把整条 main CI 判红。
+# CNB → GitHub 出站同步：推送所有 CNB 开发分支，排除 github-sync 回流。
+# main.push、定时补齐和手动出站共用此入口；不强推、不删引用、不推标签。
+# GITHUB_MIRROR_URL 和 GITHUB_MIRROR_TOKEN 由现有密钥仓库导入。
 set -euo pipefail
 
 REMOTE_NAME="github-mirror"
@@ -28,10 +12,10 @@ if [ -z "${GITHUB_MIRROR_URL:-}" ]; then
   GITHUB_MIRROR_URL="https://github.com/wu2305/metadata-checker.git"
 fi
 
-# token 缺失则跳过，不阻断 CI。
+# 没有凭据不算同步成功（含定时出站任务）。
 if [ -z "${GITHUB_MIRROR_TOKEN:-}" ]; then
-  echo "GITHUB_SYNC_SKIP: 未配置 GITHUB_MIRROR_TOKEN，跳过 GitHub 镜像推送。"
-  exit 0
+  echo "GITHUB_SYNC_ERROR: 未配置 GITHUB_MIRROR_TOKEN，未执行 GitHub 同步。" >&2
+  exit 1
 fi
 
 # 复用或新增 GitHub remote。
@@ -47,25 +31,27 @@ git config --global credential.helper store
 printf 'https://x-access-token:%s@github.com\n' "$GITHUB_MIRROR_TOKEN" >> "$HOME/.git-credentials"
 chmod 0600 "$HOME/.git-credentials"
 
-# 先把 CNB(origin) 的全部分支拉到独立的 refs/remotes/mirror-src/* 命名空间，
-# 标签拉到 refs/tags/*。不能直接写 refs/heads/*：CI 工作区已检出分支时，
-# git 会拒绝抓取（fatal: refusing to fetch into branch ... checked out）。
-git fetch origin \
-  '+refs/heads/*:refs/remotes/mirror-src/*' \
-  '+refs/tags/*:refs/tags/*'
+# 每次抓取到独立临时命名空间，避免把早先缓存或并发任务的引用推出去。
+run_dir=$(mktemp -d)
+source_prefix="refs/cnb-github-outbound/${run_dir##*/}"
+cleanup() {
+  while IFS= read -r ref; do
+    git update-ref -d "$ref" || true
+  done < <(git for-each-ref --format='%(refname)' "$source_prefix/")
+  rmdir "$run_dir" || true
+}
+trap cleanup EXIT
 
-# 删除本地隔离命名空间引用（github-sync/* 分支、github-sync-tags/* 标签），
-# 这些只存在于 CNB 侧，不应回流到 GitHub；--prune 同时清除 GitHub 上可能已有的同名引用。
-while IFS= read -r ref; do
-  [ -n "$ref" ] || continue
-  git update-ref -d "$ref"
-done < <(git for-each-ref --format='%(refname)' refs/remotes/mirror-src/github-sync refs/tags/github-sync-tags)
+git fetch --no-tags --no-recurse-submodules origin \
+  "refs/heads/*:$source_prefix/*" \
+  '^refs/heads/github-sync' '^refs/heads/github-sync/*'
+if ! git show-ref --verify --quiet "$source_prefix/main"; then
+  echo "GITHUB_SYNC_ERROR: 源仓库缺少 main，未推送。" >&2
+  exit 1
+fi
 
-# 全量镜像（分支 + 标签）：--prune 按 refspec 目标命名空间删除远端多余引用，
-# 达到与 --mirror 相同的镜像效果，但不触碰 GitHub 的 refs/pull/* 等隐藏引用。
-echo "==> git push --prune $REMOTE_NAME (heads + tags)"
-git push --prune "$REMOTE_NAME" \
-  '+refs/remotes/mirror-src/*:refs/heads/*' \
-  '+refs/tags/*:refs/tags/*'
-
-echo "GITHUB_SYNC_DONE: 已全量镜像到 $GITHUB_MIRROR_URL"
+# 只新增或快进分支；分叉的分支由 GitHub 拒绝，不覆盖，也不删除目标引用。
+git -c "remote.$REMOTE_NAME.mirror=false" push \
+  --no-follow-tags --recurse-submodules=no "$REMOTE_NAME" \
+  "$source_prefix/*:refs/heads/*"
+echo "GITHUB_SYNC_DONE: 已同步 CNB 开发分支"
