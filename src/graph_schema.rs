@@ -352,7 +352,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             "field:<model>.* (stands for all fields of the model; target of loadData-style writes)",
             "field:<page path>|<model>.<field> (ownership-bound graphs only; see the Model notes)",
             "param:<page path>|<param name>",
-            "param:<page name>/<param name> (parameter of a referenced page)",
+            "param:<page name>/<param name> (legacy link parameter; not emitted by the current scanner)",
             "user:<namespace>.<name> (the part after $; the namespace is usually user, but =$project.name gives user:project.name)",
             "system:<name>",
         ],
@@ -848,7 +848,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         ],
         producers: &[producer(
             SPG,
-            "A link(app) action with a resolved target page: one Action -> param:<page name>/<param> edge per data entry.",
+            "A link(app) action with a resolved target page: one Action -> param:<page path>|<param> edge per data entry. The endpoint shares identity with reads and assignments of that parameter on the target page.",
         )],
         absent_when: "Only link actions that carry parameters and whose target resolves produce it.",
     },
@@ -1226,7 +1226,7 @@ const INTERPRETATION_RULES: &[InterpretationRule] = &[
     },
     InterpretationRule {
         id: "field-nodes-include-symbols",
-        rule: "Field nodes include page parameters (param:), user properties (user:) and system variables (system:), not only table fields (field:). The id prefix tells them apart and is authoritative; meta.kind is set only on nodes created from an expression or condition, so a parameter created only by a link or setParamValue action has no meta.",
+        rule: "Field nodes include page parameters (param:), user properties (user:) and system variables (system:), not only table fields (field:). The id prefix tells them apart and is authoritative; Newly scanned parameter nodes have meta.kind = param; the node alone does not prove a parameter declaration.",
     },
     InterpretationRule {
         id: "field-path-varies",

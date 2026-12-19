@@ -289,7 +289,7 @@ pub fn id_shape_problem(id: &str) -> Option<&'static str> {
             }
         }
         // 登记的两种形态：`param:<页面路径>|<参数名>`（上面已核两段非空）与
-        // `param:<页面名>/<参数名>`（被引用页面的参数，`/` 两侧非空）。没有 `|` 也没有 `/` 的
+        // `param:<页面名>/<参数名>`（旧图上的 link 参数，`/` 两侧非空）。没有 `|` 也没有 `/` 的
         // 裸 `param:name` 不在 id_formats 里，扫描器也不产生
         "param" if pipes == 0 && !has_inner_separator(rest, b'/') => {
             Some("应为 `<页面路径>|<参数名>` 或 `<页面名>/<参数名>`")

@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use twox_hash::XxHash64;
 
 use super::{PageCatalog, process_spg_file_in_catalog, process_tbl_file_from_string};
-use crate::graph::{FileState, GraphDB, Node, NodeType};
+use crate::graph::{EdgeType, FileState, GraphDB, Node, NodeType};
 use crate::graph_store::{
     GraphReadStore, GraphStoreError, GraphStoreResult, GraphWriteStore, IndexCommit, IndexReport,
     IndexStateStore,
@@ -44,7 +44,8 @@ pub struct IndexPlan {
 /// - 2：跨页引用按前缀解析且不造幽灵 Page；空 `dbTableName` 不再中止（`landed: false`）。
 /// - 3：路径解析正确但目标文件不存在的页面引用也不建边、不造 Page 节点，改记
 ///   `SCANNER_UNRESOLVED_REFERENCE`；升级后的第一次扫描顺带清掉旧版本留下的无文件 Page。
-const SCANNER_SEMANTICS_VERSION: u32 = 3;
+/// - 4：link 传参使用目标页的完整路径作为参数作用域；清理旧的页面名参数占位。
+const SCANNER_SEMANTICS_VERSION: u32 = 4;
 
 /// 文件内容指纹：`s<扫描语义版本>-<内容 xxhash>`，见 [`SCANNER_SEMANTICS_VERSION`]。
 fn content_fingerprint(content_bytes: &[u8]) -> String {
@@ -668,7 +669,11 @@ fn legacy_ghost_stub_ids(
     for node in store.iter_nodes().map_err(|err| anyhow!("{err}"))? {
         let is_page = node.node_type == NodeType::Page;
         let is_param = node.node_type == NodeType::Field && node.id.starts_with("param:");
-        if !(is_page || is_param) || discovered.contains(&node.path.replace('\\', "/")) {
+        // 旧格式的无边节点即使目标页仍存在也是占位；有边的旧参数由重扫引用者处理。
+        let is_legacy_param = is_param && !node.id.contains('|');
+        if !(is_page || is_param)
+            || (!is_legacy_param && discovered.contains(&node.path.replace('\\', "/")))
+        {
             continue;
         }
         if is_param && node_has_edges(store, &node.id)? {
@@ -681,8 +686,8 @@ fn legacy_ghost_stub_ids(
 
 /// 目标页面被删后留下的孤儿 link 参数节点：`param:` 节点的 path 是目标页，且不归任何
 /// 文件所有（不在 `FileState.node_ids` 里），引用者重解析和目标删除都清不掉它。
-/// 只清「路径已不是本次发现的文件」**且已没有任何边**的：不同目录里的同名页面共用
-/// `param:<页面名>/<参数>`，其中一个被删后另一个的引用者可能仍然连着它，那种不能删。
+/// 只清「路径已不是本次发现的文件」**且已没有任何边**的；旧库中仍有引用的
+/// 同名页面共享参数不能在引用者重扫之前删。
 fn orphan_param_ids(
     store: &dyn IndexScanStore,
     discovered: &HashSet<String>,
@@ -701,6 +706,42 @@ fn orphan_param_ids(
         }
     }
     Ok(orphans)
+}
+
+/// 只收集本轮将删除的动作原先传入的参数，不为清理孤儿每轮遍历整图。
+/// 参数没有归入旧版的 FileState；若只删调用方而目标页未变，需等重连后按边判定。
+fn outgoing_link_param_targets(
+    store: &dyn IndexScanStore,
+    removed: &[String],
+) -> Result<Vec<String>> {
+    let mut params = std::collections::BTreeSet::new();
+    for id in removed.iter().filter(|id| id.starts_with("action:")) {
+        if let Some(neighbors) = store.get_node_edges(id)? {
+            for view in neighbors.outgoing {
+                if view.edge.edge_type == EdgeType::PassesParam {
+                    params.insert(view.edge.to);
+                }
+            }
+        }
+    }
+    Ok(params.into_iter().collect())
+}
+
+/// 仅删除没有任何证据边的参数；其它调用者和目标页的读取/赋值均可保留节点。
+fn remove_unreferenced_link_params(
+    store: &mut dyn IndexScanStore,
+    targets: Vec<String>,
+) -> Result<()> {
+    let mut orphans = Vec::new();
+    for id in targets {
+        if !node_has_edges(store, &id)? {
+            orphans.push(id);
+        }
+    }
+    if !orphans.is_empty() {
+        store.remove_nodes_by_ids(&orphans)?;
+    }
+    Ok(())
 }
 
 /// 把本轮删除文件的路径与对账出的陈旧诊断路径合并去重。
@@ -1489,6 +1530,7 @@ impl ProjectIndexer {
                             .chain(plan.deleted.iter().map(|(_, node_ids)| node_ids.as_slice()))
                             .chain(std::iter::once(legacy_ghost_stubs.as_slice())),
                     );
+                    let link_params = outgoing_link_param_targets(&*store, &merged_removed)?;
                     let removed_edge_keys = if wants_delta {
                         collect_incident_edge_keys(&*store, &merged_removed)
                     } else {
@@ -1514,6 +1556,7 @@ impl ProjectIndexer {
                         }
                         Err(error) => return Err(error),
                     };
+                    remove_unreferenced_link_params(&mut *store, link_params)?;
                     // 页面被删后，它名下的 link 参数节点没有主人，这里补清。
                     if plan.deleted.iter().any(|(rel, _)| rel.ends_with(".spg")) {
                         let orphans = orphan_param_ids(&*store, &discovered)?;
@@ -1793,6 +1836,7 @@ impl ProjectIndexer {
                     .chain(plan.deleted.iter().map(|(_, node_ids)| node_ids.as_slice()))
                     .chain(std::iter::once(legacy_ghost_stubs.as_slice())),
             );
+            let link_params = outgoing_link_param_targets(&graph, &merged_removed)?;
             let removed_edge_keys = collect_incident_edge_keys(&graph, &merged_removed);
             // dirty previous IDs 与 deleted IDs 合并去重后只做一次图批删（与 scan 一致）
             let parsed_nodes = Self::apply_incremental_changes_in_catalog(
@@ -1803,6 +1847,7 @@ impl ProjectIndexer {
                 &catalog,
                 &legacy_ghost_stubs,
             )?;
+            remove_unreferenced_link_params(&mut graph, link_params)?;
             // 页面被删后，它名下的 link 参数节点没有主人，这里补清（与 scan 同一套）。
             if plan.deleted.iter().any(|(rel, _)| rel.ends_with(".spg")) {
                 let orphans = orphan_param_ids(&graph, &discovered)?;
@@ -1994,7 +2039,7 @@ mod tests {
         let mut graph = GraphDB::open(&db)?;
         for n in [
             node("page:app/a.spg", NodeType::Page, "app/a.spg"),
-            node("param:a/order_id", NodeType::Field, "app/a.spg"),
+            node("param:app/a.spg|order_id", NodeType::Field, "app/a.spg"),
         ] {
             graph.upsert_node(n).map_err(|e| anyhow!("{e}"))?;
         }
