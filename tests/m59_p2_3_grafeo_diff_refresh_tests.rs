@@ -1531,7 +1531,6 @@ fn grafeo_prepare_failure_does_not_strand_runtime_in_closed() -> Result<()> {
 }
 
 #[test]
-#[ignore = "manual characterization only; not a recovery-readiness gate"]
 fn characterize_grafeo_post_persist_lost_ack_warm_prerequisite() -> Result<()> {
     const OLD: &str = "input2.value != ''";
     const NEW: &str = "input2.value != 'retired'";
@@ -1639,10 +1638,13 @@ fn characterize_grafeo_post_persist_lost_ack_warm_prerequisite() -> Result<()> {
             (if is_unavailable { "explicit_unavailable" } else { "unexpected" }, detail)
         }
     };
-    println!(
+    // Write to the process stream so the existing CI runner logs the classification.
+    use std::io::Write;
+    writeln!(
+        std::io::stdout().lock(),
         "M59_LOST_ACK_CHARACTERIZATION {}",
         serde_json::json!({"durable":"g1", "first_query":state, "detail":detail})
-    );
+    )?;
     // A passing observation is not endorsement of any first_query outcome.
     Ok(())
 }
