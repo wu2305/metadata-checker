@@ -486,3 +486,84 @@ fn upgrade_prepare_sweeps_stubs_left_by_the_previous_scanner_version() {
     assert_eq!(stubs, Vec::<String>::new(), "候选图里不得有旧占位");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 公共查询应区分悬空引用告警与无关页面本身的关系。
+#[test]
+fn public_query_keeps_project_scan_warning_distinct_from_unrelated_page_facts() {
+    use metadata_checker::runtime::{GraphRuntime, RuntimeQueryCommand, RuntimeQueryRequest};
+
+    for backend in BACKENDS {
+        let dir = unique_dir("query-unresolved");
+        let project = dir.join("proj");
+        write(&project, "app/a.spg", &page_a());
+        write(&project, "app/b.spg", &plain_page("B"));
+        write(&project, "app/unrelated.spg", &plain_page("Unrelated"));
+        let db = dir.join(backend);
+        let mut unrelated_baseline = None;
+
+        for (stage, missing) in [("missing", true), ("added", false), ("deleted", true)] {
+            if stage == "added" {
+                write(&project, "app/ghost.spg", &plain_page("Recovered"));
+            } else if stage == "deleted" {
+                std::fs::remove_file(project.join("app/ghost.spg")).expect("remove target");
+            }
+            ProjectIndexer::scan_with_diagnostics(&project, &db).expect("scan fixture");
+            let mut runtime =
+                GraphRuntime::load_with_project_dir(&db, Some(&project)).expect("reload runtime");
+
+            for target in ["page:app/a.spg", "page:app/unrelated.spg"] {
+                let response = runtime
+                    .query(RuntimeQueryRequest {
+                        command: RuntimeQueryCommand::QueryPage,
+                        target: target.to_string(),
+                        budget: "normal".to_string(),
+                        human: false,
+                        intent: None,
+                        page_scope: None,
+                        depth: None,
+                        check_reload: false,
+                    })
+                    .expect("public page query");
+                let result = response.result;
+                let label = format!("{backend}/{stage}/{target}");
+                assert_eq!(result["summary"]["page_id"], target, "{label}");
+                let warnings: Vec<_> = result
+                    .get("diagnostics")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|diag| diag["code"].as_str() == Some(CODE_UNRESOLVED))
+                    .collect();
+                if target == "page:app/a.spg" || !missing {
+                    assert_eq!(warnings.len(), usize::from(missing), "{label}");
+                } else {
+                    assert!(warnings.len() <= 1, "{label}");
+                }
+                if let Some(warning) = warnings.first() {
+                    assert_eq!(warning["count"], 2, "{label}");
+                    assert_eq!(warning["answer_impact"], "partial", "{label}");
+                    assert_eq!(
+                        warning["sample_location"]["source_file"], "app/a.spg",
+                        "{label}"
+                    );
+                }
+
+                // A project-wide warning may be carried today; do not require it
+                // on the bystander. Its own facts must stay unchanged.
+                if target == "page:app/unrelated.spg" {
+                    let facts = (
+                        result["summary"]["outgoing_count"].clone(),
+                        result["summary"]["incoming_count"].clone(),
+                        result["details"].clone(),
+                    );
+                    if let Some(baseline) = &unrelated_baseline {
+                        assert_eq!(&facts, baseline, "{label}");
+                    } else {
+                        unrelated_baseline = Some(facts);
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
