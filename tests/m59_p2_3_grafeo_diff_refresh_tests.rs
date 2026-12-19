@@ -1561,11 +1561,14 @@ fn characterize_grafeo_post_persist_lost_ack_warm_prerequisite() -> Result<()> {
         let rows = value["details"]["display_prerequisites"]
             .as_array()
             .ok_or_else(|| anyhow!("missing display_prerequisites for {PAGE_A}"))?;
-        let mut at_slot = rows.iter().filter(|row| {
-            row["evidence"]["json_path"].as_str() == Some(LOCATOR)
-        });
+        let mut at_slot = rows
+            .iter()
+            .filter(|row| row["evidence"]["json_path"].as_str() == Some(LOCATOR));
         let row = at_slot.next().ok_or_else(|| anyhow!("missing {LOCATOR}"))?;
-        assert!(at_slot.next().is_none(), "duplicate prerequisite at {LOCATOR}");
+        assert!(
+            at_slot.next().is_none(),
+            "duplicate prerequisite at {LOCATOR}"
+        );
         row["evidence"]["raw_expr"]
             .as_str()
             .map(str::to_owned)
@@ -1583,9 +1586,18 @@ fn characterize_grafeo_post_persist_lost_ack_warm_prerequisite() -> Result<()> {
     assert!(complete.persisted, "ordinary control must persist");
     let gold = control.persisted();
     assert_ne!(gold.graph, old.graph, "fixture must change graph evidence");
-    assert_ne!(gold.side, old.side, "fixture must change durable file state");
-    assert_ne!(gold.ledgers, old.ledgers, "fixture must change ledger revision");
-    assert_ne!(gold.checkpoint, old.checkpoint, "fixture must advance cursor");
+    assert_ne!(
+        gold.side, old.side,
+        "fixture must change durable file state"
+    );
+    assert_ne!(
+        gold.ledgers, old.ledgers,
+        "fixture must change ledger revision"
+    );
+    assert_ne!(
+        gold.checkpoint, old.checkpoint,
+        "fixture must advance cursor"
+    );
     let mut control_runtime = control.load_runtime();
     assert_eq!(visible_expr(&mut control_runtime)?, NEW);
     drop(control_runtime);
@@ -1619,9 +1631,18 @@ fn characterize_grafeo_post_persist_lost_ack_warm_prerequisite() -> Result<()> {
     drop(orchestrator);
 
     let durable = fixture.persisted();
-    assert_eq!(durable.checkpoint, gold.checkpoint, "durable cursor differs");
-    assert_eq!(durable.side, gold.side, "durable file-state/diagnostics differ");
-    assert_eq!(durable.ledgers, gold.ledgers, "durable ownership revision differs");
+    assert_eq!(
+        durable.checkpoint, gold.checkpoint,
+        "durable cursor differs"
+    );
+    assert_eq!(
+        durable.side, gold.side,
+        "durable file-state/diagnostics differ"
+    );
+    assert_eq!(
+        durable.ledgers, gold.ledgers,
+        "durable ownership revision differs"
+    );
     assert_eq!(durable.graph, gold.graph, "durable raw graph differs");
 
     let mut reopened = fixture.load_runtime();
@@ -1635,7 +1656,14 @@ fn characterize_grafeo_post_persist_lost_ack_warm_prerequisite() -> Result<()> {
             let is_unavailable = detail
                 .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
                 .any(|token| matches!(token, "GRAPH_BACKEND_CLOSED" | "GRAPH_BACKEND_UNAVAILABLE"));
-            (if is_unavailable { "explicit_unavailable" } else { "unexpected" }, detail)
+            (
+                if is_unavailable {
+                    "explicit_unavailable"
+                } else {
+                    "unexpected"
+                },
+                detail,
+            )
         }
     };
     // Write to the process stream so the existing CI runner logs the classification.
