@@ -792,3 +792,92 @@ fn prepare_still_fails_closed_on_grafeo() {
     };
     assert!(format!("{error:#}").contains("GRAPH_BACKEND_UNSUPPORTED"));
 }
+
+#[test]
+fn embedded_dataflows_keep_distinct_declared_table_paths_after_reopen() {
+    use metadata_checker::graph::EdgeType;
+    use serde_json::json;
+
+    const PAGE: &str = "app/decl.spg";
+    const INPUTS: [(&str, &str, &str); 2] = [
+        ("source_a", "$DATA:/a/users.tbl", "data/tables/a/users.tbl"),
+        ("source_b", "$DATA:/b/users.tbl", "data/tables/b/users.tbl"),
+    ];
+
+    let pair = Pair::new("embedded-declared-table-paths");
+    let sources: Vec<_> = INPUTS
+        .iter()
+        .map(|(id, reference, _)| {
+            json!({
+                "id": id,
+                "modelType": "dataflow",
+                "content": {
+                    "version": "1.0",
+                    "properties": {"modelDataType": "DataFlow"},
+                    "dataFlow": {"nodes": {"input": {
+                        "id": "input",
+                        "type": "ModelTable",
+                        "moduleTablePath": reference
+                    }}}
+                }
+            })
+        })
+        .collect();
+    pair.write(
+        PAGE,
+        &json!({
+            "version": "4.19.0",
+            "sources": sources,
+            "canvas": {"id": "canvas", "type": "canvas", "components": []}
+        })
+        .to_string(),
+    );
+    for (_, _, path) in INPUTS {
+        pair.write(
+            path,
+            &json!({
+                "version": "1.0",
+                "properties": {"dbTableName": "users"},
+                "dimensions": [{"name": "标识", "dbfield": "ID", "dataType": "C"}]
+            })
+            .to_string(),
+        );
+    }
+    let _ = pair.scan_both();
+
+    fn assert_paths(graph: &impl GraphReadStore) {
+        for (source, reference, _) in INPUTS {
+            let model = format!("model:{PAGE}|{source}");
+            let neighbors = graph
+                .get_node_edges(&model)
+                .expect("read source model")
+                .expect("page-local source model");
+            let input_edges: Vec<_> = neighbors
+                .outgoing
+                .iter()
+                .filter(|view| view.edge.edge_type == EdgeType::DataflowInput)
+                .map(|view| {
+                    (
+                        view.edge.from.as_str(),
+                        view.edge.field_path.as_deref(),
+                        view.edge.origin_file.as_deref(),
+                    )
+                })
+                .collect();
+            // 这条边保留声明；它不证明同名表已正确解析。
+            assert_eq!(
+                input_edges,
+                vec![(model.as_str(), Some(reference), Some(PAGE))],
+                "{model}"
+            );
+        }
+    }
+
+    let redb =
+        GraphDB::open_readonly_with_ownership(&pair.redb_path, &pair.binding).expect("reopen redb");
+    assert_paths(&redb);
+    let grafeo = GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding)
+        .expect("reopen grafeo");
+    assert_paths(&grafeo);
+    grafeo.close().expect("close grafeo");
+}
