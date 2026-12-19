@@ -1683,3 +1683,15 @@ main:
   push:
     - *rust_ci_branch_push
   pull_request: *pr_fast_ci
+
+# Append only on the isolated validation branch.
+verify/m59-p72-release-pair:
+  api_trigger_m59_p72_release_pair:
+    - name: m59-p72-release-pair
+      runner:
+        <<: *runner_amd64_8
+      docker:
+        <<: *browser_wasm_ci_image
+      stages:
+        - name: synthetic Grafeo #72 release pair
+          script: sh scripts/perf/cnb-p72-release-pair.sh
