@@ -281,6 +281,115 @@ fn test_query_page_cross_context_and_resolve_run_on_memory_graph_store() {
 }
 
 #[test]
+fn test_explain_field_counts_model_reader_with_matching_field_path() {
+    let mut store = MemoryGraphStore::new();
+    let model_id = "model:hotel";
+    let reader_id = "comp:kpi";
+    let field_id = "field:hotel.score";
+    let unused_id = "field:hotel.unused";
+    store.add_test_node(model_id, "hotel", NodeType::Model, "tables/hotel.tbl");
+    store.add_test_node(reader_id, "kpi", NodeType::Component, "app/hotel.spg");
+    store.add_test_node(field_id, "score", NodeType::Field, "tables/hotel.tbl");
+    store.add_test_node(unused_id, "unused", NodeType::Field, "tables/hotel.tbl");
+    store.add_test_edge(model_id, field_id, EdgeType::Contains, None);
+    store.add_test_edge(model_id, unused_id, EdgeType::Contains, None);
+    // 只有模型级读取边，由字段路径回填；没有指向字段的直接读取边。
+    store.add_test_edge(reader_id, model_id, EdgeType::Reads, Some("model1.score"));
+
+    let explain = metadata_checker::explain::build_explain_output(&store, field_id).unwrap();
+    let reads = explain["details"]["reads"].as_array().unwrap();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0]["id"].as_str(), Some(reader_id));
+    assert_eq!(explain["summary"]["read_by_count"].as_u64(), Some(1));
+
+    let unused = metadata_checker::explain::build_explain_output(&store, unused_id).unwrap();
+    assert_eq!(unused["details"]["reads"].as_array().unwrap().len(), 0);
+    assert_eq!(unused["summary"]["read_by_count"].as_u64(), Some(0));
+}
+
+#[test]
+fn test_explain_field_merges_scanned_model_and_field_reads() {
+    use metadata_checker::scanner::process_spg_file_from_value;
+
+    let mut store = MemoryGraphStore::new();
+    let page = serde_json::json!({
+        "version": "4.19.7",
+        "theme": "default",
+        "sources": [{"id": "orders", "modelType": "dwtable", "path": "db/orders.tbl"}],
+        "canvas": {
+            "id": "canvas",
+            "type": "canvas",
+            "components": [{"id": "input1", "type": "input", "value": "=orders.amount"}]
+        }
+    });
+    process_spg_file_from_value(&mut store, "app/orders.spg", page).unwrap();
+
+    // 确保测试真正生成了两个投影，而非只经过一条直接边。
+    for target in ["model:orders", "field:orders.amount"] {
+        let neighbors = store.get_node_edges(target).unwrap().unwrap();
+        let reads = neighbors
+            .incoming
+            .iter()
+            .filter(|view| view.edge.edge_type == EdgeType::Reads)
+            .count();
+        assert_eq!(reads, 1);
+    }
+    let field = "field:orders.amount";
+    let explain = metadata_checker::explain::build_explain_output(&store, field).unwrap();
+    assert_eq!(explain["details"]["reads"].as_array().unwrap().len(), 1);
+    assert_eq!(explain["summary"]["read_by_count"].as_u64(), Some(1));
+}
+
+#[test]
+fn test_explain_field_preserves_slots_and_counts_distinct_readers() {
+    let mut store = MemoryGraphStore::new();
+    let model = "model:hotel";
+    let field = "field:hotel.score";
+    store.add_test_node(model, "hotel", NodeType::Model, "tables/hotel.tbl");
+    store.add_test_node(field, "score", NodeType::Field, "tables/hotel.tbl");
+    store.add_test_node("comp:kpi", "kpi", NodeType::Component, "app/hotel.spg");
+    store.add_test_node("comp:chart", "chart", NodeType::Component, "app/hotel.spg");
+    store.add_test_edge(model, field, EdgeType::Contains, None);
+
+    for slot in ["kpi.value", "kpi.title"] {
+        for target in [model, field] {
+            store
+                .add_edge(Edge {
+                    from: "comp:kpi".into(),
+                    to: target.into(),
+                    edge_type: EdgeType::Reads,
+                    field_path: Some("hotel.score".into()),
+                    meta: Some(serde_json::json!({
+                        "source_expr": "=hotel.score",
+                        "json_path": slot,
+                    })),
+                    origin_file: Some("app/hotel.spg".into()),
+                })
+                .unwrap();
+        }
+    }
+    let explain = metadata_checker::explain::build_explain_output(&store, field).unwrap();
+    let reads = explain["details"]["reads"].as_array().unwrap();
+    assert_eq!(explain["summary"]["read_by_count"].as_u64(), Some(1));
+    let mut slots = reads
+        .iter()
+        .map(|row| {
+            assert_eq!(row["raw_expr"], "=hotel.score");
+            row["json_path"].as_str().unwrap()
+        })
+        .collect::<Vec<_>>();
+    slots.sort_unstable();
+    assert_eq!(slots, ["kpi.title", "kpi.value"]);
+
+    // 缺少来源和槽位的旧模型边不能强行归到任一槽位；另一个读取者也要单独计数。
+    store.add_test_edge("comp:kpi", model, EdgeType::Reads, Some("hotel.score"));
+    store.add_test_edge("comp:chart", model, EdgeType::Reads, Some("hotel.score"));
+    let explain = metadata_checker::explain::build_explain_output(&store, field).unwrap();
+    assert_eq!(explain["details"]["reads"].as_array().unwrap().len(), 4);
+    assert_eq!(explain["summary"]["read_by_count"].as_u64(), Some(2));
+}
+
+#[test]
 fn test_memory_graph_store_remove_nodes_removes_incident_edges() {
     let mut store = MemoryGraphStore::new();
     store.add_test_node("page:home", "首页", NodeType::Page, "app/home.spg");
