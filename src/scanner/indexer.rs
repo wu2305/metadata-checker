@@ -988,12 +988,11 @@ impl ProjectIndexer {
                         continue;
                     }
                 };
-                // 内容层校验与 `tbl::process_tbl_file_from_string` 同口径：空文件和
-                // 非法 JSON 都不是「没有模型」，是解析没成功。
-                if let Err(err) = serde_json::from_str::<Value>(&text) {
+                // 先拒绝非对象根，再允许撤销已经成功入图的表定义和字段。
+                if let Err(err) = super::tbl::parse_table_metadata(rel, &text) {
                     failures.push(ParseFailure {
                         logical_path: rel.clone(),
-                        reason: format!("invalid JSON: {err}"),
+                        reason: format!("{err:#}"),
                     });
                     continue;
                 }
