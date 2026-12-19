@@ -1272,3 +1272,97 @@ fn root_for_session(session_dir: &Path) -> PathBuf {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| session_dir.to_path_buf())
 }
+
+/// 空 bootstrap 也不能把损坏的状态当成空表并推进水位。
+#[test]
+fn bootstrap_rejects_unreadable_file_state_without_writing_checkpoint() {
+    use metadata_checker::diff_refresh::MetaFilesChangeSource;
+    use redb::{ReadableDatabase, TableDefinition};
+
+    const A: &str = "app/page_a.spg";
+    const B: &str = "app/page_b.spg";
+    const BAD: &[u8] = b"{broken";
+    const STATES: TableDefinition<&str, Vec<u8>> = TableDefinition::new("file_states");
+
+    fn read_states(path: &Path, keys: [&str; 2]) -> [Vec<u8>; 2] {
+        let db = redb::Database::open(path).unwrap();
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(STATES).unwrap();
+        keys.map(|key| table.get(key).unwrap().unwrap().value())
+    }
+
+    let (manager, session_dir, manifest, db_path) = setup_session("bootstrap-unreadable-state");
+    let root = manager.root().to_path_buf();
+    let manifest_path = manager.manifest_path("s1");
+    let manifest_before = fs::read(&manifest_path).unwrap();
+    let graph = GraphDB::open_readonly(&db_path).unwrap();
+    assert_eq!(graph.load_diff_refresh_checkpoint().unwrap(), None);
+    let states = graph.load_file_states().unwrap();
+    let keys = [A, B].map(|relative| {
+        states
+            .keys()
+            .find(|key| key.replace('\\', "/") == relative)
+            .expect("fixture file state")
+            .as_str()
+    });
+    drop(graph);
+    let healthy = read_states(&db_path, keys);
+    let runtime = GraphRuntime::load_with_project_dir_and_mode(
+        &db_path,
+        Some(project_mirror_root(&session_dir)),
+        RuntimeMode::LongLived,
+    )
+    .unwrap();
+    {
+        let db = redb::Database::open(&db_path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(STATES).unwrap();
+            table.insert(keys[0], BAD.to_vec()).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let source = FixtureMetaFilesChangeSource::from_json_str(
+        r#"{"schema_version":1,"snapshot":{"active":[
+            {"file_id":"file-a","source_path":"app/page_a.spg","revision":"1","content_type":"super_page","updated_at_ms":1000},
+            {"file_id":"file-b","source_path":"app/page_b.spg","revision":"1","content_type":"super_page","updated_at_ms":1001},
+            {"file_id":"file-t","source_path":"data/table1.tbl","revision":"1","content_type":"table","updated_at_ms":1002}
+        ]}}"#,
+    )
+    .unwrap();
+    assert_eq!(source.bootstrap(&manifest).unwrap().change_count, 0);
+    let mut orchestrator = DiffRefreshOrchestrator::new(
+        manager,
+        session_dir,
+        manifest,
+        Box::new(source),
+        Box::new(StubProvider::new()),
+        runtime,
+    );
+    let error = orchestrator
+        .refresh_once()
+        .err()
+        .expect("bootstrap must reject invalid state");
+    let error = format!("{error:#}");
+    assert_eq!(
+        error.contains("load file states before bootstrap checkpoint"),
+        true,
+        "{error}"
+    );
+    assert_eq!(
+        error.contains(&format!("Failed to decode file state for {}", keys[0])),
+        true,
+        "{error}"
+    );
+    drop(orchestrator);
+
+    assert_eq!(
+        read_states(&db_path, keys),
+        [BAD.to_vec(), healthy[1].clone()]
+    );
+    assert_eq!(fs::read(&manifest_path).unwrap(), manifest_before);
+    let graph = GraphDB::open_readonly(&db_path).unwrap();
+    assert_eq!(graph.load_diff_refresh_checkpoint().unwrap(), None);
+    drop(graph);
+    fs::remove_dir_all(root).unwrap();
+}

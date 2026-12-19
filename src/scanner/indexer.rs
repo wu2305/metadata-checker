@@ -1369,7 +1369,7 @@ impl ProjectIndexer {
         project_dir: &Path,
         ownership_enabled: bool,
     ) -> Result<crate::scanner::IndexReportWithDiagnostics> {
-        let prev_states = backend.store().load_file_states().unwrap_or_default();
+        let prev_states = backend.store().load_file_states()?;
 
         let files = Self::discover_files(project_dir)?;
         let provider = LocalStorageProvider;
@@ -1699,7 +1699,7 @@ impl ProjectIndexer {
             Some(binding) => GraphDB::open_with_ownership(db_path, binding)?,
             None => GraphDB::open(db_path)?,
         };
-        let prev_states = graph.load_file_states().unwrap_or_default();
+        let prev_states = graph.load_file_states()?;
 
         let files = Self::discover_files(project_dir)?;
         let provider = LocalStorageProvider;
