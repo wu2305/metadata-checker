@@ -1370,7 +1370,7 @@ impl ProjectIndexer {
         project_dir: &Path,
         ownership_enabled: bool,
     ) -> Result<crate::scanner::IndexReportWithDiagnostics> {
-        let prev_states = backend.store().load_file_states().unwrap_or_default();
+        let prev_states = backend.store().load_file_states()?;
 
         let files = Self::discover_files(project_dir)?;
         let provider = LocalStorageProvider;

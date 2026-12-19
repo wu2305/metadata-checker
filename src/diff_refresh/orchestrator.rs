@@ -505,7 +505,11 @@ impl DiffRefreshOrchestrator {
                 } else {
                     let bootstrap_checkpoint: DiffRefreshCheckpoint =
                         changeset.next_watermark.clone().into();
-                    let file_states = self.runtime.graph.load_file_states().unwrap_or_default();
+                    let file_states = self
+                        .runtime
+                        .graph
+                        .load_file_states()
+                        .context("load file states before bootstrap checkpoint")?;
                     let stage = Instant::now();
                     // M59 S2 P2-3：bootstrap 只写 checkpoint（图内容为空提交），
                     // 走与常规轮同一份提交契约 —— 两个后端都经

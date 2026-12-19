@@ -590,6 +590,110 @@ fn cross_page_local_models_and_shared_table_match_across_backends() {
     assert_eq!(a_entities, redb_a_entities, "两后端的账本内容必须一致");
 }
 
+/// 合法空的文件状态不是读故障，普通扫描和不绑定的候选准备仍可冷启动。
+#[test]
+fn empty_redb_file_state_is_valid_for_ordinary_scan_and_prepare() {
+    const A: &str = "a.tbl";
+    let pair = Pair::new("empty-file-state-ordinary");
+    pair.write(A, &table_json("a", &["value"]));
+    let store = GraphDB::open(&pair.redb_path).expect("initialize empty tables");
+    assert_eq!(store.load_file_states().unwrap().is_empty(), true);
+    drop(store);
+
+    let prepared = ProjectIndexer::prepare(&pair.project, &pair.redb_path).unwrap();
+    assert_eq!(prepared.commit.file_states.contains_key(A), true);
+    drop(prepared);
+    let store = GraphDB::open_readonly(&pair.redb_path).unwrap();
+    assert_eq!(store.load_file_states().unwrap().is_empty(), true);
+    drop(store);
+
+    let scan = ProjectIndexer::scan_with_diagnostics(&pair.project, &pair.redb_path).unwrap();
+    assert_eq!((scan.report.dirty, scan.report.deleted), (1, 0));
+    std::fs::remove_dir_all(pair.project.parent().unwrap()).unwrap();
+}
+
+/// 损坏的来源状态不能把已删除的文件留在图里并把扫描标为成功。
+#[test]
+fn unreadable_redb_file_state_stops_scan_and_prepare_before_mutation() {
+    const A: &str = "a.tbl";
+    const B: &str = "b.tbl";
+    const BAD: &[u8] = b"{broken";
+    const STATES: redb::TableDefinition<&str, Vec<u8>> = redb::TableDefinition::new("file_states");
+
+    fn read_state(db_path: &Path) -> Vec<u8> {
+        use redb::ReadableDatabase as _;
+
+        let db = redb::Database::open(db_path).unwrap();
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(STATES).unwrap();
+        table.get(A).unwrap().unwrap().value()
+    }
+
+    fn write_state(db_path: &Path, bytes: Vec<u8>) {
+        let db = redb::Database::open(db_path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(STATES).unwrap();
+            table.insert(A, bytes).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let pair = Pair::new("corrupt-file-state-ownership");
+    pair.write(A, &table_json("a", &["value"]));
+    pair.write(B, &table_json("b", &["value"]));
+    pair.redb_scan_with_diagnostics();
+    let before = GraphDB::open_readonly_with_ownership(&pair.redb_path, &pair.binding).unwrap();
+    let diagnostics_before = before.load_scanner_diagnostic_entries().unwrap();
+    drop(before);
+    let good = read_state(&pair.redb_path);
+    write_state(&pair.redb_path, BAD.to_vec());
+    pair.remove(A);
+
+    let scan = ProjectIndexer::scan_with_diagnostics_for_project(
+        &pair.project,
+        &pair.redb_path,
+        &pair.binding,
+    )
+    .err()
+    .expect("scan must reject unreadable state");
+    let prepare =
+        ProjectIndexer::prepare_for_project(&pair.project, &pair.redb_path, &pair.binding)
+            .err()
+            .expect("prepare must reject unreadable state");
+    for error in [scan, prepare] {
+        let error = format!("{error:#}");
+        assert_eq!(
+            error.contains("Failed to decode file state for a.tbl"),
+            true,
+            "{error}"
+        );
+    }
+    assert_eq!(read_state(&pair.redb_path).as_slice(), BAD);
+    let after = GraphDB::open_readonly_with_ownership(&pair.redb_path, &pair.binding).unwrap();
+    assert_eq!(
+        after.load_scanner_diagnostic_entries().unwrap(),
+        diagnostics_before
+    );
+    assert_eq!(after.get_node("model:a").is_some(), true);
+    assert_eq!(after.get_node("model:b").is_some(), true);
+    assert_eq!(after.ownership_ledgers().unwrap().contains_key(A), true);
+    assert_eq!(after.ownership_ledgers().unwrap().contains_key(B), true);
+    drop(after);
+
+    // 使用原始文件状态作对照：同一个真实删除应撤销 A，保留 B。
+    write_state(&pair.redb_path, good);
+    let report = pair.redb_scan_with_diagnostics();
+    assert_eq!((report.report.dirty, report.report.deleted), (0, 1));
+    let after = GraphDB::open_readonly_with_ownership(&pair.redb_path, &pair.binding).unwrap();
+    assert_eq!(after.get_node("model:a").is_none(), true);
+    assert_eq!(after.get_node("model:b").is_some(), true);
+    assert_eq!(after.ownership_ledgers().unwrap().contains_key(A), false);
+    assert_eq!(after.ownership_ledgers().unwrap().contains_key(B), true);
+    drop(after);
+    std::fs::remove_dir_all(pair.project.parent().unwrap()).unwrap();
+}
+
 /// 来源冲突：同一物理模型 id 被两个源文件同时定义为 Definition ⇒ 两后端都必须
 /// 报 `GRAPH_OWNERSHIP_CONFLICT`，且 no-op 轮仍然报（冲突是持久状态，不是一次性
 /// 扫描告警）。
