@@ -1529,3 +1529,120 @@ fn grafeo_prepare_failure_does_not_strand_runtime_in_closed() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "manual characterization only; not a recovery-readiness gate"]
+fn characterize_grafeo_post_persist_lost_ack_warm_prerequisite() -> Result<()> {
+    const OLD: &str = "input2.value != ''";
+    const NEW: &str = "input2.value != 'retired'";
+    const LOCATOR: &str = "canvas.components[0].visibleCondition";
+    const ACK_LOST: &str = "synthetic post-persist ack lost";
+
+    fn variant(expr: &str) -> String {
+        let mut json: serde_json::Value = serde_json::from_str(PAGE_A_V1).unwrap();
+        let children = json["canvas"]["components"].as_array_mut().unwrap();
+        children[0]["visibleCondition"] = serde_json::json!(expr);
+        children.push(serde_json::json!({"id":"input2","type":"input"}));
+        serde_json::to_string(&json).unwrap()
+    }
+
+    fn seed(tag: &str, binding: &ProjectBinding) -> Result<Fixture> {
+        let fixture = Fixture::new(tag, true, Some(binding.clone()));
+        let mirror = fixture.mirror();
+        std::fs::write(mirror.join("app/page_a.spg"), variant(OLD))?;
+        ProjectIndexer::scan_for_project(&mirror, &fixture.db_path, binding)?;
+        fixture.seed_checkpoint();
+        Ok(fixture)
+    }
+
+    fn visible_expr(runtime: &mut GraphRuntime) -> Result<String> {
+        let mut request = page_query_request(PAGE_A);
+        request.budget = "full".to_string();
+        let value = runtime.query(request)?.result;
+        let rows = value["details"]["display_prerequisites"]
+            .as_array()
+            .ok_or_else(|| anyhow!("missing display_prerequisites for {PAGE_A}"))?;
+        let mut at_slot = rows.iter().filter(|row| {
+            row["evidence"]["json_path"].as_str() == Some(LOCATOR)
+        });
+        let row = at_slot.next().ok_or_else(|| anyhow!("missing {LOCATOR}"))?;
+        assert!(at_slot.next().is_none(), "duplicate prerequisite at {LOCATOR}");
+        row["evidence"]["raw_expr"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("missing raw expression at {LOCATOR}"))
+    }
+
+    let binding = ProjectBinding::new("m59-post-persist-ack-lost").expect("binding");
+    let control = seed("ack-complete-control", &binding)?;
+    let fixture = seed("ack-lost-subject", &binding)?;
+    let old = fixture.persisted();
+    let events = dirty_page_a_events();
+    let provider = || StubProvider::new().register("app/page_a.spg", "2", &variant(NEW));
+
+    let complete = refresh_once(&control, &events, provider());
+    assert!(complete.persisted, "ordinary control must persist");
+    let gold = control.persisted();
+    assert_ne!(gold.graph, old.graph, "fixture must change graph evidence");
+    assert_ne!(gold.side, old.side, "fixture must change durable file state");
+    assert_ne!(gold.ledgers, old.ledgers, "fixture must change ledger revision");
+    assert_ne!(gold.checkpoint, old.checkpoint, "fixture must advance cursor");
+    let mut control_runtime = control.load_runtime();
+    assert_eq!(visible_expr(&mut control_runtime)?, NEW);
+    drop(control_runtime);
+
+    let mut runtime = fixture.load_runtime();
+    runtime.warm_page_logic_availability(PAGE_A, "full")?;
+    assert_eq!(visible_expr(&mut runtime)?, OLD);
+    let source = FixtureMetaFilesChangeSource::from_json_str(&events)?;
+    let mut orchestrator = DiffRefreshOrchestrator::new(
+        fixture.manager.clone(),
+        fixture.session_dir.clone(),
+        fixture.manifest.clone(),
+        Box::new(source),
+        Box::new(provider()),
+        runtime,
+    );
+    orchestrator.set_one_shot_mode(true);
+    orchestrator.set_persist_fn(Box::new(|store, commit| {
+        store
+            .persist_commit(commit)
+            .map_err(|error| anyhow!("{error}"))?;
+        Err(anyhow!(ACK_LOST))
+    }));
+    let error = match orchestrator.refresh_once() {
+        Ok(_) => panic!("post-persist fault was swallowed"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains(ACK_LOST), "{error:#}");
+    // Capture first public answer before any explicit reload or teardown.
+    let hot = visible_expr(orchestrator.runtime_mut());
+    drop(orchestrator);
+
+    let durable = fixture.persisted();
+    assert_eq!(durable.checkpoint, gold.checkpoint, "durable cursor differs");
+    assert_eq!(durable.side, gold.side, "durable file-state/diagnostics differ");
+    assert_eq!(durable.ledgers, gold.ledgers, "durable ownership revision differs");
+    assert_eq!(durable.graph, gold.graph, "durable raw graph differs");
+
+    let mut reopened = fixture.load_runtime();
+    assert_eq!(visible_expr(&mut reopened)?, NEW, "fresh reopen control");
+    let (state, detail) = match hot {
+        Ok(expr) if expr == NEW => ("g1", expr),
+        Ok(expr) if expr == OLD => ("stale_g0", expr),
+        Ok(expr) => ("unexpected", expr),
+        Err(error) => {
+            let detail = format!("{error:#}");
+            let is_unavailable = detail
+                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                .any(|token| matches!(token, "GRAPH_BACKEND_CLOSED" | "GRAPH_BACKEND_UNAVAILABLE"));
+            (if is_unavailable { "explicit_unavailable" } else { "unexpected" }, detail)
+        }
+    };
+    println!(
+        "M59_LOST_ACK_CHARACTERIZATION {}",
+        serde_json::json!({"durable":"g1", "first_query":state, "detail":detail})
+    );
+    // A passing observation is not endorsement of any first_query outcome.
+    Ok(())
+}
