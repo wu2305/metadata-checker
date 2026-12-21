@@ -22,8 +22,9 @@
 //!
 //! M59 S2 P2-1 起，本模块还承载 **ownership 落盘层**（项目绑定 marker + 来源账本）：
 //! 与 `graph_redb` 的 `open_with_ownership` / `replace_ownership_ledgers` /
-//! `ownership_ledgers` 同名能力，落在同一批 `IndexState` 节点上。扫描编排侧
-//! （`src/scanner/`）此包不动，`.grafeo` + ownership 的入口仍 fail-closed。
+//! `ownership_ledgers` 同名能力，落在同一批 `IndexState` 节点上。生产 ownership
+//! 扫描由 `scanner::indexer::scan_with_diagnostics_for_project` 通过 Grafeo candidate、
+//! 完整 manifest 与 active pointer 接入；未绑定或不完整状态仍 fail-closed。
 
 use crate::diff_refresh::DiffRefreshCheckpoint;
 use crate::graph::{Edge, FileState, Node, NodeType};
@@ -404,11 +405,10 @@ impl GrafeoGraphStore {
 
     /// 以「已启用来源账本」的绑定句柄打开（或初始化）一个库。
     ///
-    /// 与 `graph_redb::GraphDB::open_with_ownership` 的契约对齐，但**本包只做
-    /// 落盘层**：账本的读取/替换/校验都在这里，`src/scanner/` 侧的 ownership
-    /// 扫描编排尚未接到 grafeo，`.grafeo` + ownership 的扫描入口依旧
-    /// fail-closed。这一点在文档里不能含糊，否则「能开库」会被误读成
-    /// 「ownership 扫描已可用」。
+    /// 与 `graph_redb::GraphDB::open_with_ownership` 的契约对齐：这里负责账本
+    /// marker/records 的读取、替换、校验与持久化。生产扫描入口通过
+    /// `scan_with_diagnostics_for_project` 打开 candidate，并在完整 manifest
+    /// 写入后切换 active pointer；未绑定或缺失状态仍 fail-closed。
     ///
     /// 三条路径按磁盘现状分流：
     /// - 空库/新库：写全套 marker，并当场写成「空账本」形状（见
