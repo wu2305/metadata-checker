@@ -1,3 +1,7 @@
+//! Real Grafeo candidate/reopen oracle tests.
+//! These tests open actual .grafeo candidates and exercise the active pointer.
+//! Manifest-only sidecar helpers are intentionally kept in grafeo_generation_fault_hooks.rs.
+
 #![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
 use metadata_checker::diff_refresh::{DiffRefreshCheckpoint, SourceCursor};
 use metadata_checker::grafeo_generation::{
@@ -65,7 +69,7 @@ fn graph(
     }
 }
 #[test]
-fn grafeo_non_empty_g1_to_g2_pointer_fault_preserves_g1() {
+fn grafeo_candidate_g1_to_g2_pointer_fault_preserves_g1() {
     let r = root();
     let p = ActivePointer::from_path(r.join("graph.active"));
     let g1 = stage_grafeo_candidate(
@@ -107,7 +111,7 @@ fn grafeo_non_empty_g1_to_g2_pointer_fault_preserves_g1() {
 }
 
 #[test]
-fn grafeo_production_g1_to_g2_success_reopens_generation_oracle() {
+fn grafeo_candidate_g1_to_g2_reopen_oracle() {
     let r = root();
     let p = ActivePointer::from_path(r.join("graph.active"));
     let g1 = stage_grafeo_candidate(
