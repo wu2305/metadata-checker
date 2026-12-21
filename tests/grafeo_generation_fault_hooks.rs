@@ -1,4 +1,8 @@
-#[cfg(all(feature = "cli-local", feature = "grafeo-store"))]
+//! Manifest-only fault helpers. These tests do not open Grafeo or exercise the active pointer.
+//! Real candidate/reopen coverage lives in p0_g1_g2_fault_matrix_tests.rs.
+//! Keep this file limited to sidecar manifest digest/write fail-closed behavior.
+#![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
+
 use metadata_checker::grafeo_generation::{
     ManifestWriteFault, grafeo_diagnostics_digest, grafeo_diagnostics_digest_with_fault,
     grafeo_ownership_ledger_digest, grafeo_ownership_ledger_digest_with_fault,
@@ -11,7 +15,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn temp_db(tag: &str) -> (PathBuf, PathBuf) {
+fn temp_manifest_target(tag: &str) -> (PathBuf, PathBuf) {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -19,10 +23,12 @@ fn temp_db(tag: &str) -> (PathBuf, PathBuf) {
         .to_string();
     let root = std::env::temp_dir().join("metadata-checker-".to_string() + tag + "-" + &unique);
     fs::create_dir_all(&root).unwrap();
-    let db = root.join("graph.grafeo");
-    fs::write(&db, b"candidate").unwrap();
-    (root, db)
+    // Deliberately not a Grafeo database: this target only gives the manifest helper a file to hash.
+    let target = root.join("manifest-source");
+    fs::write(&target, b"manifest-only fixture").unwrap();
+    (root, target)
 }
+
 fn commit(path: &str, hash: &str) -> IndexCommit {
     IndexCommit {
         file_states: Default::default(),
@@ -36,15 +42,14 @@ fn commit(path: &str, hash: &str) -> IndexCommit {
 }
 
 #[test]
-fn grafeo_generation_g2_success_persists_real_side_state_digests()
--> Result<(), Box<dyn std::error::Error>> {
-    let (root, db) = temp_db("g2-success");
+fn grafeo_manifest_writer_persists_side_state_digests() -> Result<(), Box<dyn std::error::Error>> {
+    let (root, target) = temp_manifest_target("g2-success");
     let ledgers: BTreeMap<String, FileContributionLedger> = BTreeMap::new();
     let ledger = grafeo_ownership_ledger_digest(&ledgers)?;
     let entries = vec![("source.tbl".to_string(), b"diagnostic-g2".to_vec())];
     let diagnostics = grafeo_diagnostics_digest(&entries, &[], &[])?;
     let manifest = write_existing_grafeo_manifest_with_fault(
-        &db,
+        &target,
         &commit("source.tbl", "diagnostic-g2"),
         Some(ledger.clone()),
         &[],
@@ -61,7 +66,7 @@ fn grafeo_generation_g2_success_persists_real_side_state_digests()
         return Err("diagnostics digest mismatch".into());
     }
     let persisted: metadata_checker::grafeo_generation::GrafeoCommitManifest =
-        serde_json::from_slice(&fs::read(db.with_extension("manifest.json"))?)?;
+        serde_json::from_slice(&fs::read(target.with_extension("manifest.json"))?)?;
     if persisted != manifest {
         return Err("persisted manifest differs".into());
     }
@@ -70,22 +75,21 @@ fn grafeo_generation_g2_success_persists_real_side_state_digests()
 }
 
 #[test]
-fn grafeo_side_state_writer_fault_preserves_previous_generation()
--> Result<(), Box<dyn std::error::Error>> {
-    let (root, db) = temp_db("rollback");
+fn grafeo_manifest_writer_fault_preserves_previous_manifest() -> Result<(), Box<dyn std::error::Error>> {
+    let (root, target) = temp_manifest_target("rollback");
     let ledgers: BTreeMap<String, FileContributionLedger> = BTreeMap::new();
     let ledger = grafeo_ownership_ledger_digest(&ledgers)?;
     let g1 = write_existing_grafeo_manifest_with_fault(
-        &db,
+        &target,
         &commit("source.tbl", "g1"),
         Some(ledger.clone()),
         &[],
         Some((1, 1)),
         None,
     )?;
-    let old = fs::read(db.with_extension("manifest.json"))?;
+    let old = fs::read(target.with_extension("manifest.json"))?;
     let error = write_existing_grafeo_manifest_with_fault(
-        &db,
+        &target,
         &commit("source.tbl", "diagnostic-g2"),
         Some(ledger),
         &[],
@@ -95,7 +99,7 @@ fn grafeo_side_state_writer_fault_preserves_previous_generation()
     if error.is_ok() {
         return Err("fault unexpectedly succeeded".into());
     }
-    if fs::read(db.with_extension("manifest.json"))? != old {
+    if fs::read(target.with_extension("manifest.json"))? != old {
         return Err("G1 manifest was changed".into());
     }
     if g1.generation != 1 {
@@ -106,7 +110,7 @@ fn grafeo_side_state_writer_fault_preserves_previous_generation()
 }
 
 #[test]
-fn grafeo_side_state_digest_faults_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
+fn grafeo_manifest_digest_helpers_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
     let ledgers: BTreeMap<String, FileContributionLedger> = BTreeMap::new();
     if grafeo_ownership_ledger_digest_with_fault(
         &ledgers,
