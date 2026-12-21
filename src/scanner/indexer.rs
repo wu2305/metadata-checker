@@ -1791,10 +1791,7 @@ impl ProjectIndexer {
                 file_states: new_states.clone(),
                 dirty_nodes: backend.store().pending_dirty_nodes(),
                 deleted_nodes: backend.store().pending_removed_nodes(),
-                checkpoint: Some(crate::diff_refresh::DiffRefreshCheckpoint {
-                    active: crate::diff_refresh::SourceCursor::new(1, Vec::new()),
-                    deleted: crate::diff_refresh::SourceCursor::new(1, Vec::new()),
-                }),
+                checkpoint: None,
                 // M56：初始全量构建（无 prev states）走显式 full rebuild 路径
                 //（v2 置 Current）；增量提交走 delta 路径（v2 置 Stale）；
                 // 直写后端（grafeo）没有影子层，不携带 delta。

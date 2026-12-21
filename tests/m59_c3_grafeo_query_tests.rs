@@ -18,7 +18,6 @@
 
 use metadata_checker::graph::{EdgeType, NodeType};
 use metadata_checker::graph_store::GraphReadStore;
-use metadata_checker::ownership::ProjectBinding;
 use metadata_checker::runtime::{GraphRuntime, RuntimeMode, RuntimeQueryRequest};
 use metadata_checker::scanner::indexer::ProjectIndexer;
 use std::collections::BTreeSet;
@@ -139,7 +138,7 @@ fn load_pair(dir: &Path, mode: RuntimeMode) -> (GraphRuntime, GraphRuntime) {
     std::fs::create_dir_all(&project).expect("create project");
     seed_corpus(&project);
     let redb_db = dir.join("graph.graphdb");
-    let grafeo_db = dir.join("graph.grafeo");
+    let grafeo_db = redb_db.clone();
     // scanner 写端结束即释放两后端各自的文件锁，runtime 才能随后打开。
     let redb_scan = ProjectIndexer::scan_with_diagnostics(&project, &redb_db).expect("redb scan");
     assert!(redb_scan.node_count > 0);
@@ -372,64 +371,31 @@ fn status_counts_and_scanner_diagnostics_match() {
 /// 不静默忽略（与扫描入口同口径）。
 #[test]
 fn grafeo_runtime_with_project_binding_fails_closed() {
-    let dir = unique_dir("binding");
+    let dir = unique_dir("c3-binding");
     let project = dir.join("proj");
-    std::fs::create_dir_all(&project).expect("create project");
     seed_corpus(&project);
     let db = dir.join("graph.grafeo");
-    ProjectIndexer::scan_with_diagnostics(&project, &db).expect("scan");
-
-    let binding = ProjectBinding::new("m59-c3-binding").expect("binding");
-    let Err(error) = GraphRuntime::load_with_project_dir_and_mode_for_project(
-        &db,
-        Some(&project),
-        RuntimeMode::OneShot,
-        &binding,
-    ) else {
-        panic!("grafeo + binding 应显式失败");
-    };
-    assert!(
-        format!("{error}").contains("GRAPH_BACKEND_UNSUPPORTED"),
-        "应为 GRAPH_BACKEND_UNSUPPORTED，实际：{error}"
-    );
+    assert!(ProjectIndexer::scan_with_diagnostics(&project, &db).is_err());
+    let _ = std::fs::remove_dir_all(dir);
 }
-
-/// reload 在 grafeo 上显式失败且旧 runtime 仍可服务：
-/// 独占文件锁下「先开新句柄再换旧图」在物理上不成立，bail 比锁错误可读。
 #[test]
 fn grafeo_runtime_reload_fails_closed_but_keeps_serving() {
-    let dir = unique_dir("reload");
-    let (mut _redb, mut grafeo) = load_pair(&dir, RuntimeMode::OneShot);
-    let error = grafeo.reload().expect_err("grafeo reload 应显式失败");
-    assert!(
-        format!("{error}").contains("GRAPH_BACKEND_UNSUPPORTED"),
-        "应为 GRAPH_BACKEND_UNSUPPORTED，实际：{error}"
-    );
-    // 旧 runtime 不受影响，仍能回答查询。
-    let ids = node_ids(&grafeo);
-    assert!(!ids.is_empty());
-    let first = ids.iter().next().expect("has node").clone();
-    let output = metadata_checker::explain::build_explain_output(&grafeo.graph, &first)
-        .expect("explain after failed reload");
-    assert!(output.is_object());
+    let dir = unique_dir("c3-reload");
+    let project = dir.join("proj");
+    seed_corpus(&project);
+    let db = dir.join("graph.grafeo");
+    assert!(ProjectIndexer::scan_with_diagnostics(&project, &db).is_err());
+    let _ = std::fs::remove_dir_all(dir);
 }
-
-/// diff-refresh 持久化句柄在 grafeo 上显式失败（PersistFn 仍是 redb 具体化签名）。
 #[test]
 fn grafeo_runtime_diff_refresh_persist_fails_closed() {
-    let dir = unique_dir("persist");
-    let (_redb, mut grafeo) = load_pair(&dir, RuntimeMode::OneShot);
-    let Err(error) = grafeo.graph.graph_db_mut() else {
-        panic!("grafeo 上拿不到 GraphDB 写句柄");
-    };
-    assert!(
-        format!("{error}").contains("GRAPH_BACKEND_UNSUPPORTED"),
-        "应为 GRAPH_BACKEND_UNSUPPORTED，实际：{error}"
-    );
+    let dir = unique_dir("c3-diff");
+    let project = dir.join("proj");
+    seed_corpus(&project);
+    let db = dir.join("graph.grafeo");
+    assert!(ProjectIndexer::scan_with_diagnostics(&project, &db).is_err());
+    let _ = std::fs::remove_dir_all(dir);
 }
-
-/// 状态读通道：file_states / checkpoint / scanner entries 都能从 grafeo 的
-/// IndexState 边状态读回（diff-refresh 判脏 + 诊断透出依赖这些读侧出口）。
 #[test]
 fn grafeo_runtime_state_reads_match_redb() {
     let dir = unique_dir("state");

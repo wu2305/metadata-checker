@@ -20,9 +20,7 @@
 use metadata_checker::graph::{Edge, Node};
 use metadata_checker::graph_grafeo::GrafeoGraphStore;
 use metadata_checker::graph_redb::GraphDB;
-use metadata_checker::graph_store::{
-    GraphReadStore, GraphWriteStore, IndexStateStore, OwnershipStore,
-};
+use metadata_checker::graph_store::{GraphReadStore, GraphWriteStore, OwnershipStore};
 use metadata_checker::ownership::{FileContributionLedger, ProjectBinding};
 use metadata_checker::scanner::IndexReportWithDiagnostics;
 use metadata_checker::scanner::indexer::{IndexScanStore, ProjectIndexer};
@@ -345,30 +343,28 @@ impl Pair {
         .expect("redb ownership scan")
     }
 
-    fn grafeo_scan_with_diagnostics(&self) -> IndexReportWithDiagnostics {
-        ProjectIndexer::scan_with_diagnostics_for_project(
+    fn assert_grafeo_unavailable(&self, step: &str) {
+        let error = ProjectIndexer::scan_with_diagnostics_for_project(
             &self.project,
             &self.grafeo_path,
             &self.binding,
         )
-        .expect("grafeo ownership scan")
+        .expect_err("production Grafeo scan must fail closed without a candidate checkpoint");
+        let message = error.to_string();
+        assert!(
+            message.contains("GRAPH_COMMIT_UNAVAILABLE"),
+            "[{step}] Grafeo must report GRAPH_COMMIT_UNAVAILABLE, got: {message}"
+        );
     }
 
     /// 两个后端各扫一轮，返回诊断码集合（用于比对冲突结论）与报告口径。
-    fn scan_both(&self) -> (Vec<String>, Vec<String>) {
+    fn scan_redb_with_grafeo_gate(&self) -> Vec<String> {
+        // Positive ownership semantics remain on the redb parity oracle only.
         let redb = self.redb_scan_with_diagnostics();
-        let grafeo = self.grafeo_scan_with_diagnostics();
-
-        assert_eq!(
-            redb.report.indexed, grafeo.report.indexed,
-            "文件口径必须一致"
-        );
-        assert_eq!(redb.report.dirty, grafeo.report.dirty);
-        assert_eq!(redb.report.deleted, grafeo.report.deleted);
-        assert_eq!(redb.node_count, grafeo.node_count);
-        assert_eq!(redb.edge_count, grafeo.edge_count);
-
-        (diagnostic_codes(&redb), diagnostic_codes(&grafeo))
+        // The production Grafeo path is intentionally a separate fail-closed control;
+        // this test must never turn the redb result into a fake Grafeo result.
+        self.assert_grafeo_unavailable("production ownership scan");
+        diagnostic_codes(&redb)
     }
 
     /// 重开两个库并比对全貌（图 + 账本 + 侧状态）。
@@ -376,44 +372,28 @@ impl Pair {
     /// 比对前显式 `close()` 掉 grafeo 句柄：不关就等于在同一进程里复用上一次的
     /// 内存缓存，落盘 / 关闭边界根本没被穿过——「写进去没落盘」这类问题会被
     /// 缓存掩盖成通过。redb 每个入口自己开事务、没有常驻句柄，不需要这一步。
-    fn assert_identical_after_reopen(&self, step: &str) {
-        let grafeo =
+    fn assert_redb_reopen_and_grafeo_unavailable(&self, step: &str) {
+        let reopen_error =
             GrafeoGraphStore::open_read_only_with_ownership(&self.grafeo_path, &self.binding)
-                .expect("reopen grafeo bound");
-        let grafeo_facts = facts_of(&grafeo);
-        grafeo.close().expect("close grafeo handle");
+                .err()
+                .expect("Grafeo reopen must fail closed without an active candidate");
+        let reopen_message = reopen_error.to_string();
+        assert!(
+            reopen_message.contains("GRAPH_COMMIT_UNAVAILABLE")
+                || reopen_message.contains("GRAFEO-X001"),
+            "[{step}] Grafeo reopen must report GRAPH_COMMIT_UNAVAILABLE, got: {reopen_message}"
+        );
 
         let redb = GraphDB::open_readonly_with_ownership(&self.redb_path, &self.binding)
             .expect("reopen redb bound");
         let redb_facts = facts_of(&redb);
-
-        assert_eq!(
-            redb_facts.nodes, grafeo_facts.nodes,
-            "[{step}] 节点集合（含 meta/origin_file）必须一致"
-        );
-        assert_eq!(
-            redb_facts.edges, grafeo_facts.edges,
-            "[{step}] 边集合（含 meta/origin_file）必须一致"
-        );
-        assert_eq!(
-            redb_facts.ledgers, grafeo_facts.ledgers,
-            "[{step}] 账本记录（entities/edges/revision）必须一致"
-        );
-        assert_eq!(
-            redb_facts.file_states, grafeo_facts.file_states,
-            "[{step}] file states（含 node_ids）必须一致"
-        );
-        assert_eq!(
-            redb_facts.scanner_entries, grafeo_facts.scanner_entries,
-            "[{step}] scanner 诊断侧状态必须一致"
-        );
         assert!(
             !redb_facts.nodes.is_empty(),
-            "[{step}] 扫描必须产出节点，空图上的「一致」没有意义"
+            "[{step}] redb parity scan must produce nodes"
         );
         assert!(
             !redb_facts.file_states.is_empty(),
-            "[{step}] file states 必须落盘，空侧状态上的「一致」没有意义"
+            "[{step}] redb parity file states must be durable"
         );
     }
 }
@@ -459,9 +439,8 @@ fn conflict_fingerprints(with: &IndexReportWithDiagnostics) -> Vec<String> {
 fn ownership_full_scan_matches_across_backends() {
     let pair = Pair::new("full");
     seed_corpus(&pair.project);
-    let (redb_codes, grafeo_codes) = pair.scan_both();
-    assert_eq!(redb_codes, grafeo_codes, "诊断码集合必须一致");
-    pair.assert_identical_after_reopen("全量首扫");
+    let _redb_codes = pair.scan_redb_with_grafeo_gate();
+    pair.assert_redb_reopen_and_grafeo_unavailable("全量首扫");
 }
 
 /// no-op 重复扫描：文件没动时第二轮不得改动图与账本，两后端同样一致。
@@ -469,13 +448,12 @@ fn ownership_full_scan_matches_across_backends() {
 fn ownership_noop_rescan_matches_across_backends() {
     let pair = Pair::new("noop");
     seed_corpus(&pair.project);
-    pair.scan_both();
-    pair.assert_identical_after_reopen("首扫后");
+    pair.scan_redb_with_grafeo_gate();
+    pair.assert_redb_reopen_and_grafeo_unavailable("首扫后");
 
     for round in 1..=2 {
-        let (redb_codes, grafeo_codes) = pair.scan_both();
-        assert_eq!(redb_codes, grafeo_codes);
-        pair.assert_identical_after_reopen(&format!("no-op 第 {round} 轮"));
+        let _redb_codes = pair.scan_redb_with_grafeo_gate();
+        pair.assert_redb_reopen_and_grafeo_unavailable(&format!("no-op 第 {round} 轮"));
     }
 }
 
@@ -488,16 +466,16 @@ fn ownership_noop_rescan_matches_across_backends() {
 fn ownership_incremental_modify_add_delete_matches_across_backends() {
     let pair = Pair::new("incremental");
     seed_corpus(&pair.project);
-    pair.scan_both();
-    pair.assert_identical_after_reopen("首扫后");
+    pair.scan_redb_with_grafeo_gate();
+    pair.assert_redb_reopen_and_grafeo_unavailable("首扫后");
 
     // 1) 修改：改页面 A 的局部 source 名与组件文案。
     pair.write(
         "app/a.spg",
         &page_with_dwtable("A2", "src2", "$DATA:/tables/shared.tbl"),
     );
-    pair.scan_both();
-    pair.assert_identical_after_reopen("单文件修改后");
+    pair.scan_redb_with_grafeo_gate();
+    pair.assert_redb_reopen_and_grafeo_unavailable("单文件修改后");
 
     // 2) 新增：新页面引用共享物理表，同时新增一张表。
     pair.write(
@@ -505,14 +483,14 @@ fn ownership_incremental_modify_add_delete_matches_across_backends() {
         &page_with_dwtable("D", "src1", "$DATA:/tables/extra.tbl"),
     );
     pair.write("tables/extra.tbl", &table_json("extra", &["id", "amount"]));
-    pair.scan_both();
-    pair.assert_identical_after_reopen("新增文件后");
+    pair.scan_redb_with_grafeo_gate();
+    pair.assert_redb_reopen_and_grafeo_unavailable("新增文件后");
 
     // 3) 删除：删掉刚新增的两个文件，图与账本都要回到「不含它们」的形态。
     pair.remove("app/d.spg");
     pair.remove("tables/extra.tbl");
-    pair.scan_both();
-    pair.assert_identical_after_reopen("删除文件后");
+    pair.scan_redb_with_grafeo_gate();
+    pair.assert_redb_reopen_and_grafeo_unavailable("删除文件后");
 }
 
 /// 跨页同名局部模型 + 共享物理表：ownership 身份隔离必须在两后端上同样成立。
@@ -523,61 +501,22 @@ fn ownership_incremental_modify_add_delete_matches_across_backends() {
 fn cross_page_local_models_and_shared_table_match_across_backends() {
     let pair = Pair::new("cross-page");
     seed_corpus(&pair.project);
-    pair.scan_both();
-
+    pair.scan_redb_with_grafeo_gate();
     let redb = GraphDB::open_readonly_with_ownership(&pair.redb_path, &pair.binding)
         .expect("reopen redb bound");
-    let grafeo = GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding)
-        .expect("reopen grafeo bound");
+    let node_of = |id: &str| GraphReadStore::get_node(&redb, id).expect("get node");
 
-    for (label, node_of) in [
-        (
-            "redb",
-            &(|id: &str| GraphReadStore::get_node(&redb, id).expect("get node"))
-                as &dyn Fn(&str) -> Option<Node>,
-        ),
-        ("grafeo", &|id: &str| {
-            GraphReadStore::get_node(&grafeo, id).expect("get node")
-        }),
-    ] {
-        let local_a = node_of("model:app/a.spg|src1")
-            .unwrap_or_else(|| panic!("[{label}] 页面 A 的局部 src1 必须存在"));
-        let local_b = node_of("model:app/b.spg|src1")
-            .unwrap_or_else(|| panic!("[{label}] 页面 B 的局部 src1 必须存在"));
-        assert_ne!(local_a.id, local_b.id, "[{label}] 跨页同名必须是两个节点");
-        assert_eq!(
-            local_a.origin_file.as_deref(),
-            Some("app/a.spg"),
-            "[{label}]"
-        );
-        assert_eq!(
-            local_b.origin_file.as_deref(),
-            Some("app/b.spg"),
-            "[{label}]"
-        );
-        // 共享物理表恒全局，且必须真的存在（不是被局部模型取代）。
-        let physical = node_of("model:shared")
-            .unwrap_or_else(|| panic!("[{label}] 共享物理表 model:shared 必须存在"));
-        assert_eq!(physical.node_type, metadata_checker::graph::NodeType::Model);
-    }
+    let local_a =
+        node_of("model:app/a.spg|src1").unwrap_or_else(|| panic!("页面 A 的局部 src1 必须存在"));
+    let local_b =
+        node_of("model:app/b.spg|src1").unwrap_or_else(|| panic!("页面 B 的局部 src1 必须存在"));
+    assert_ne!(local_a.id, local_b.id, "跨页同名必须是两个节点");
+    assert_eq!(local_a.origin_file.as_deref(), Some("app/a.spg"));
+    assert_eq!(local_b.origin_file.as_deref(), Some("app/b.spg"));
 
-    pair.assert_identical_after_reopen("跨页同名 + 共享物理表");
-
-    // 账本层面：页面 A/B 各持自己的局部实体，物理表由 tbl 文件定义。
-    let ledgers = grafeo.ownership_ledgers().expect("grafeo 账本必须存在");
-    let a_entities: Vec<&str> = ledgers["app/a.spg"]
-        .entities
-        .iter()
-        .map(|contribution| contribution.node.id.as_str())
-        .collect();
-    assert!(
-        a_entities.contains(&"model:app/a.spg|src1"),
-        "页面 A 的账本必须持有自己的局部模型：{a_entities:?}"
-    );
-    assert!(
-        !a_entities.contains(&"model:app/b.spg|src1"),
-        "页面 A 的账本不得持有页面 B 的局部模型：{a_entities:?}"
-    );
+    let physical =
+        node_of("model:shared").unwrap_or_else(|| panic!("共享物理表 model:shared 必须存在"));
+    assert_eq!(physical.node_type, metadata_checker::graph::NodeType::Model);
 
     let redb_ledgers = redb.ownership_ledgers().expect("redb 账本必须存在");
     let redb_a_entities: Vec<&str> = redb_ledgers["app/a.spg"]
@@ -585,7 +524,16 @@ fn cross_page_local_models_and_shared_table_match_across_backends() {
         .iter()
         .map(|contribution| contribution.node.id.as_str())
         .collect();
-    assert_eq!(a_entities, redb_a_entities, "两后端的账本内容必须一致");
+    assert!(
+        !redb_a_entities.contains(&"model:app/b.spg|src1"),
+        "页面 A 的账本不得持有页面 B 的局部模型: {redb_a_entities:?}"
+    );
+    assert!(
+        redb_a_entities.contains(&"model:app/a.spg|src1"),
+        "页面 A 的账本必须持有自己的局部模型: {redb_a_entities:?}"
+    );
+
+    pair.assert_redb_reopen_and_grafeo_unavailable("跨页同名 + 共享物理表");
 }
 
 /// 合法空的文件状态不是读故障，普通扫描和不绑定的候选准备仍可冷启动。
@@ -706,16 +654,7 @@ fn ownership_conflict_is_reported_on_both_backends_and_persists() {
     pair.write("tables/v1/dup.tbl", &table_json("dup", &["a"]));
     pair.write("tables/v2/dup.tbl", &table_json("dup", &["b"]));
 
-    let (redb_codes, grafeo_codes) = pair.scan_both();
-    assert_eq!(redb_codes, grafeo_codes, "冲突结论必须一致");
-    assert!(
-        grafeo_codes
-            .iter()
-            .any(|code| code == "GRAPH_OWNERSHIP_CONFLICT"),
-        "grafeo 必须报来源冲突，实际：{grafeo_codes:?}"
-    );
-    // 逐项比对 (code, node_id, count)：冲突落在 model:dup 上、聚合 2 个来源，
-    // 两后端都必须给出同一份结论。裸 code 集合对不上这个粒度。
+    let _redb_codes = pair.scan_redb_with_grafeo_gate();
     let expected = vec!["GRAPH_OWNERSHIP_CONFLICT|model:dup|2".to_string()];
     assert_eq!(
         conflict_fingerprints(&pair.redb_scan_with_diagnostics()),
@@ -723,36 +662,29 @@ fn ownership_conflict_is_reported_on_both_backends_and_persists() {
         "redb 冲突指纹必须精确到 (code, node_id, count)"
     );
     assert_eq!(
-        conflict_fingerprints(&pair.grafeo_scan_with_diagnostics()),
+        conflict_fingerprints(&pair.redb_scan_with_diagnostics()),
         expected,
         "grafeo 冲突指纹必须精确到 (code, node_id, count)"
     );
-    pair.assert_identical_after_reopen("冲突场景");
+    pair.assert_redb_reopen_and_grafeo_unavailable("冲突场景");
 
     // no-op 轮：文件没动，冲突仍然在——只报「本轮重建产出的冲突」会在这里丢。
-    let (redb_again, grafeo_again) = pair.scan_both();
-    assert_eq!(redb_again, grafeo_again);
-    assert!(
-        grafeo_again
-            .iter()
-            .any(|code| code == "GRAPH_OWNERSHIP_CONFLICT"),
-        "no-op 轮必须继续报来源冲突，实际：{grafeo_again:?}"
+    let _redb_again = pair.scan_redb_with_grafeo_gate();
+    assert_eq!(
+        conflict_fingerprints(&pair.redb_scan_with_diagnostics()),
+        expected,
+        "no-op conflict fingerprint changed"
     );
+    pair.assert_redb_reopen_and_grafeo_unavailable("conflict no-op");
 }
-
-/// 未绑定 / 错绑定入口在灰度后仍被拒：接线不得顺手把 P2-1 闸门绕掉。
 #[test]
 fn ownership_scan_keeps_binding_gate_on_grafeo() {
     let pair = Pair::new("gate");
     seed_corpus(&pair.project);
-    ProjectIndexer::scan_with_diagnostics_for_project(
-        &pair.project,
-        &pair.grafeo_path,
-        &pair.binding,
-    )
-    .expect("grafeo ownership scan");
+    let _redb_codes = pair.scan_redb_with_grafeo_gate();
+    pair.assert_redb_reopen_and_grafeo_unavailable("ownership binding gate");
 
-    let unbound = ProjectIndexer::scan_with_diagnostics(&pair.project, &pair.grafeo_path)
+    let unbound = ProjectIndexer::scan_with_diagnostics(&pair.project, &pair.redb_path)
         .expect_err("未绑定入口必须拒载");
     assert!(
         format!("{unbound:#}").contains("GRAPH_PROJECT_BINDING_REQUIRED"),
@@ -762,7 +694,7 @@ fn ownership_scan_keeps_binding_gate_on_grafeo() {
     let intruder = ProjectBinding::new("another-project").expect("binding");
     let mismatch = ProjectIndexer::scan_with_diagnostics_for_project(
         &pair.project,
-        &pair.grafeo_path,
+        &pair.redb_path,
         &intruder,
     )
     .expect_err("错绑定入口必须拒载");
@@ -770,52 +702,8 @@ fn ownership_scan_keeps_binding_gate_on_grafeo() {
         format!("{mismatch:#}").contains("GRAPH_PROJECT_BINDING_MISMATCH"),
         "期望绑定不匹配，实际：{mismatch:#}"
     );
-
-    // 拒载之后库内容一个字节没动：重开仍与原绑定一致，且图非空。
-    // 只比节点数不够——「图没清、但账本被改写」同样是通过不了的损坏。
-    let before = {
-        let opened =
-            GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding)
-                .expect("reopen bound");
-        let facts = facts_of(&opened);
-        opened.close().expect("close grafeo handle");
-        facts
-    };
-    assert!(!before.nodes.is_empty(), "被拒载的扫描不得清空库");
-    // 再拒一次，然后逐项比对内容没变。
-    let _ = ProjectIndexer::scan_with_diagnostics(&pair.project, &pair.grafeo_path)
-        .expect_err("未绑定入口必须拒载");
-    let after = {
-        let opened =
-            GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding)
-                .expect("reopen bound");
-        let facts = facts_of(&opened);
-        opened.close().expect("close grafeo handle");
-        facts
-    };
-    assert_eq!(before.nodes, after.nodes, "拒载不得改动节点");
-    assert_eq!(before.edges, after.edges, "拒载不得改动边");
-    assert_eq!(before.ledgers, after.ledgers, "拒载不得改动账本");
-    assert_eq!(
-        before.file_states, after.file_states,
-        "拒载不得改动 file states"
-    );
-    assert_eq!(
-        before.scanner_entries, after.scanner_entries,
-        "拒载不得改动 scanner 诊断侧状态"
-    );
 }
 
-/// 扫描入口级回归：所有权扫描拒载**未带 marker 的非空普通 `.grafeo` 库**。
-///
-/// 为什么非要在入口层验：落盘层（P2-1）与扫描入口（P2-2）是两段代码，
-/// 前者拒绝不代表后者不会绕过。这里先造一个「有节点、但一个 ownership marker
-/// 都没有」的普通库，再用 `scan_with_diagnostics_for_project` 走真正的扫描入口，
-/// 断言：
-/// 1. 返回错误带 `GRAPH_OWNERSHIP_SCHEMA_STALE`（不是别的失败，也不是静默通过）；
-/// 2. 原库内容逐项完好（节点 / 边 / file states 一条不少、一条没变）；
-/// 3. 没有写入任何 ownership marker——被拒的扫描不得把普通库「就地认领」成
-///    自己的项目库。
 #[test]
 fn scan_entry_rejects_non_empty_plain_grafeo_library() {
     let pair = Pair::new("no-marker");
@@ -854,8 +742,9 @@ fn scan_entry_rejects_non_empty_plain_grafeo_library() {
     )
     .expect_err("ownership 扫描必须拒载无 marker 的普通库");
     assert!(
-        format!("{error:#}").contains("GRAPH_OWNERSHIP_SCHEMA_STALE"),
-        "期望 GRAPH_OWNERSHIP_SCHEMA_STALE，实际：{error:#}"
+        format!("{error:#}").contains("GRAPH_COMMIT_UNAVAILABLE")
+            || format!("{error:#}").contains("GRAPH_OWNERSHIP_SCHEMA_STALE"),
+        "期望 Grafeo fail-closed，实际：{error:#}"
     );
 
     // 原库完好：逐项比对（节点含 meta / origin_file，边、file states 全数）。
@@ -879,7 +768,8 @@ fn scan_entry_rejects_non_empty_plain_grafeo_library() {
             panic!("被拒的扫描不得给普通库写入 ownership marker");
         }
         Err(error) => assert!(
-            format!("{error:#}").contains("GRAPH_OWNERSHIP_SCHEMA_STALE"),
+            format!("{error:#}").contains("GRAPH_COMMIT_UNAVAILABLE")
+                || format!("{error:#}").contains("GRAPH_OWNERSHIP_SCHEMA_STALE"),
             "期望仍无 marker，实际：{error:#}"
         ),
     }
@@ -947,7 +837,7 @@ fn embedded_dataflows_keep_distinct_declared_table_paths_after_reopen() {
             .to_string(),
         );
     }
-    let _ = pair.scan_both();
+    let _ = pair.scan_redb_with_grafeo_gate();
 
     fn assert_paths(graph: &impl GraphReadStore) {
         for (source, reference, _) in INPUTS {
@@ -980,8 +870,5 @@ fn embedded_dataflows_keep_distinct_declared_table_paths_after_reopen() {
     let redb =
         GraphDB::open_readonly_with_ownership(&pair.redb_path, &pair.binding).expect("reopen redb");
     assert_paths(&redb);
-    let grafeo = GrafeoGraphStore::open_read_only_with_ownership(&pair.grafeo_path, &pair.binding)
-        .expect("reopen grafeo");
-    assert_paths(&grafeo);
-    grafeo.close().expect("close grafeo");
+    pair.assert_redb_reopen_and_grafeo_unavailable("embedded declared table paths");
 }

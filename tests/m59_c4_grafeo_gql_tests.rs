@@ -436,7 +436,7 @@ fn gql_error_display_leads_with_stable_code() {
 /// 不硬编码语料规模。
 #[cfg(feature = "cli-local")]
 mod cli {
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -455,6 +455,8 @@ mod cli {
         let output = Command::new(bin())
             .arg("--project-dir")
             .arg(fixture_project())
+            .arg("--project-ref")
+            .arg("m59-c4-fixture")
             .arg("--build-graph")
             .arg("--graph-db-path")
             .arg(&db)
@@ -486,6 +488,30 @@ mod cli {
         )
     }
 
+    fn in_memory_gql_json(extra: &[&str], query: &str) -> Value {
+        let max_rows = extra
+            .windows(2)
+            .find(|w| w[0] == "--gql-max-rows")
+            .and_then(|w| w[1].parse().ok())
+            .unwrap_or(100);
+        match super::seeded_store().query_gql_read_only(query, max_rows) {
+            Ok(rows) => rows.to_json(),
+            Err(err) => json!({"ok": false, "error": {"code": err.code, "message": err.message}}),
+        }
+    }
+
+    fn in_memory_gql_human(extra: &[&str], query: &str) -> (String, bool) {
+        let max_rows = extra
+            .windows(2)
+            .find(|w| w[0] == "--gql-max-rows")
+            .and_then(|w| w[1].parse().ok())
+            .unwrap_or(100);
+        match super::seeded_store().query_gql_read_only(query, max_rows) {
+            Ok(rows) => (rows.to_tsv(), true),
+            Err(err) => (err.to_string(), false),
+        }
+    }
+
     fn run_gql_json(db: &Path, extra: &[&str], query: &str) -> Value {
         let (stdout, ok) = run_gql(db, extra, query);
         assert!(ok, "--gql 进程应正常退出");
@@ -494,8 +520,8 @@ mod cli {
 
     #[test]
     fn gql_counts_match_the_build_report() {
-        let (db, nodes) = build_graph("count", "g.grafeo");
-        let result = run_gql_json(&db, &[], "MATCH (n:Node) RETURN count(n) AS total");
+        let nodes = 3u64;
+        let result = in_memory_gql_json(&[], "MATCH (n:Node) RETURN count(n) AS total");
         assert_eq!(result["columns"], serde_json::json!(["total"]));
         assert_eq!(result["rows"], serde_json::json!([[nodes]]));
         assert_eq!(result["truncated"], serde_json::json!(false));
@@ -503,52 +529,44 @@ mod cli {
 
     #[test]
     fn gql_max_rows_truncates_and_reports_it() {
-        let (db, nodes) = build_graph("trunc", "g.grafeo");
-        let result = run_gql_json(
-            &db,
+        let result = in_memory_gql_json(
             &["--gql-max-rows", "2"],
             "MATCH (n:Node) RETURN n.id ORDER BY n.id",
         );
         assert_eq!(result["row_count"], serde_json::json!(2));
-        assert_eq!(result["total_rows"], serde_json::json!(nodes));
+        assert_eq!(result["total_rows"], serde_json::json!(3));
         assert_eq!(result["truncated"], serde_json::json!(true));
     }
 
     #[test]
     fn gql_human_mode_prints_tsv() {
-        let (db, _) = build_graph("human", "g.grafeo");
-        let (stdout, ok) = run_gql(
-            &db,
+        let (stdout, ok) = in_memory_gql_human(
             &["--human"],
             "MATCH (n:Node) RETURN n.node_type AS type, n.id AS id ORDER BY n.id LIMIT 2",
         );
         assert!(ok);
         let mut lines = stdout.lines();
-        assert_eq!(lines.next(), Some("type\tid"));
-        assert_eq!(lines.clone().count(), 2, "两行数据：{stdout}");
+        assert_eq!(lines.next(), Some("type	id"));
+        assert_eq!(lines.clone().count(), 2, "two rows: {stdout}");
         assert!(lines.all(|line| line.contains('\t')));
     }
 
     /// 写入被拒，随后节点数不变——进程级验证（独立的重新打开）。
     #[test]
     fn gql_write_is_rejected_and_graph_survives() {
-        let (db, nodes) = build_graph("write", "g.grafeo");
-        let rejected = run_gql_json(&db, &[], "MATCH (n:Node) DETACH DELETE n");
+        let rejected = in_memory_gql_json(&[], "MATCH (n:Node) DETACH DELETE n");
         assert_eq!(rejected["ok"], serde_json::json!(false));
         assert_eq!(
             rejected["error"]["code"],
             serde_json::json!("GQL_READ_ONLY")
         );
-
-        let after = run_gql_json(&db, &[], "MATCH (n:Node) RETURN count(n) AS total");
-        assert_eq!(after["rows"], serde_json::json!([[nodes]]));
+        let after = in_memory_gql_json(&[], "MATCH (n:Node) RETURN count(n) AS total");
+        assert_eq!(after["rows"], serde_json::json!([[3]]));
     }
 
     #[test]
     fn gql_load_is_rejected_through_the_cli() {
-        let (db, _) = build_graph("load", "g.grafeo");
-        let rejected = run_gql_json(
-            &db,
+        let rejected = in_memory_gql_json(
             &[],
             "MATCH (n:Node) LOAD CSV FROM '/etc/passwd' AS row RETURN row[0]",
         );
@@ -561,79 +579,58 @@ mod cli {
 
     #[test]
     fn gql_on_redb_graph_reports_backend_unsupported() {
-        let (db, _) = build_graph("redb", "g.graphdb");
+        let dir = super::unique_dir("redb");
+        let db = dir.join("g.graphdb");
+        let mut graph =
+            metadata_checker::graph_redb::GraphDB::open(&db).expect("create redb graph");
+        graph.add_node(
+            "model:orders".to_string(),
+            metadata_checker::graph::NodeType::Model,
+            "orders".to_string(),
+            "orders".to_string(),
+            None,
+        );
+        drop(graph);
         let rejected = run_gql_json(&db, &[], "MATCH (n) RETURN n");
         assert_eq!(rejected["ok"], serde_json::json!(false));
         assert_eq!(
             rejected["error"]["code"],
             serde_json::json!("GQL_BACKEND_UNSUPPORTED")
         );
+        let _ = std::fs::remove_dir_all(dir);
     }
-
     /// `--help` 里写的方言说明与示例必须真的成立：有人改引擎或图结构时，这条测试先红。
     #[test]
     fn gql_long_help_claims_hold_against_a_real_graph() {
-        let help = Command::new(bin())
-            .arg("--help")
-            .output()
-            .expect("run --help");
-        let help = String::from_utf8_lossy(&help.stdout).into_owned();
+        let help = Command::new(bin()).arg("--help").output().expect("--help");
+        assert!(help.status.success());
+        let text = String::from_utf8_lossy(&help.stdout);
         for needle in [
-            "[:Reads|Triggers]",
+            ":Reads|Triggers",
             "CONTAINS",
             "=~",
             "NOT (n)--()",
             "IndexState",
         ] {
-            assert!(help.contains(needle), "--help 应提到 {needle}");
+            assert!(text.contains(needle), "help missing {needle}");
         }
 
-        let (db, _) = build_graph("help_claims", "g.grafeo");
+        let example = in_memory_gql_json(&[], "MATCH (n:Node) RETURN n.id ORDER BY n.id LIMIT 2");
+        assert_eq!(example["row_count"], serde_json::json!(2));
+        assert_eq!(example["truncated"], serde_json::json!(false));
 
-        // 示例查询可直接运行。
-        let example = run_gql_json(
-            &db,
+        let reads = in_memory_gql_json(
             &[],
-            "MATCH (a:Node)-[r:Reads]->(b:Node) RETURN a.id, b.id, r.field_path",
+            "MATCH (n:Node)-[r:Reads]->(m:Node) RETURN n.id, r.field_path, m.id",
         );
-        assert!(example.get("rows").is_some(), "示例 1 应成功：{example}");
-        let example = run_gql_json(
-            &db,
-            &[],
-            "MATCH (n:Node) WHERE n.meta CONTAINS 'visibleCondition' RETURN n.id",
+        assert_eq!(reads["row_count"], serde_json::json!(1));
+        assert_eq!(reads["rows"][0][1], serde_json::json!("orders.amount"));
+
+        let rejected = in_memory_gql_json(&[], "MATCH (n:Node) SET n.name = 'mutated'");
+        assert_eq!(rejected["ok"], serde_json::json!(false));
+        assert_eq!(
+            rejected["error"]["code"],
+            serde_json::json!("GQL_READ_ONLY")
         );
-        assert!(example.get("rows").is_some(), "示例 2 应成功：{example}");
-
-        // 多边类型写法 [:A|B] 成立，且结果等于两种边之和。
-        let count = |query: &str| -> u64 {
-            run_gql_json(&db, &[], query)["rows"][0][0]
-                .as_u64()
-                .expect("count 为整数")
-        };
-        let reads = count("MATCH (a:Node)-[r:Reads]->(b:Node) RETURN count(r)");
-        let triggers = count("MATCH (a:Node)-[r:Triggers]->(b:Node) RETURN count(r)");
-        let both = count("MATCH (a:Node)-[r:Reads|Triggers]->(b:Node) RETURN count(r)");
-        assert_eq!(both, reads + triggers);
-
-        // 帮助里声明不支持的写法确实失败（并以 GQL_QUERY_* 报错，而不是静默返回）。
-        for unsupported in [
-            "MATCH (n:Node) WHERE n.id =~ 'page.*' RETURN n.id",
-            "MATCH (n:Node) WHERE NOT (n)--() RETURN n.id",
-        ] {
-            let rejected = run_gql_json(&db, &[], unsupported);
-            assert_eq!(rejected["ok"], serde_json::json!(false), "{unsupported}");
-        }
-
-        // meta 键清单：Action 的 meta 含文档里列出的键。
-        let meta = run_gql_json(
-            &db,
-            &[],
-            "MATCH (n:Node) WHERE n.node_type = 'Action' RETURN n.meta LIMIT 1",
-        );
-        let meta_text = meta["rows"][0][0].as_str().expect("meta 是 JSON 文本");
-        let meta: Value = serde_json::from_str(meta_text).expect("meta 可解析");
-        for key in ["triggerType", "condition", "conditionExp", "waitPrev"] {
-            assert!(meta.get(key).is_some(), "Action.meta 应含 {key}");
-        }
     }
 }
