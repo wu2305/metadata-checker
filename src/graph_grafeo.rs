@@ -831,7 +831,10 @@ impl GrafeoGraphStore {
     /// 删除排在写入之后：先删后写的话，中途失败会让「本应保留的记录」暂时
     /// 消失；先写后删则只是「旧记录多留一会儿」，两种都是半状态，但后者在
     /// 崩溃后不影响已有键的解析（多出来的记录本身就是合法的账本条目）。
-    fn sync_ownership_records(&mut self, injector: &mut PersistFaultInjector) -> GraphStoreResult<()> {
+    fn sync_ownership_records(
+        &mut self,
+        injector: &mut PersistFaultInjector,
+    ) -> GraphStoreResult<()> {
         if !self.ownership_enabled {
             // 非 ownership 句柄不写 marker、也不碰账本记录。这里静默返回而不是
             // 报错：`persist_index` 是所有后端共用的提交出口，普通扫描会走到
@@ -1424,7 +1427,11 @@ impl GrafeoGraphStore {
         self.persist_index_internal(commit, &mut injector)
     }
 
-    fn persist_index_internal(&mut self, commit: IndexCommit, injector: &mut PersistFaultInjector) -> GraphStoreResult<IndexReport> {
+    fn persist_index_internal(
+        &mut self,
+        commit: IndexCommit,
+        injector: &mut PersistFaultInjector,
+    ) -> GraphStoreResult<IndexReport> {
         let IndexCommit {
             file_states,
             dirty_nodes,
@@ -1498,7 +1505,7 @@ impl GrafeoGraphStore {
             None => {
                 injector.before(PersistWriteKind::CheckpointDelete)?;
                 self.delete_state(KEY_DIFF_REFRESH_CHECKPOINT)?;
-            },
+            }
         }
         self.checkpoint = checkpoint;
 

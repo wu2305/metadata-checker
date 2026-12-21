@@ -4,9 +4,8 @@
 //! entry against actual Grafeo stores; active-pointer G1/G2 reopen remains a separate oracle.
 
 use metadata_checker::diff_refresh::{DiffRefreshCheckpoint, SourceCursor};
-use metadata_checker::grafeo_generation::{PersistWriteFault, PersistWriteKind};
 use metadata_checker::graph::FileState;
-use metadata_checker::graph_grafeo::GrafeoGraphStore;
+use metadata_checker::graph_grafeo::{GrafeoGraphStore, PersistWriteFault, PersistWriteKind};
 use metadata_checker::graph_store::{GraphWriteStore, IndexCommit, IndexStateStore};
 use metadata_checker::ownership::{FileContributionLedger, ProjectBinding};
 use std::collections::{BTreeMap, HashMap};
@@ -20,7 +19,7 @@ fn empty_commit() -> IndexCommit {
         checkpoint: None,
         delta: None,
         scanner_entries: Vec::new(),
-        scanner_deleted_paths: Vec::new(),
+        scanner_deleted_paths: vec![String::from("source.tbl")],
     }
 }
 
@@ -49,7 +48,7 @@ fn state_commit(hash: &str) -> IndexCommit {
             "source.tbl".to_string(),
             format!("entry-{hash}").into_bytes(),
         )],
-        scanner_deleted_paths: Vec::new(),
+        scanner_deleted_paths: vec![String::from("source.tbl")],
     }
 }
 
@@ -78,11 +77,6 @@ fn grafeo_persist_index_fault_hooks_cover_scanner_file_state_checkpoint_and_clea
             PersistWriteKind::ScannerEntryUpsert
             | PersistWriteKind::FileStateUpsert
             | PersistWriteKind::CheckpointUpsert => state_commit("g1"),
-            PersistWriteKind::ScannerEntryDelete => {
-                let mut commit = empty_commit();
-                commit.scanner_deleted_paths = vec!["source.tbl".into()];
-                commit
-            }
             _ => empty_commit(),
         };
         assert_injected(&mut store, commit, kind);
@@ -121,8 +115,8 @@ fn grafeo_persist_index_fault_hooks_cover_ownership_ledger_and_markers() {
         PersistWriteKind::ProjectBindingMarker,
     ] {
         let (path, binding) = owned_path(&format!("{kind:?}"));
-        let mut store = GrafeoGraphStore::open_with_ownership(&path, &binding)
-            .expect("owned Grafeo");
+        let mut store =
+            GrafeoGraphStore::open_with_ownership(&path, &binding).expect("owned Grafeo");
         let mut ledgers = BTreeMap::new();
         ledgers.insert(
             "source.tbl".to_string(),
@@ -137,8 +131,7 @@ fn grafeo_persist_index_fault_hooks_cover_ownership_ledger_and_markers() {
     }
 
     let (path, binding) = owned_path("ledger-delete");
-    let mut store = GrafeoGraphStore::open_with_ownership(&path, &binding)
-        .expect("owned Grafeo");
+    let mut store = GrafeoGraphStore::open_with_ownership(&path, &binding).expect("owned Grafeo");
     let mut ledgers = BTreeMap::new();
     ledgers.insert(
         "source.tbl".to_string(),
@@ -147,7 +140,9 @@ fn grafeo_persist_index_fault_hooks_cover_ownership_ledger_and_markers() {
     store
         .replace_ownership_ledgers(ledgers)
         .expect("ledger replacement");
-    store.persist_index(empty_commit()).expect("baseline ledger");
+    store
+        .persist_index(empty_commit())
+        .expect("baseline ledger");
     store
         .replace_ownership_ledgers(BTreeMap::new())
         .expect("remove ledger");

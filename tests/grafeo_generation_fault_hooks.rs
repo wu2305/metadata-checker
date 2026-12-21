@@ -75,7 +75,8 @@ fn grafeo_manifest_writer_persists_side_state_digests() -> Result<(), Box<dyn st
 }
 
 #[test]
-fn grafeo_manifest_writer_fault_preserves_previous_manifest() -> Result<(), Box<dyn std::error::Error>> {
+fn grafeo_manifest_writer_fault_preserves_previous_manifest()
+-> Result<(), Box<dyn std::error::Error>> {
     let (root, target) = temp_manifest_target("rollback");
     let ledgers: BTreeMap<String, FileContributionLedger> = BTreeMap::new();
     let ledger = grafeo_ownership_ledger_digest(&ledgers)?;
