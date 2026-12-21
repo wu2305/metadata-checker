@@ -38,7 +38,7 @@ use crate::ownership::{
 };
 use grafeo::{Config, GrafeoDB, NodeId, Role, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 所有项目节点共用的标签。
 ///
@@ -282,6 +282,8 @@ fn gql_value_to_json(value: &Value) -> serde_json::Value {
 /// 是否引入按 `origin_file` 的 GC 留给 D1 验收再评估。
 pub struct GrafeoGraphStore {
     db: GrafeoDB,
+    /// Persistent database path; None for in-memory stores.
+    db_path: Option<PathBuf>,
     /// 稳定字符串 id → grafeo `NodeId`，建边与点查都靠它，避免按属性扫描
     node_ids: HashMap<String, NodeId>,
     /// 边去重键集合，与 `memory_graph_store` / `graph_redb` 的 `seen_edges` 同口径
@@ -486,6 +488,11 @@ impl GrafeoGraphStore {
     /// 当前句柄是否已启用来源账本（ownership）路径。
     pub fn ownership_enabled(&self) -> bool {
         self.ownership_enabled
+    }
+
+    /// Persistent path used by the generation manifest writer.
+    pub fn database_path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
     }
 
     /// 未绑定入口的拒载闸：磁盘上存在任一 ownership marker 即拒绝打开。
@@ -895,6 +902,7 @@ impl GrafeoGraphStore {
         db.create_property_index(PROP_ID);
         Self {
             db,
+            db_path: None,
             node_ids: HashMap::new(),
             seen_edges: HashSet::new(),
             meta_nodes: HashMap::new(),

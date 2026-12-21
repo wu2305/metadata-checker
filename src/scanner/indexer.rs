@@ -863,6 +863,54 @@ impl ScanBackend {
             Self::Grafeo(store) => store,
         }
     }
+
+    /// Route scanner commits through the backend commit protocol.
+    ///
+    /// Grafeo must not mutate the active database directly: until candidate
+    /// staging and the complete side-state manifest are installed, fail closed
+    /// before any graph/file-state write. Redb remains the comparison backend.
+    fn persist_commit(&mut self, commit: IndexCommit) -> Result<IndexReport> {
+        match self {
+            Self::Redb(graph) => ProjectIndexer::persist_index(graph, commit),
+            #[cfg(feature = "grafeo-store")]
+            Self::Grafeo(_) => Err(anyhow!(
+                "GRAPH_COMMIT_UNAVAILABLE: Grafeo scanner requires candidate staging; direct active persist disabled"
+            )),
+        }
+    }
+
+    /// Bridge the real scanner commit to the generation manifest writer.
+    /// This fails closed if the ownership ledger is unavailable. It does not
+    /// yet install a staged candidate or switch the active pointer.
+    #[cfg(feature = "grafeo-store")]
+    fn write_generation_manifest(
+        &mut self,
+        commit: &IndexCommit,
+        ownership_conflicts: &[crate::ownership::OwnershipConflict],
+    ) -> Result<()> {
+        match self {
+            Self::Redb(_) => Ok(()),
+            Self::Grafeo(store) => {
+                let db_path = store.database_path().ok_or_else(|| {
+                    anyhow!("GRAPH_COMMIT_UNAVAILABLE: Grafeo database path is not available")
+                })?;
+                let ledgers = store.ownership_ledgers().ok_or_else(|| {
+                    anyhow!("GRAPH_COMMIT_UNAVAILABLE: Grafeo ownership ledger is not enabled")
+                })?;
+                let ledger_digest =
+                    crate::grafeo_generation::grafeo_ownership_ledger_digest(ledgers)
+                        .map_err(|err| anyhow!("{err}"))?;
+                crate::grafeo_generation::write_existing_grafeo_manifest(
+                    db_path,
+                    commit,
+                    Some(ledger_digest),
+                    ownership_conflicts,
+                )
+                .map_err(|err| anyhow!("{err}"))?;
+                Ok(())
+            }
+        }
+    }
 }
 
 /// 项目索引器
@@ -1629,7 +1677,11 @@ impl ProjectIndexer {
                 scanner_entries,
                 scanner_deleted_paths,
             };
-            let mut report = Self::persist_index(backend.store(), commit)?;
+            let mut report = backend.persist_commit(commit.clone())?;
+            #[cfg(feature = "grafeo-store")]
+            if ownership_enabled {
+                backend.write_generation_manifest(&commit, &ownership_conflicts)?;
+            }
             // M58.3 复核返修：per-file 诊断计数已随 commit 同事务落库
             //（脏文件覆盖 entry，删除文件移除 entry），persist 成功后重新
             // load 合并全量——报告 envelope 反映全库口径，而非仅本轮脏文件。
@@ -2088,5 +2140,34 @@ mod tests {
         drop(graph);
         let _ = std::fs::remove_dir_all(db.parent().expect("parent"));
         Ok(())
+    }
+    #[cfg(feature = "grafeo-store")]
+    #[test]
+    fn grafeo_scanner_commit_gate_rejects_direct_active_persist() {
+        let path = std::env::temp_dir().join(format!(
+            "metadata-checker-grafeo-gate-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create temp path");
+        let store = crate::graph_grafeo::GrafeoGraphStore::open(&path).expect("open Grafeo");
+        let mut backend = ScanBackend::Grafeo(store);
+        let commit = IndexCommit {
+            file_states: HashMap::new(),
+            dirty_nodes: Vec::new(),
+            deleted_nodes: Vec::new(),
+            checkpoint: None,
+            delta: None,
+            scanner_entries: Vec::new(),
+            scanner_deleted_paths: Vec::new(),
+        };
+
+        let err = backend
+            .persist_commit(commit)
+            .expect_err("Grafeo direct persist must be gated");
+        let message = err.to_string();
+        assert!(message.contains("GRAPH_COMMIT_UNAVAILABLE"));
+        assert!(message.contains("candidate staging"));
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&path);
     }
 }

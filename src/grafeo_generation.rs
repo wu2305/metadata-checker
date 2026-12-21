@@ -505,6 +505,56 @@ where
     })
 }
 
+#[cfg(feature = "grafeo-store")]
+/// Hash the persisted ledger snapshot for the generation manifest.
+pub fn grafeo_ownership_ledger_digest(
+    ledgers: &std::collections::BTreeMap<String, crate::ownership::FileContributionLedger>,
+) -> Result<String, GenerationError> {
+    stable_digest(ledgers)
+}
+
+#[cfg(feature = "grafeo-store")]
+/// Write a manifest for the Grafeo database produced by the real scanner path.
+/// This is deliberately a sidecar-only bridge: it does not claim the active pointer
+/// is atomic until candidate install is wired. Missing ledger/diagnostics still fail.
+pub fn write_existing_grafeo_manifest(
+    db_path: &Path,
+    commit: &IndexCommit,
+    ownership_ledger_digest: Option<String>,
+    ownership_conflicts: &[crate::ownership::OwnershipConflict],
+) -> Result<GrafeoCommitManifest, GenerationError> {
+    let previous = fs::read(manifest_path(db_path))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<GrafeoCommitManifest>(&bytes).ok());
+    let generation = previous
+        .as_ref()
+        .map_or(1, |manifest| manifest.generation.saturating_add(1));
+    let commit_seq = previous
+        .as_ref()
+        .map_or(1, |manifest| manifest.commit_seq.saturating_add(1));
+    let diagnostics_digest = stable_digest(&(
+        &commit.scanner_entries,
+        &commit.scanner_deleted_paths,
+        ownership_conflicts,
+    ))?;
+    let manifest = commit_manifest(
+        db_path,
+        generation,
+        commit_seq,
+        commit,
+        ownership_ledger_digest,
+        Some(diagnostics_digest),
+    )?;
+    write_manifest_atomic(&manifest_path(db_path), &manifest)?;
+    if !manifest_is_complete(&manifest) {
+        return Err(GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_UNAVAILABLE: scanner manifest is missing ownership ledger or diagnostics"
+                .to_string(),
+        ));
+    }
+    Ok(manifest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
