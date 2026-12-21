@@ -280,7 +280,7 @@ fn stable_digest_bytes(bytes: &[u8]) -> String {
 }
 
 #[cfg(feature = "grafeo-store")]
-pub(crate) fn stable_digest<T: Serialize>(value: &T) -> Result<String, GenerationError> {
+pub fn stable_digest<T: Serialize>(value: &T) -> Result<String, GenerationError> {
     let bytes = serde_json::to_vec(value).map_err(|err| {
         GenerationError::InvalidPointer(format!(
             "GRAPH_COMMIT_UNAVAILABLE: manifest serialization failed: {err}"
