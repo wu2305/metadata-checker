@@ -703,8 +703,15 @@ impl GraphRuntime {
     #[cfg(feature = "grafeo-store")]
     fn open_grafeo_graph_backend(path: &Path) -> Result<RuntimeGraphBackend> {
         Ok(RuntimeGraphBackend::Grafeo(
-            crate::graph_grafeo::GrafeoGraphStore::open(path)
-                .map_err(|error| anyhow::anyhow!("打开 grafeo 图库失败：{error}"))?,
+            crate::graph_grafeo::GrafeoGraphStore::open(
+                &crate::grafeo_generation::ActivePointer::for_database(path)
+                    .resolve_candidate()
+                    .map_err(|err| {
+                        anyhow::anyhow!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {err}")
+                    })?
+                    .unwrap_or_else(|| path.to_path_buf()),
+            )
+            .map_err(|error| anyhow::anyhow!("打开 grafeo 图库失败：{error}"))?,
         ))
     }
 

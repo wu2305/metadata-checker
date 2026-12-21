@@ -898,7 +898,7 @@ impl ScanBackend {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or_default();
-        let candidate_file = format!("{name}.candidate-{}-{nonce}", std::process::id());
+        let candidate_file = format!("{name}.candidate-{}-{nonce}.grafeo", std::process::id());
         let parent = pointer.path().parent().unwrap_or_else(|| Path::new("."));
         let candidate_path = parent.join(&candidate_file);
         if candidate_path.exists() {
@@ -2344,7 +2344,7 @@ mod tests {
             .resolve_candidate()
             .expect("resolve pointer")
             .expect("active candidate");
-        assert!(selected.is_dir());
+        assert!(selected.is_file());
         assert_eq!(pointer.read().expect("read pointer").unwrap().generation, 1);
         drop(backend);
         let _ = std::fs::remove_dir_all(&root);

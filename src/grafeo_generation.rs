@@ -134,7 +134,9 @@ impl ActivePointer {
         }
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         let candidate = parent.join(&pointer.candidate_file);
-        if !candidate.is_file() && !candidate.is_dir() {
+        if !candidate.is_file()
+            || candidate.extension().and_then(|ext| ext.to_str()) != Some("grafeo")
+        {
             return Err(GenerationError::InvalidPointer(
                 "GRAPH_COMMIT_UNAVAILABLE: active generation candidate is missing".to_string(),
             ));
@@ -867,5 +869,45 @@ mod tests {
             assert!(pointer.read().expect("read failed pointer").is_none());
             fs::remove_dir_all(root).ok();
         }
+    }
+}
+
+#[cfg(test)]
+mod active_pointer_reader_regression_tests {
+    use super::*;
+
+    #[test]
+    fn active_pointer_reader_accepts_file_and_rejects_directory_candidate() {
+        let root = std::env::temp_dir().join(format!(
+            "metadata-checker-active-pointer-reader-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create root");
+        let db = root.join("graph.grafeo");
+        let pointer = ActivePointer::for_database(&db);
+
+        let file_name = "graph.grafeo.candidate-file.grafeo";
+        let file_path = root.join(file_name);
+        std::fs::write(&file_path, b"grafeo-placeholder").expect("write candidate file");
+        pointer
+            .activate(&ActiveGeneration::new(1, 1, file_name, "digest:file"))
+            .expect("activate file candidate");
+        assert_eq!(
+            pointer.resolve_candidate().expect("resolve file candidate"),
+            Some(file_path)
+        );
+
+        let dir_name = "graph.grafeo.candidate-directory.grafeo";
+        std::fs::create_dir_all(root.join(dir_name)).expect("create candidate directory");
+        pointer
+            .activate(&ActiveGeneration::new(2, 2, dir_name, "digest:directory"))
+            .expect("activate directory candidate");
+        let error = pointer
+            .resolve_candidate()
+            .expect_err("directory candidate must fail closed");
+        assert!(error.to_string().contains("GRAPH_COMMIT_UNAVAILABLE"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
