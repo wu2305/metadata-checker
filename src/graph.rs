@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 /// 图节点类型
 pub enum NodeType {
+    /// A report or dashboard source file (.rpt/.dash).
+    Ui,
     Page,
     Component,
     Model,
@@ -23,6 +25,8 @@ pub enum NodeType {
 /// 图中边类型（关系语义）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum EdgeType {
+    /// An explicit report/dashboard reference to a model table.
+    UiToTable,
     Reads,
     Writes,
     Triggers,

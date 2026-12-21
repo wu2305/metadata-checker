@@ -358,6 +358,7 @@ fn intent_edge_weights(intent: TraversalIntent, edge_type: &EdgeType) -> (f64, f
             | EdgeType::DependsOn
             | EdgeType::ExecutesScript
             | EdgeType::LinksScript => (0.5, 0.5),
+            EdgeType::UiToTable => (0.0, 0.0),
         },
     }
 }

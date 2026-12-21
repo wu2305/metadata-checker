@@ -1184,6 +1184,7 @@ fn build_selection_visual_graph(
             NodeType::Action => NodeKind::Action,
             NodeType::Component => NodeKind::Component,
             NodeType::Page => NodeKind::Page,
+            NodeType::Ui => NodeKind::Page,
             NodeType::Condition => NodeKind::Condition,
             NodeType::Script => NodeKind::Script,
         }
@@ -1218,6 +1219,7 @@ fn build_selection_visual_graph(
                 "dataflow_output",
             ),
             EdgeType::OutputsTo => (EdgeKind::Other("OutputsTo".to_string()), "outputs_to"),
+            EdgeType::UiToTable => (EdgeKind::Other("UiToTable".to_string()), "ui_to_table"),
             EdgeType::DataflowInternal => (
                 EdgeKind::Other("DataflowInternal".to_string()),
                 "dataflow_internal",

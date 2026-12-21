@@ -27,6 +27,15 @@ A SuperPage file (.spg), or a page that another page refers to.
 - meta: none
 - notes: No meta.
 
+### Ui
+
+A report or dashboard source file (.rpt/.dash).
+
+- id: ui:<project-relative path>
+- path: The project-relative report or dashboard path. This row describes the pure parser contract; production scanner discovery is not enabled yet.
+- meta: none
+- notes: Parser contract only; no production graph edge is emitted by this stage.
+
 ### Component
 
 A component inside a page (including the canvas root and dialogs).
@@ -162,6 +171,12 @@ A script file: a backend Nashorn script (<name>.action.ts) or a project's fronte
 - notes: Registered ahead of the scan: today no Script node and no ExecutesScript / LinksScript edge is written, so their absence says nothing about the project. Once ingestion lands the scan will list scripts and link them, but it will not read what a script does; a script with no further edges is then still not known to be free of side effects.
 
 ## Edge types
+
+### UiToTable
+
+An explicit report/dashboard reference to a model table.
+
+- emitted by the scanner: no
 
 ### Contains
 

@@ -157,9 +157,11 @@ fn ledger_from_parsed_content(
     for mut node in nodes {
         let is_definition = if is_spg {
             match node.node_type {
-                NodeType::Page | NodeType::Component | NodeType::Condition | NodeType::Action => {
-                    node.path == logical_path
-                }
+                NodeType::Page
+                | NodeType::Ui
+                | NodeType::Component
+                | NodeType::Condition
+                | NodeType::Action => node.path == logical_path,
                 NodeType::Model | NodeType::Field => is_page_local(&node.id),
                 // 页面从不定义脚本：脚本节点只由脚本文件自己的处理产出
                 NodeType::Script => false,

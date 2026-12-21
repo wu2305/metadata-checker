@@ -1464,7 +1464,7 @@ pub fn build_explain_output(graph: &dyn GraphReadStore, node_id: &str) -> Result
         crate::graph::NodeType::Field => {
             explain_field_graph(graph, &node, outgoing, incoming, false)?
         }
-        crate::graph::NodeType::Page => {
+        crate::graph::NodeType::Page | crate::graph::NodeType::Ui => {
             explain_page_graph(graph, &node, outgoing, incoming, false)?
         }
         crate::graph::NodeType::Condition => {
@@ -1533,7 +1533,7 @@ pub fn explain_node_graph(graph: &dyn GraphReadStore, node_id: &str, human: bool
             crate::graph::NodeType::Field => {
                 let _ = explain_field_graph(graph, &node, outgoing, incoming, true)?;
             }
-            crate::graph::NodeType::Page => {
+            crate::graph::NodeType::Page | crate::graph::NodeType::Ui => {
                 let _ = explain_page_graph(graph, &node, outgoing, incoming, true)?;
             }
             crate::graph::NodeType::Condition => {
