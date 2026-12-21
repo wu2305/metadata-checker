@@ -281,6 +281,51 @@ fn gql_value_to_json(value: &Value) -> serde_json::Value {
 /// 内容决定的，重放幂等）。已知残留风险：崩溃后文件内容又回滚时，崩溃前
 /// 写入的新节点可能变成无人引用的孤儿（没有任何已提交 state 记得它们）；
 /// 是否引入按 `origin_file` 的 GC 留给 D1 验收再评估。
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PersistWriteKind {
+    ScannerEntryUpsert,
+    ScannerEntryDelete,
+    FileStateUpsert,
+    FileStateDelete,
+    CheckpointUpsert,
+    CheckpointDelete,
+    OwnershipLedgerUpsert,
+    OwnershipLedgerDelete,
+    OwnershipSchemaMarker,
+    OwnershipLedgerVersionMarker,
+    ProjectBindingSchemaMarker,
+    ProjectBindingMarker,
+    DirtyCleanup,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PersistWriteFault {
+    pub kind: PersistWriteKind,
+    pub nth: usize,
+}
+
+#[derive(Default)]
+struct PersistFaultInjector {
+    fault: Option<PersistWriteFault>,
+    counts: HashMap<PersistWriteKind, usize>,
+}
+
+impl PersistFaultInjector {
+    fn before(&mut self, kind: PersistWriteKind) -> GraphStoreResult<()> {
+        let count = self.counts.entry(kind).or_insert(0);
+        *count += 1;
+        if self.fault == Some(PersistWriteFault { kind, nth: *count }) {
+            return Err(GraphStoreError::WriteFailed {
+                reason: format!(
+                    "GRAPH_COMMIT_UNAVAILABLE: injected Grafeo persist fault kind={kind:?} nth={}",
+                    *count
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 pub struct GrafeoGraphStore {
     db: GrafeoDB,
     /// Persistent database path; None for in-memory stores.
@@ -784,7 +829,7 @@ impl GrafeoGraphStore {
     /// 删除排在写入之后：先删后写的话，中途失败会让「本应保留的记录」暂时
     /// 消失；先写后删则只是「旧记录多留一会儿」，两种都是半状态，但后者在
     /// 崩溃后不影响已有键的解析（多出来的记录本身就是合法的账本条目）。
-    fn sync_ownership_records(&mut self) -> GraphStoreResult<()> {
+    fn sync_ownership_records(&mut self, injector: &mut PersistFaultInjector) -> GraphStoreResult<()> {
         if !self.ownership_enabled {
             // 非 ownership 句柄不写 marker、也不碰账本记录。这里静默返回而不是
             // 报错：`persist_index` 是所有后端共用的提交出口，普通扫描会走到
@@ -824,6 +869,7 @@ impl GrafeoGraphStore {
                 serde_json::to_string(ledger).map_err(|err| GraphStoreError::SerializeFailed {
                     reason: format!("序列化来源账本 {origin_file} 失败：{err}"),
                 })?;
+            injector.before(PersistWriteKind::OwnershipLedgerUpsert)?;
             self.put_state(&key, &text)?;
         }
 
@@ -841,6 +887,7 @@ impl GrafeoGraphStore {
             .cloned()
             .collect();
         for key in live_keys {
+            injector.before(PersistWriteKind::OwnershipLedgerDelete)?;
             self.delete_state(&key)?;
         }
 
@@ -848,18 +895,22 @@ impl GrafeoGraphStore {
         //    顺序仍是 schema → ledger → binding schema → binding 值，
         //    与 `write_ownership_markers` 完全一致（两个写入点必须同序，
         //    否则两处崩溃窗口的形状会不一样，排错时要分别记两套事实）。
+        injector.before(PersistWriteKind::OwnershipSchemaMarker)?;
         self.put_state(
             KEY_OWNERSHIP_SCHEMA_VERSION,
             &OWNERSHIP_SCHEMA_VERSION.to_string(),
         )?;
+        injector.before(PersistWriteKind::OwnershipLedgerVersionMarker)?;
         self.put_state(
             KEY_OWNERSHIP_LEDGER_VERSION,
             &OWNERSHIP_LEDGER_VERSION.to_string(),
         )?;
+        injector.before(PersistWriteKind::ProjectBindingSchemaMarker)?;
         self.put_state(
             KEY_PROJECT_BINDING_SCHEMA_VERSION,
             &PROJECT_BINDING_SCHEMA_VERSION.to_string(),
         )?;
+        injector.before(PersistWriteKind::ProjectBindingMarker)?;
         self.put_state(KEY_PROJECT_BINDING, binding.as_str())?;
 
         self.ownership_dirty = false;
@@ -1357,24 +1408,21 @@ impl GraphWriteStore for GrafeoGraphStore {
     }
 }
 
-impl IndexStateStore for GrafeoGraphStore {
-    /// file states 是增量 diff 的唯一输入，打开时已随 meta 节点复原成缓存，
-    /// 这里直接返回克隆——与 redb 每次新开只读事务扫表的语义等价。
-    fn load_file_states(&self) -> GraphStoreResult<HashMap<String, FileState>> {
-        Ok(self.file_states.clone())
+impl GrafeoGraphStore {
+    #[cfg(feature = "cli-local")]
+    pub fn persist_index_with_fault(
+        &mut self,
+        commit: IndexCommit,
+        fault: PersistWriteFault,
+    ) -> GraphStoreResult<IndexReport> {
+        let mut injector = PersistFaultInjector {
+            fault: Some(fault),
+            counts: HashMap::new(),
+        };
+        self.persist_index_internal(commit, &mut injector)
     }
 
-    /// 提交语义与 redb `persist_commit` 同口径：file states 全量对账
-    /// （新增/变化 upsert、缺席删除）、scanner entries 覆盖 + 按删除清单移除、
-    /// checkpoint 覆盖或清除。
-    ///
-    /// 与 redb 的差异：grafeo 无事务，逐条写就是提交本身——函数中途失败会
-    /// 留下部分落库的侧状态。这与 redb 单事务的原子性不同，但各条记录
-    /// 互相独立、幂等可重放，下轮提交自然会补齐（见类型文档的崩溃窗口说明）。
-    ///
-    /// ownership 句柄（`open_with_ownership`）在侧状态之后追加一段账本同步，
-    /// 写入顺序与失败语义见 `sync_ownership_records`。
-    fn persist_index(&mut self, commit: IndexCommit) -> GraphStoreResult<IndexReport> {
+    fn persist_index_internal(&mut self, commit: IndexCommit, injector: &mut PersistFaultInjector) -> GraphStoreResult<IndexReport> {
         let IndexCommit {
             file_states,
             dirty_nodes,
@@ -1402,10 +1450,12 @@ impl IndexStateStore for GrafeoGraphStore {
                     reason: format!("scanner 诊断 entry {path} 不是有效 UTF-8：{err}"),
                 }
             })?;
+            injector.before(PersistWriteKind::ScannerEntryUpsert)?;
             self.put_state(&scanner_entry_key(path), &text)?;
             self.scanner_entries.insert(path.clone(), bytes.clone());
         }
         for path in &scanner_deleted_paths {
+            injector.before(PersistWriteKind::ScannerEntryDelete)?;
             self.delete_state(&scanner_entry_key(path))?;
             self.scanner_entries.remove(path);
         }
@@ -1417,6 +1467,7 @@ impl IndexStateStore for GrafeoGraphStore {
                         reason: format!("序列化 file_state {path} 失败：{err}"),
                     }
                 })?;
+                injector.before(PersistWriteKind::FileStateUpsert)?;
                 self.put_state(&file_state_key(path), &text)?;
             }
         }
@@ -1427,6 +1478,7 @@ impl IndexStateStore for GrafeoGraphStore {
             .cloned()
             .collect();
         for path in stale_states {
+            injector.before(PersistWriteKind::FileStateDelete)?;
             self.delete_state(&file_state_key(&path))?;
         }
         self.file_states = file_states;
@@ -1438,9 +1490,13 @@ impl IndexStateStore for GrafeoGraphStore {
                         reason: format!("序列化 diff-refresh checkpoint 失败：{err}"),
                     }
                 })?;
+                injector.before(PersistWriteKind::CheckpointUpsert)?;
                 self.put_state(KEY_DIFF_REFRESH_CHECKPOINT, &text)?;
             }
-            None => self.delete_state(KEY_DIFF_REFRESH_CHECKPOINT)?,
+            None => {
+                injector.before(PersistWriteKind::CheckpointDelete)?;
+                self.delete_state(KEY_DIFF_REFRESH_CHECKPOINT)?;
+            },
         }
         self.checkpoint = checkpoint;
 
@@ -1449,8 +1505,9 @@ impl IndexStateStore for GrafeoGraphStore {
         // 事实本身（节点/边/file_states）先落到库里，账本才有指向的对象；
         // 万一账本写失败，留下的也只是「图新、账本旧」，下轮全量重放即可收敛。
         // 非 ownership 句柄在这里是 no-op，普通扫描不受影响。
-        self.sync_ownership_records()?;
+        self.sync_ownership_records(injector)?;
 
+        injector.before(PersistWriteKind::DirtyCleanup)?;
         self.dirty_nodes.clear();
         self.removed_nodes.clear();
 
@@ -1462,6 +1519,28 @@ impl IndexStateStore for GrafeoGraphStore {
             dirty,
             deleted,
         })
+    }
+}
+
+impl IndexStateStore for GrafeoGraphStore {
+    /// file states 是增量 diff 的唯一输入，打开时已随 meta 节点复原成缓存，
+    /// 这里直接返回克隆——与 redb 每次新开只读事务扫表的语义等价。
+    fn load_file_states(&self) -> GraphStoreResult<HashMap<String, FileState>> {
+        Ok(self.file_states.clone())
+    }
+
+    /// 提交语义与 redb `persist_commit` 同口径：file states 全量对账
+    /// （新增/变化 upsert、缺席删除）、scanner entries 覆盖 + 按删除清单移除、
+    /// checkpoint 覆盖或清除。
+    ///
+    /// 与 redb 的差异：grafeo 无事务，逐条写就是提交本身——函数中途失败会
+    /// 留下部分落库的侧状态。这与 redb 单事务的原子性不同，但各条记录
+    /// 互相独立、幂等可重放，下轮提交自然会补齐（见类型文档的崩溃窗口说明）。
+    ///
+    /// ownership 句柄（`open_with_ownership`）在侧状态之后追加一段账本同步，
+    /// 写入顺序与失败语义见 `sync_ownership_records`。
+    fn persist_index(&mut self, commit: IndexCommit) -> GraphStoreResult<IndexReport> {
+        self.persist_index_internal(commit, &mut PersistFaultInjector::default())
     }
 }
 
