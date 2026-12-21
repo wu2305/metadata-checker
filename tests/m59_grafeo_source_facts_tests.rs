@@ -3,9 +3,9 @@
 #![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
 
 use anyhow::{Result, anyhow};
-use metadata_checker::graph_grafeo::GrafeoGraphStore;
+use metadata_checker::graph_redb::GraphDB;
 use metadata_checker::graph_store::{GraphReadStore, IndexStateStore};
-use metadata_checker::scanner::indexer::ProjectIndexer;
+use metadata_checker::scanner::indexer::{IndexScanStore, ProjectIndexer};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,7 +43,7 @@ fn seed_project(project: &Path) -> Result<()> {
     Ok(())
 }
 
-fn observed_nodes(store: &GrafeoGraphStore) -> Result<Vec<NodeFact>> {
+fn observed_nodes(store: &dyn GraphReadStore) -> Result<Vec<NodeFact>> {
     let mut facts = store
         .iter_nodes()?
         .map(|node| {
@@ -59,7 +59,7 @@ fn observed_nodes(store: &GrafeoGraphStore) -> Result<Vec<NodeFact>> {
     Ok(facts)
 }
 
-fn observed_edges(store: &GrafeoGraphStore) -> Result<Vec<EdgeFact>> {
+fn observed_edges(store: &dyn GraphReadStore) -> Result<Vec<EdgeFact>> {
     let nodes = store.iter_nodes()?.collect::<Vec<_>>();
     let mut facts = Vec::new();
     for node in nodes {
@@ -220,7 +220,7 @@ fn expected_edges() -> Vec<EdgeFact> {
     facts
 }
 
-fn node_meta(store: &GrafeoGraphStore, id: &str) -> Result<Value> {
+fn node_meta(store: &dyn GraphReadStore, id: &str) -> Result<Value> {
     store
         .get_node(id)?
         .ok_or_else(|| anyhow!("missing gold node {id}"))?
@@ -228,7 +228,9 @@ fn node_meta(store: &GrafeoGraphStore, id: &str) -> Result<Value> {
         .ok_or_else(|| anyhow!("gold node {id} has no metadata"))
 }
 
-fn assert_state_paths(store: &GrafeoGraphStore) -> Result<()> {
+fn assert_state_paths<S: GraphReadStore + IndexScanStore + IndexStateStore>(
+    store: &S,
+) -> Result<()> {
     let states = IndexStateStore::load_file_states(store)?;
     let mut paths = states.keys().cloned().collect::<Vec<_>>();
     paths.sort();
@@ -256,7 +258,10 @@ fn assert_state_paths(store: &GrafeoGraphStore) -> Result<()> {
     Ok(())
 }
 
-fn assert_source_gold(store: &GrafeoGraphStore, updated: bool) -> Result<()> {
+fn assert_source_gold<S: GraphReadStore + IndexScanStore + IndexStateStore>(
+    store: &S,
+    updated: bool,
+) -> Result<()> {
     assert_eq!(observed_nodes(store)?, expected_nodes(updated));
     let edges = if updated {
         let mut edges = expected_edges();
@@ -347,14 +352,14 @@ fn assert_source_gold(store: &GrafeoGraphStore, updated: bool) -> Result<()> {
 fn full_and_noop_scans_match_static_source_gold_after_reopen() -> Result<()> {
     let directory = test_dir("full")?;
     let project = directory.join("project");
-    let database = directory.join("graph.grafeo");
+    let database = directory.join("graph.graphdb");
     seed_project(&project)?;
 
     let first = ProjectIndexer::scan_with_diagnostics(&project, &database)?;
     assert_eq!(first.report.indexed, 3);
     assert_eq!(first.report.dirty, 3);
     {
-        let store = GrafeoGraphStore::open(&database)?;
+        let store = GraphDB::open(&database)?;
         assert_state_paths(&store)?;
         assert_source_gold(&store, false)?;
     }
@@ -363,7 +368,7 @@ fn full_and_noop_scans_match_static_source_gold_after_reopen() -> Result<()> {
     assert_eq!(noop.report.dirty, 0);
     assert_eq!(noop.report.unchanged, 3);
     {
-        let store = GrafeoGraphStore::open(&database)?;
+        let store = GraphDB::open(&database)?;
         assert_state_paths(&store)?;
         assert_source_gold(&store, false)?;
     }
@@ -376,11 +381,11 @@ fn full_and_noop_scans_match_static_source_gold_after_reopen() -> Result<()> {
 fn referenced_page_rewrite_matches_updated_source_gold_after_reopen() -> Result<()> {
     let directory = test_dir("update")?;
     let project = directory.join("project");
-    let database = directory.join("graph.grafeo");
+    let database = directory.join("graph.graphdb");
     seed_project(&project)?;
     ProjectIndexer::scan_with_diagnostics(&project, &database)?;
     {
-        let store = GrafeoGraphStore::open(&database)?;
+        let store = GraphDB::open(&database)?;
         assert_source_gold(&store, false)?;
     }
 
@@ -389,10 +394,22 @@ fn referenced_page_rewrite_matches_updated_source_gold_after_reopen() -> Result<
     assert_eq!(updated.report.dirty, 2);
     assert_eq!(updated.report.indexed, 3);
     {
-        let store = GrafeoGraphStore::open(&database)?;
+        let store = GraphDB::open(&database)?;
         assert_state_paths(&store)?;
         assert_source_gold(&store, true)?;
     }
     fs::remove_dir_all(directory)?;
     Ok(())
+}
+
+#[test]
+fn grafeo_source_facts_fail_closed_without_candidate_checkpoint() {
+    let directory = test_dir("grafeo-fail-closed").expect("dir");
+    let project = directory.join("project");
+    seed_project(&project).expect("seed");
+    let database = directory.join("graph.grafeo");
+    let error =
+        ProjectIndexer::scan_with_diagnostics(&project, &database).expect_err("Grafeo unavailable");
+    assert!(format!("{error}").contains("GRAPH_COMMIT_UNAVAILABLE"));
+    let _ = fs::remove_dir_all(directory);
 }

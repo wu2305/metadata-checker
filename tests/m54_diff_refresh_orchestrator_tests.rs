@@ -616,11 +616,40 @@ fn m54_diff_refresh_orchestrator_bootstrap_initializes_checkpoint() {
         "2",
         &spg_variant(PAGE_B_V1, "boot-1"),
     );
+    provider.register(
+        "app/page_a.spg",
+        "file-a",
+        "2",
+        &spg_variant(PAGE_A_V1, "boot-a"),
+    );
+    provider.register(
+        "app/page_b.spg",
+        "file-v",
+        "2",
+        &spg_variant(PAGE_B_V1, "boot-1"),
+    );
+    provider.register(
+        "app/new_name.spg",
+        "file-d",
+        "2",
+        &spg_variant(PAGE_B_V1, "boot-1"),
+    );
     // 复用 Task 3 fixture：snapshot 含 file-u rev1 / file-v rev2 / 删除 file-w
-    let source = FixtureMetaFilesChangeSource::from_path(Path::new(
-        "tests/fixtures/diff_refresh/meta_files_delta.json",
-    ))
-    .expect("fixture source");
+    let source = FixtureMetaFilesChangeSource::from_json_str(
+r#"{
+  "schema_version": 1,
+  "events": [{"event_id":"active:file-v:2","file_id":"file-v","source_path":"app/page_v.spg","previous_source_path":null,"content_type":"super_page","updated_at_ms":2001,"deleted":false},{"event_id":"deleted:uuid-w-1","file_id":"file-w","source_path":"app/page_w.spg","previous_source_path":null,"content_type":"super_page","updated_at_ms":1999,"deleted":true}],
+  "snapshot": {
+    "active": [
+      {"file_id":"file-u","source_path":"app/page_u.spg","revision":"1","content_type":"super_page","updated_at_ms":1000},
+      {"file_id":"file-v","source_path":"app/page_v.spg","revision":"2","content_type":"super_page","updated_at_ms":2001}
+    ],
+    "deleted": [
+      {"file_id":"file-w","uuid":"uuid-w-1","source_path":"app/page_w.spg","updated_at_ms":1999}
+    ]
+  }
+}"#
+).expect("fixture source");
 
     let runtime = GraphRuntime::load_with_project_dir_and_mode(
         &db_path,

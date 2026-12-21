@@ -2117,6 +2117,13 @@ fn main() -> Result<()> {
         }
 
         if args.build_graph {
+            if metadata_checker::graph_store::is_grafeo_db_path(&db_path)
+                && project_binding.is_none()
+            {
+                anyhow::bail!(
+                    "GRAPH_PROJECT_BINDING_REQUIRED: --project-ref is required for .grafeo build-graph"
+                );
+            }
             let report = match &project_binding {
                 Some(binding) => {
                     scanner::scan_project_with_report_for_project(project_dir, &db_path, binding)?
