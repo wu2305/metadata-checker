@@ -552,26 +552,41 @@ pub fn grafeo_ownership_ledger_digest(
 /// Write a manifest for the Grafeo database produced by the real scanner path.
 /// This is deliberately a sidecar-only bridge: it does not claim the active pointer
 /// is atomic until candidate install is wired. Missing ledger/diagnostics still fail.
+/// Hash the complete persisted diagnostics state for one generation.
+#[cfg(feature = "grafeo-store")]
+pub fn grafeo_diagnostics_digest(
+    scanner_entries: &[(String, Vec<u8>)],
+    scanner_deleted_paths: &[String],
+    ownership_conflicts: &[crate::ownership::OwnershipConflict],
+) -> Result<String, GenerationError> {
+    stable_digest(&(scanner_entries, scanner_deleted_paths, ownership_conflicts))
+}
+
 pub fn write_existing_grafeo_manifest(
     db_path: &Path,
     commit: &IndexCommit,
     ownership_ledger_digest: Option<String>,
     ownership_conflicts: &[crate::ownership::OwnershipConflict],
+    identity: Option<(u64, u64)>,
 ) -> Result<GrafeoCommitManifest, GenerationError> {
     let previous = fs::read(manifest_path(db_path))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<GrafeoCommitManifest>(&bytes).ok());
-    let generation = previous
-        .as_ref()
-        .map_or(1, |manifest| manifest.generation.saturating_add(1));
-    let commit_seq = previous
-        .as_ref()
-        .map_or(1, |manifest| manifest.commit_seq.saturating_add(1));
-    let diagnostics_digest = stable_digest(&(
+    let (generation, commit_seq) = identity.unwrap_or_else(|| {
+        (
+            previous
+                .as_ref()
+                .map_or(1, |manifest| manifest.generation.saturating_add(1)),
+            previous
+                .as_ref()
+                .map_or(1, |manifest| manifest.commit_seq.saturating_add(1)),
+        )
+    });
+    let diagnostics_digest = grafeo_diagnostics_digest(
         &commit.scanner_entries,
         &commit.scanner_deleted_paths,
         ownership_conflicts,
-    ))?;
+    )?;
     let manifest = commit_manifest(
         db_path,
         generation,

@@ -988,6 +988,7 @@ impl ScanBackend {
                     commit,
                     Some(ledger_digest),
                     ownership_conflicts,
+                    None,
                 )
                 .map_err(|err| anyhow!("{err}"))?;
                 Ok(())
@@ -1011,11 +1012,28 @@ impl ScanBackend {
                 let ledger_digest =
                     crate::grafeo_generation::grafeo_ownership_ledger_digest(ledgers)
                         .map_err(|err| anyhow!("{err}"))?;
+                let persisted_diagnostics = store
+                    .load_scanner_diagnostic_entries()
+                    .map_err(|err| anyhow!("{err}"))?;
+                let persisted_conflicts = crate::ownership::ledger_definition_conflicts(ledgers);
+                let mut manifest_commit = commit.clone();
+                manifest_commit.scanner_entries = persisted_diagnostics;
+                manifest_commit.scanner_deleted_paths.clear();
+                let current = pointer.read().map_err(|err| {
+                    anyhow!("read active generation before candidate switch: {err}")
+                })?;
+                let identity = current.map(|generation| {
+                    (
+                        generation.generation.saturating_add(1),
+                        generation.commit_seq.saturating_add(1),
+                    )
+                });
                 let manifest = crate::grafeo_generation::write_existing_grafeo_manifest(
                     db_path,
-                    commit,
+                    &manifest_commit,
                     Some(ledger_digest),
-                    ownership_conflicts,
+                    &persisted_conflicts,
+                    identity,
                 )
                 .map_err(|err| anyhow!("{err}"))?;
                 let manifest_digest = crate::grafeo_generation::stable_digest(&manifest)
