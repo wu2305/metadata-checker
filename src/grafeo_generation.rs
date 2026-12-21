@@ -233,6 +233,278 @@ fn sync_parent(parent: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "grafeo-store")]
+use crate::{
+    graph_grafeo::GrafeoGraphStore,
+    graph_store::{GraphStoreResult, IndexCommit, IndexReport, IndexStateStore},
+};
+
+/// Manifest written beside a real Grafeo candidate before the active pointer can move.
+/// The ledger and diagnostics slots stay explicit Options until those writers are wired.
+#[cfg(feature = "grafeo-store")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrafeoCommitManifest {
+    pub schema_version: u32,
+    pub generation: u64,
+    pub commit_seq: u64,
+    pub graph_digest: String,
+    pub scanner_entries_digest: String,
+    pub file_states_digest: String,
+    pub checkpoint_digest: String,
+    pub ownership_ledger_digest: Option<String>,
+    pub diagnostics_digest: Option<String>,
+}
+
+#[cfg(feature = "grafeo-store")]
+#[derive(Debug)]
+pub struct GrafeoStageResult {
+    pub pointer: ActiveGeneration,
+    pub persist_report: IndexReport,
+}
+
+#[cfg(feature = "grafeo-store")]
+fn stable_digest_bytes(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+#[cfg(feature = "grafeo-store")]
+fn stable_digest<T: Serialize>(value: &T) -> Result<String, GenerationError> {
+    let bytes = serde_json::to_vec(value).map_err(|err| {
+        GenerationError::InvalidPointer(format!(
+            "GRAPH_COMMIT_UNAVAILABLE: manifest serialization failed: {err}"
+        ))
+    })?;
+    Ok(stable_digest_bytes(&bytes))
+}
+
+#[cfg(feature = "grafeo-store")]
+fn manifest_path(candidate: &Path) -> PathBuf {
+    candidate.with_extension("manifest.json")
+}
+
+#[cfg(feature = "grafeo-store")]
+fn write_manifest_atomic(
+    path: &Path,
+    manifest: &GrafeoCommitManifest,
+) -> Result<(), GenerationError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec_pretty(manifest).map_err(|err| {
+        GenerationError::InvalidPointer(format!(
+            "GRAPH_COMMIT_UNAVAILABLE: manifest serialization failed: {err}"
+        ))
+    })?;
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("manifest"),
+        std::process::id()
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        sync_parent(parent)?;
+        Ok::<(), io::Error>(())
+    })();
+    let _ = fs::remove_file(&tmp);
+    result.map_err(GenerationError::Io)
+}
+
+#[cfg(feature = "grafeo-store")]
+fn manifest_is_complete(manifest: &GrafeoCommitManifest) -> bool {
+    !manifest.graph_digest.is_empty()
+        && !manifest.scanner_entries_digest.is_empty()
+        && !manifest.file_states_digest.is_empty()
+        && !manifest.checkpoint_digest.is_empty()
+        && manifest.ownership_ledger_digest.is_some()
+        && manifest.diagnostics_digest.is_some()
+}
+
+#[cfg(feature = "grafeo-store")]
+fn commit_manifest(
+    candidate: &Path,
+    generation: u64,
+    commit_seq: u64,
+    commit: &IndexCommit,
+    ownership_ledger_digest: Option<String>,
+    diagnostics_digest: Option<String>,
+) -> Result<GrafeoCommitManifest, GenerationError> {
+    let mut scanner_entries = commit.scanner_entries.clone();
+    scanner_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut scanner_deleted = commit.scanner_deleted_paths.clone();
+    scanner_deleted.sort();
+    let scanner_payload = (scanner_entries, scanner_deleted);
+    let mut states = std::collections::BTreeMap::new();
+    for (path, state) in &commit.file_states {
+        states.insert(path, state);
+    }
+    Ok(GrafeoCommitManifest {
+        schema_version: 1,
+        generation,
+        commit_seq,
+        graph_digest: stable_digest_bytes(&fs::read(candidate)?),
+        scanner_entries_digest: stable_digest(&scanner_payload)?,
+        file_states_digest: stable_digest(&states)?,
+        checkpoint_digest: stable_digest(&commit.checkpoint)?,
+        ownership_ledger_digest,
+        diagnostics_digest,
+    })
+}
+
+#[cfg(feature = "grafeo-store")]
+fn validate_manifest(
+    pointer: &ActiveGeneration,
+    manifest: &GrafeoCommitManifest,
+) -> Result<(), GenerationError> {
+    if manifest.schema_version != 1
+        || manifest.generation != pointer.generation
+        || manifest.commit_seq != pointer.commit_seq
+    {
+        return Err(GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_REFRESH_REQUIRED: Grafeo manifest generation mismatch".to_string(),
+        ));
+    }
+    if stable_digest(manifest)? != pointer.manifest_digest {
+        return Err(GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_REFRESH_REQUIRED: Grafeo manifest digest mismatch".to_string(),
+        ));
+    }
+    if !manifest_is_complete(manifest) {
+        return Err(GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_UNAVAILABLE: Grafeo candidate lacks ownership ledger or diagnostics"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reopen a Grafeo candidate only when its sidecar proves all commit components.
+/// A scanner/file-state/checkpoint-only candidate is deliberately unavailable.
+#[cfg(feature = "grafeo-store")]
+pub fn reopen_complete_grafeo_candidate(
+    pointer: &ActivePointer,
+) -> Result<PathBuf, GenerationError> {
+    let candidate = pointer.resolve_candidate()?.ok_or_else(|| {
+        GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_UNAVAILABLE: no active Grafeo generation".to_string(),
+        )
+    })?;
+    let active = pointer.read()?.ok_or_else(|| {
+        GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_UNAVAILABLE: no active Grafeo pointer".to_string(),
+        )
+    })?;
+    let bytes = fs::read(manifest_path(&candidate)).map_err(|_| {
+        GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_UNAVAILABLE: Grafeo candidate manifest is missing".to_string(),
+        )
+    })?;
+    let manifest: GrafeoCommitManifest = serde_json::from_slice(&bytes).map_err(|err| {
+        GenerationError::InvalidPointer(format!(
+            "GRAPH_COMMIT_REFRESH_REQUIRED: invalid Grafeo manifest: {err}"
+        ))
+    })?;
+    validate_manifest(&active, &manifest)?;
+    Ok(candidate)
+}
+
+/// Build a real Grafeo candidate, persist scanner entries/FileState/checkpoint into it,
+/// write the manifest, and switch the active pointer only when every manifest slot is set.
+/// The current scanner path passes None for ownership/diagnostics, so it fails closed.
+#[cfg(feature = "grafeo-store")]
+pub fn stage_grafeo_candidate<F>(
+    pointer: &ActivePointer,
+    candidate_file: impl AsRef<Path>,
+    generation: u64,
+    commit_seq: u64,
+    commit: IndexCommit,
+    ownership_ledger_digest: Option<String>,
+    diagnostics_digest: Option<String>,
+    pointer_fault: Option<PointerWriteFault>,
+    prepare_graph: F,
+) -> Result<GrafeoStageResult, GenerationError>
+where
+    F: FnOnce(&mut GrafeoGraphStore) -> GraphStoreResult<()>,
+{
+    let relative = candidate_file.as_ref();
+    if relative.as_os_str().is_empty()
+        || relative.is_absolute()
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_REFRESH_REQUIRED: unsafe Grafeo candidate path".to_string(),
+        ));
+    }
+    let parent = pointer.path().parent().unwrap_or_else(|| Path::new("."));
+    let candidate = parent.join(relative);
+    if candidate.exists() {
+        return Err(GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_UNAVAILABLE: Grafeo candidate already exists".to_string(),
+        ));
+    }
+    if let Some(dir) = candidate.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut graph = GrafeoGraphStore::open(&candidate).map_err(|err| {
+        GenerationError::InvalidPointer(format!(
+            "GRAPH_COMMIT_UNAVAILABLE: open Grafeo candidate failed: {err}"
+        ))
+    })?;
+    prepare_graph(&mut graph).map_err(|err| {
+        GenerationError::InvalidPointer(format!(
+            "GRAPH_COMMIT_UNAVAILABLE: graph staging failed: {err}"
+        ))
+    })?;
+    let report = graph.persist_index(commit.clone()).map_err(|err| {
+        GenerationError::InvalidPointer(format!(
+            "GRAPH_COMMIT_UNAVAILABLE: index-state staging failed: {err}"
+        ))
+    })?;
+    graph.close().map_err(|err| {
+        GenerationError::InvalidPointer(format!(
+            "GRAPH_COMMIT_UNAVAILABLE: close candidate failed: {err}"
+        ))
+    })?;
+    let manifest = commit_manifest(
+        &candidate,
+        generation,
+        commit_seq,
+        &commit,
+        ownership_ledger_digest,
+        diagnostics_digest,
+    )?;
+    let manifest_digest = stable_digest(&manifest)?;
+    write_manifest_atomic(&manifest_path(&candidate), &manifest)?;
+    if !manifest_is_complete(&manifest) {
+        return Err(GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_UNAVAILABLE: Grafeo candidate is missing ownership ledger or diagnostics"
+                .to_string(),
+        ));
+    }
+    let next = ActiveGeneration::new(
+        generation,
+        commit_seq,
+        relative.to_string_lossy(),
+        manifest_digest,
+    );
+    pointer.activate_with_fault(&next, pointer_fault)?;
+    Ok(GrafeoStageResult {
+        pointer: next,
+        persist_report: report,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +629,143 @@ mod tests {
         let error = pointer.resolve_candidate().expect_err("missing candidate");
         assert!(error.to_string().starts_with("GRAPH_COMMIT_UNAVAILABLE"));
         fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(all(feature = "cli-local", feature = "grafeo-store"))]
+    mod grafeo_real_commit_tests {
+        use super::*;
+        use crate::diff_refresh::{DiffRefreshCheckpoint, SourceCursor};
+        use crate::graph::{FileState, Node, NodeType};
+        use crate::graph_grafeo::GrafeoGraphStore;
+        use crate::graph_store::{GraphWriteStore, IndexCommit, IndexStateStore};
+        use std::collections::HashMap;
+
+        fn commit(path: &str, hash: &str) -> IndexCommit {
+            let mut file_states = HashMap::new();
+            file_states.insert(
+                path.to_string(),
+                FileState {
+                    file_path: path.to_string(),
+                    file_hash: hash.to_string(),
+                    mtime: 1,
+                    size: 1,
+                    node_ids: Vec::new(),
+                },
+            );
+            IndexCommit {
+                file_states,
+                dirty_nodes: Vec::new(),
+                deleted_nodes: Vec::new(),
+                checkpoint: Some(DiffRefreshCheckpoint {
+                    active: SourceCursor::new(1, vec![format!("event-{hash}")]),
+                    deleted: SourceCursor::new(1, vec![format!("deleted-{hash}")]),
+                }),
+                delta: None,
+                scanner_entries: vec![(path.to_string(), format!("entry-{hash}").into_bytes())],
+                scanner_deleted_paths: Vec::new(),
+            }
+        }
+
+        fn prepare_graph(
+            id: &str,
+        ) -> impl FnOnce(&mut GrafeoGraphStore) -> crate::graph_store::GraphStoreResult<()>
+        {
+            let id = id.to_string();
+            move |graph| {
+                graph.upsert_node(Node {
+                    id,
+                    node_type: NodeType::Page,
+                    path: "fixture/page".to_string(),
+                    name: "fixture".to_string(),
+                    meta: None,
+                    origin_file: Some("source.tbl".to_string()),
+                })
+            }
+        }
+
+        #[test]
+        fn grafeo_real_candidate_missing_ledger_or_diagnostics_is_unavailable_after_reopen() {
+            let root = temp_root("real-grafeo-commit");
+            let pointer = ActivePointer::from_path(root.join("graph.active"));
+            let g0 = stage_grafeo_candidate(
+                &pointer,
+                "generations/g00000000000000000001.grafeo",
+                1,
+                1,
+                commit("source.tbl", "g0"),
+                Some("ledger:g0".to_string()),
+                Some("diagnostics:g0".to_string()),
+                None,
+                prepare_graph("g0"),
+            )
+            .expect("complete G0");
+            let g0_path = reopen_complete_grafeo_candidate(&pointer).expect("reopen G0");
+            let reopened = GrafeoGraphStore::open_read_only(&g0_path).expect("open G0");
+            assert!(
+                reopened
+                    .load_file_states()
+                    .expect("file states")
+                    .contains_key("source.tbl")
+            );
+            reopened.close().expect("close G0");
+
+            let failed = stage_grafeo_candidate(
+                &pointer,
+                "generations/g00000000000000000002.grafeo",
+                2,
+                2,
+                commit("source.tbl", "g1"),
+                None,
+                None,
+                None,
+                prepare_graph("g1"),
+            )
+            .expect_err("unwired ledger/diagnostics must fail closed");
+            assert!(failed.to_string().starts_with("GRAPH_COMMIT_UNAVAILABLE"));
+            assert_eq!(
+                pointer.read().expect("read G0").expect("active"),
+                g0.pointer
+            );
+            assert_eq!(
+                reopen_complete_grafeo_candidate(&pointer).expect("reopen old G0"),
+                g0_path
+            );
+
+            let g1_candidate = root.join("generations/g00000000000000000002.grafeo");
+            let bytes = fs::read(manifest_path(&g1_candidate)).expect("G1 manifest");
+            let g1_manifest: GrafeoCommitManifest =
+                serde_json::from_slice(&bytes).expect("manifest");
+            pointer
+                .activate(&ActiveGeneration::new(
+                    2,
+                    2,
+                    "generations/g00000000000000000002.grafeo",
+                    stable_digest(&g1_manifest).expect("manifest digest"),
+                ))
+                .expect("simulate bad active pointer");
+            let unavailable =
+                reopen_complete_grafeo_candidate(&pointer).expect_err("incomplete G1");
+            assert!(
+                unavailable
+                    .to_string()
+                    .starts_with("GRAPH_COMMIT_UNAVAILABLE")
+            );
+
+            let pointer = ActivePointer::from_path(root.join("graph-recovered.active"));
+            let _ = stage_grafeo_candidate(
+                &pointer,
+                "generations/g00000000000000000003.grafeo",
+                3,
+                3,
+                commit("source.tbl", "g2"),
+                Some("ledger:g2".to_string()),
+                Some("diagnostics:g2".to_string()),
+                Some(PointerWriteFault::AfterTempSyncBeforeRename),
+                prepare_graph("g2"),
+            )
+            .expect_err("pointer switch fault");
+            assert!(pointer.read().expect("read failed pointer").is_none());
+            fs::remove_dir_all(root).ok();
+        }
     }
 }
