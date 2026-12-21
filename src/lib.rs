@@ -59,3 +59,5 @@ pub mod tbl_single;
 pub mod telemetry;
 pub mod tool_contract;
 pub mod visualization;
+
+pub mod ui_sources;

@@ -67,7 +67,7 @@ fn generate_next_queries(
                 ));
             }
         }
-        crate::graph::NodeType::Page => {
+        crate::graph::NodeType::Page | crate::graph::NodeType::Ui => {
             queries.push(format_next_query(
                 "--query-page-logic {} for page-level logic",
                 node_id,
