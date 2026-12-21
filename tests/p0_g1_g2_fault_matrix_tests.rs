@@ -12,7 +12,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 fn root() -> PathBuf {
-    let p = std::env::temp_dir().join(format!("m59-g1-g2-{}", std::process::id()));
+    let p = std::env::temp_dir().join(format!(
+        "m59-g1-g2-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     p
@@ -96,5 +103,54 @@ fn grafeo_non_empty_g1_to_g2_pointer_fault_preserves_g1() {
     let s = GrafeoGraphStore::open_read_only(&path).unwrap();
     assert_eq!(s.load_file_states().unwrap()["source.tbl"].file_hash, "g1");
     s.close().unwrap();
+    fs::remove_dir_all(r).ok();
+}
+
+#[test]
+fn grafeo_production_g1_to_g2_success_reopens_generation_oracle() {
+    let r = root();
+    let p = ActivePointer::from_path(r.join("graph.active"));
+    let g1 = stage_grafeo_candidate(
+        &p,
+        "generations/g00000000000000000001.grafeo",
+        1,
+        1,
+        commit("g1"),
+        Some("ledger:g1".into()),
+        Some("diagnostics:g1".into()),
+        None,
+        graph("g1"),
+    )
+    .unwrap();
+    assert_eq!(g1.pointer.generation, 1);
+    assert_eq!(g1.pointer.commit_seq, 1);
+    let g1_path = reopen_complete_grafeo_candidate(&p).unwrap();
+    let s1 = GrafeoGraphStore::open_read_only(&g1_path).unwrap();
+    assert_eq!(s1.load_file_states().unwrap()["source.tbl"].file_hash, "g1");
+    assert!(s1.load_diff_refresh_checkpoint().unwrap().is_some());
+    assert!(s1.iter_nodes().unwrap().next().is_some());
+    s1.close().unwrap();
+    let g2 = stage_grafeo_candidate(
+        &p,
+        "generations/g00000000000000000002.grafeo",
+        2,
+        2,
+        commit("g2"),
+        Some("ledger:g2".into()),
+        Some("diagnostics:g2".into()),
+        None,
+        graph("g2"),
+    )
+    .unwrap();
+    assert_eq!(g2.pointer.generation, 2);
+    assert_eq!(g2.pointer.commit_seq, 2);
+    assert_ne!(g1.pointer.manifest_digest, g2.pointer.manifest_digest);
+    assert_eq!(p.read().unwrap().unwrap(), g2.pointer);
+    let g2_path = reopen_complete_grafeo_candidate(&p).unwrap();
+    let s2 = GrafeoGraphStore::open_read_only(&g2_path).unwrap();
+    assert_eq!(s2.load_file_states().unwrap()["source.tbl"].file_hash, "g2");
+    assert!(s2.load_diff_refresh_checkpoint().unwrap().is_some());
+    assert!(s2.iter_nodes().unwrap().next().is_some());
+    s2.close().unwrap();
     fs::remove_dir_all(r).ok();
 }
