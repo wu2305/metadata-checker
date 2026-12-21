@@ -725,6 +725,7 @@ mod failed_scan_leaves_graph_untouched {
     use metadata_checker::graph::Node;
     use metadata_checker::graph_grafeo::GrafeoGraphStore;
     use metadata_checker::graph_store::{GraphReadStore, IndexStateStore};
+    use metadata_checker::ownership::ProjectBinding;
     use metadata_checker::scanner::indexer::ProjectIndexer;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -784,7 +785,12 @@ mod failed_scan_leaves_graph_untouched {
         }
         fn scan(&self) -> anyhow::Result<()> {
             std::fs::create_dir_all(self.dir.join("db")).expect("db dir");
-            ProjectIndexer::scan(&self.project(), &self.db()).map(|_| ())
+            ProjectIndexer::scan_with_diagnostics_for_project(
+                &self.project(),
+                &self.db(),
+                &ProjectBinding::new("legacy-direct-scan-test").expect("binding"),
+            )
+            .map(|_| ())
         }
     }
 
@@ -803,7 +809,15 @@ mod failed_scan_leaves_graph_untouched {
     }
 
     fn snapshot(db: &Path) -> Snapshot {
-        let store = GrafeoGraphStore::open(db).expect("open grafeo");
+        let active_path = metadata_checker::grafeo_generation::ActivePointer::for_database(db)
+            .resolve_candidate()
+            .expect("resolve active pointer")
+            .unwrap_or_else(|| db.to_path_buf());
+        let store = GrafeoGraphStore::open_with_ownership(
+            &active_path,
+            &ProjectBinding::new("legacy-direct-scan-test").expect("binding"),
+        )
+        .expect("open active Grafeo");
         let nodes: Vec<Node> = store.iter_nodes().expect("iter nodes").collect();
         let mut edges = Vec::new();
         for node in &nodes {
@@ -839,7 +853,7 @@ mod failed_scan_leaves_graph_untouched {
 
     fn assert_rejected_naming(result: anyhow::Result<()>, file: &str) {
         let message = format!("{:#}", result.expect_err("违规的扫描必须报错"));
-        for expected in [file, "meta 键 length 类型不符", "写入校验未通过"] {
+        for expected in [file, "meta 键 length 类型不符", "Graph schema violation"] {
             assert_eq!(
                 message.contains(expected),
                 true,
@@ -923,7 +937,7 @@ mod failed_scan_leaves_graph_untouched {
             "orders.tbl",
             "field:orders.",
             "id 不符合契约文法",
-            "写入校验未通过",
+            "Graph schema violation",
         ] {
             assert_eq!(
                 message.contains(expected),
@@ -946,7 +960,11 @@ mod failed_scan_leaves_graph_untouched {
         project.write_src("a_ok.spg", &good("ok_btn"));
         project.write_src("z_bad.spg", &bad("bad_btn"));
         let message = format!("{:#}", project.scan().expect_err("违规的首次扫描必须报错"));
-        for expected in ["z_bad.spg", "meta 键 length 类型不符", "已回滚"] {
+        for expected in [
+            "z_bad.spg",
+            "meta 键 length 类型不符",
+            "Graph schema violation",
+        ] {
             assert_eq!(
                 message.contains(expected),
                 true,
