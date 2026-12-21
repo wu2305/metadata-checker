@@ -14,6 +14,7 @@ use metadata_checker::graph_schema::{self, variant_name};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+const PROJECT_REF: &str = "graph-schema-fixture";
 
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_metadata-checker"))
@@ -219,6 +220,8 @@ fn build_graph(project_dir: &Path, tag: &str) -> PathBuf {
     let output = Command::new(bin())
         .arg("--project-dir")
         .arg(project_dir)
+        .arg("--project-ref")
+        .arg(PROJECT_REF)
         .arg("--build-graph")
         .arg("--graph-db-path")
         .arg(&db)
@@ -237,6 +240,8 @@ fn gql_rows(db: &Path, query: &str) -> Vec<Vec<Value>> {
     let output = Command::new(bin())
         .arg("--graph-db-path")
         .arg(db)
+        .arg("--project-ref")
+        .arg(PROJECT_REF)
         .args(["--gql-max-rows", "1000000", "--gql", query])
         .output()
         .expect("run --gql");
@@ -470,7 +475,7 @@ fn documented_boundary_cases_match_the_scanner() {
     );
     assert_eq!(
         reads.contains(&vec![
-            Value::String("model:model2".into()),
+            Value::String("model:a.spg|model2".into()),
             Value::String("model2".into())
         ]),
         true,
@@ -693,6 +698,8 @@ fn every_example_query_runs_on_a_fixture_graph() {
         let output = Command::new(bin())
             .arg("--graph-db-path")
             .arg(&db)
+            .arg("--project-ref")
+            .arg(PROJECT_REF)
             .args(["--gql-max-rows", "100", "--gql", example.gql])
             .output()
             .expect("run example");
