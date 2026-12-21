@@ -4,14 +4,16 @@ mod bench_config;
 mod runtime_request;
 
 use bench_config::real_project_criterion_config;
-use criterion::{BatchSize, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
+use metadata_checker::ownership::ProjectBinding;
 use metadata_checker::remote_metadata::{MetadataContentType, RemoteFileContent};
 use metadata_checker::runtime::GraphRuntime;
+use metadata_checker::runtime::RuntimeMode;
 use metadata_checker::session::remote_provider::{
     InMemoryRemoteSessionProvider, RemoteMetafileEntry, RemoteProjectInfo,
 };
 use metadata_checker::session::{
-    SessionManager, SessionRefreshOptions, SessionSyncMode, refresh_session_from_remote,
+    refresh_session_from_remote, SessionManager, SessionRefreshOptions, SessionSyncMode,
 };
 use metadata_checker::tool_contract::ToolCommand;
 use runtime_request::runtime_query_request;
@@ -176,8 +178,14 @@ fn bench_session_remote_sync_then_query(c: &mut Criterion) {
         },
     )
     .expect("prepare session graph for query benchmark");
-    let mut runtime = GraphRuntime::load_with_project_dir(&graph_db_path, Some(&project_mirror))
-        .expect("load session graph runtime");
+    let project_binding = ProjectBinding::new(project_ref).expect("project binding");
+    let mut runtime = GraphRuntime::load_with_project_dir_and_mode_for_project(
+        &graph_db_path,
+        Some(&project_mirror),
+        RuntimeMode::OneShot,
+        &project_binding,
+    )
+    .expect("load session graph runtime");
     let request = runtime_query_request(
         ToolCommand::QueryPage,
         "page:app/page_relations.spg",

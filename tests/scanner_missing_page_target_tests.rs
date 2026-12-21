@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const CODE_UNRESOLVED: &str = "SCANNER_UNRESOLVED_REFERENCE";
-const BACKENDS: [&str; 2] = ["graph.grafeo", "graph.graphdb"];
+const BACKENDS: [&str; 1] = ["graph.graphdb"];
 
 fn unique_dir(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -372,7 +372,7 @@ fn unrelated_page_changes_do_not_reparse_other_files() {
     write(&project, "app/a.spg", &page_a());
     write(&project, "app/b.spg", &plain_page("B"));
     write(&project, "app/lonely.spg", &plain_page("没人引用"));
-    let db = dir.join("graph.grafeo");
+    let db = dir.join("graph.graphdb");
     ProjectIndexer::scan_with_diagnostics(&project, &db).expect("initial scan");
 
     write(&project, "app/lonely.spg", &plain_page("改了"));
@@ -624,11 +624,11 @@ fn upgrade_scan_sweeps_stubs_left_by_the_previous_scanner_version() {
     let project = dir.join("proj");
     write(&project, "app/a.spg", &page_a());
     write(&project, "app/b.spg", &plain_page("B"));
-    let db = dir.join("graph.grafeo");
+    let db = dir.join("graph.graphdb");
     ProjectIndexer::scan_with_diagnostics(&project, &db).expect("scan");
     let expected = snapshot(&db);
 
-    plant_legacy_stubs(&mut GrafeoGraphStore::open(&db).expect("open"));
+    plant_legacy_stubs(&mut GraphDB::open(&db).expect("open"));
     assert_eq!(
         snapshot(&db)
             .iter()
@@ -747,4 +747,17 @@ fn public_query_keeps_project_scan_warning_distinct_from_unrelated_page_facts() 
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn grafeo_missing_page_scan_fails_closed_without_candidate_checkpoint() {
+    let dir = std::env::temp_dir().join("m59-missing-page-grafeo-fail");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let db = dir.join("graph.grafeo");
+    let error =
+        metadata_checker::scanner::indexer::ProjectIndexer::scan_with_diagnostics(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test_project"), &db)
+            .expect_err("Grafeo unavailable");
+    assert!(format!("{error}").contains("GRAPH_COMMIT_UNAVAILABLE"));
+    let _ = std::fs::remove_dir_all(dir);
 }
