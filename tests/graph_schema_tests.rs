@@ -36,7 +36,8 @@ fn all_node_types() -> Vec<NodeType> {
         | NodeType::Field
         | NodeType::Action
         | NodeType::Condition
-        | NodeType::Script => {}
+        | NodeType::Script
+        | NodeType::Ui => {}
     }
     vec![
         NodeType::Page,
@@ -46,6 +47,7 @@ fn all_node_types() -> Vec<NodeType> {
         NodeType::Action,
         NodeType::Condition,
         NodeType::Script,
+        NodeType::Ui,
     ]
 }
 
@@ -76,7 +78,8 @@ fn all_edge_types() -> Vec<EdgeType> {
         | EdgeType::ActionLoadsData
         | EdgeType::DependsOn
         | EdgeType::ExecutesScript
-        | EdgeType::LinksScript => {}
+        | EdgeType::LinksScript
+        | EdgeType::UiToTable => {}
     }
     vec![
         EdgeType::Reads,
@@ -103,6 +106,7 @@ fn all_edge_types() -> Vec<EdgeType> {
         EdgeType::DependsOn,
         EdgeType::ExecutesScript,
         EdgeType::LinksScript,
+        EdgeType::UiToTable,
     ]
 }
 

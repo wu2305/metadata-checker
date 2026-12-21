@@ -236,6 +236,16 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
         notes: "No meta.",
     },
     NodeTypeSchema {
+        node_type: NodeType::Ui,
+        summary: "A report or dashboard source file (.rpt/.dash).",
+        id_prefixes: &["ui"],
+        id_formats: &["ui:<project-relative path>"],
+        path_meaning: "The project-relative report or dashboard path. This row describes the pure parser contract; production scanner discovery is not enabled yet.",
+        meta_keys: &[],
+        meta_open: false,
+        notes: "Parser contract only; no production graph edge is emitted by this stage.",
+    },
+    NodeTypeSchema {
         node_type: NodeType::Component,
         summary: "A component inside a page (including the canvas root and dialogs).",
         id_prefixes: &["comp"],
@@ -582,6 +592,17 @@ const ACTOR_KEYS_COMPONENT: &[MetaKeySchema] = &[
 const NO_META: &[MetaKeySchema] = &[];
 
 const EDGE_TYPES: &[EdgeTypeSchema] = &[
+    EdgeTypeSchema {
+        edge_type: EdgeType::UiToTable,
+        summary: "An explicit report/dashboard reference to a model table.",
+        emitted: false,
+        endpoints: &[],
+        field_path: FieldPathUse::Sometimes,
+        field_path_meaning: "An explicit field or originalNode may be carried from the source JSON; the parser does not infer it.",
+        meta_keys: &[],
+        producers: &[],
+        absent_when: "The pure parser contract has not been connected to production scanner discovery or graph persistence yet.",
+    },
     EdgeTypeSchema {
         edge_type: EdgeType::Contains,
         summary: "Structural containment: page contains component, component contains component, model contains field.",
