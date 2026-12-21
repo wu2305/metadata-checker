@@ -408,3 +408,45 @@ fn counts_follow_the_database_after_deletion() {
     assert_eq!(neighbors.outgoing.len(), 1);
     assert_eq!(neighbors.incoming.len(), 0, "b -> c 的入边应已消失");
 }
+
+/// Missing edge endpoints must fail closed instead of silently dropping the relation.
+#[test]
+fn grafeo_add_edge_rejects_missing_endpoint() {
+    let mut store = GrafeoGraphStore::in_memory().expect("open store");
+    store
+        .upsert_node(node_of("known", NodeType::Page, None))
+        .expect("add source node");
+
+    let missing_source = Edge {
+        from: "missing-source".to_string(),
+        to: "known".to_string(),
+        edge_type: EdgeType::Reads,
+        field_path: None,
+        meta: None,
+        origin_file: None,
+    };
+    let err = store
+        .add_edge(missing_source)
+        .expect_err("missing source must not be silently ignored");
+    assert!(matches!(
+        err,
+        metadata_checker::graph_store::GraphStoreError::NotFound { .. }
+    ));
+
+    let missing_target = Edge {
+        from: "known".to_string(),
+        to: "missing-target".to_string(),
+        edge_type: EdgeType::Reads,
+        field_path: None,
+        meta: None,
+        origin_file: None,
+    };
+    let err = store
+        .add_edge(missing_target)
+        .expect_err("missing target must not be silently ignored");
+    assert!(matches!(
+        err,
+        metadata_checker::graph_store::GraphStoreError::NotFound { .. }
+    ));
+    assert_eq!(store.edge_count().expect("count edges"), 0);
+}
