@@ -73,6 +73,13 @@ pub enum PointerWriteFault {
     AfterTempSyncBeforeRename,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManifestWriteFault {
+    OwnershipLedgerDigest,
+    DiagnosticsDigest,
+    ManifestWrite,
+}
+
 /// Atomic active pointer for one logical .grafeo database.
 pub struct ActivePointer {
     path: PathBuf,
@@ -547,6 +554,19 @@ where
 pub fn grafeo_ownership_ledger_digest(
     ledgers: &std::collections::BTreeMap<String, crate::ownership::FileContributionLedger>,
 ) -> Result<String, GenerationError> {
+    grafeo_ownership_ledger_digest_with_fault(ledgers, None)
+}
+
+#[cfg(feature = "grafeo-store")]
+pub fn grafeo_ownership_ledger_digest_with_fault(
+    ledgers: &std::collections::BTreeMap<String, crate::ownership::FileContributionLedger>,
+    fault: Option<ManifestWriteFault>,
+) -> Result<String, GenerationError> {
+    if fault == Some(ManifestWriteFault::OwnershipLedgerDigest) {
+        return Err(GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_UNAVAILABLE: ownership ledger writer fault injected".to_string(),
+        ));
+    }
     stable_digest(ledgers)
 }
 
@@ -561,6 +581,26 @@ pub fn grafeo_diagnostics_digest(
     scanner_deleted_paths: &[String],
     ownership_conflicts: &[crate::ownership::OwnershipConflict],
 ) -> Result<String, GenerationError> {
+    grafeo_diagnostics_digest_with_fault(
+        scanner_entries,
+        scanner_deleted_paths,
+        ownership_conflicts,
+        None,
+    )
+}
+
+#[cfg(feature = "grafeo-store")]
+pub fn grafeo_diagnostics_digest_with_fault(
+    scanner_entries: &[(String, Vec<u8>)],
+    scanner_deleted_paths: &[String],
+    ownership_conflicts: &[crate::ownership::OwnershipConflict],
+    fault: Option<ManifestWriteFault>,
+) -> Result<String, GenerationError> {
+    if fault == Some(ManifestWriteFault::DiagnosticsDigest) {
+        return Err(GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_UNAVAILABLE: diagnostics writer fault injected".to_string(),
+        ));
+    }
     stable_digest(&(scanner_entries, scanner_deleted_paths, ownership_conflicts))
 }
 
@@ -570,6 +610,25 @@ pub fn write_existing_grafeo_manifest(
     ownership_ledger_digest: Option<String>,
     ownership_conflicts: &[crate::ownership::OwnershipConflict],
     identity: Option<(u64, u64)>,
+) -> Result<GrafeoCommitManifest, GenerationError> {
+    write_existing_grafeo_manifest_with_fault(
+        db_path,
+        commit,
+        ownership_ledger_digest,
+        ownership_conflicts,
+        identity,
+        None,
+    )
+}
+
+pub fn write_existing_grafeo_manifest_with_fault(
+    db_path: &Path,
+    commit: &IndexCommit,
+    ownership_ledger_digest: Option<String>,
+    ownership_conflicts: &[crate::ownership::OwnershipConflict],
+    identity: Option<(u64, u64)>,
+
+    fault: Option<ManifestWriteFault>,
 ) -> Result<GrafeoCommitManifest, GenerationError> {
     let previous = fs::read(manifest_path(db_path))
         .ok()
@@ -584,6 +643,12 @@ pub fn write_existing_grafeo_manifest(
                 .map_or(1, |manifest| manifest.commit_seq.saturating_add(1)),
         )
     });
+    if fault == Some(ManifestWriteFault::DiagnosticsDigest) {
+        return Err(GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_UNAVAILABLE: diagnostics writer fault injected".to_string(),
+        ));
+    }
+
     let diagnostics_digest = grafeo_diagnostics_digest(
         &commit.scanner_entries,
         &commit.scanner_deleted_paths,
@@ -597,6 +662,12 @@ pub fn write_existing_grafeo_manifest(
         ownership_ledger_digest,
         Some(diagnostics_digest),
     )?;
+    if fault == Some(ManifestWriteFault::ManifestWrite) {
+        return Err(GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_UNAVAILABLE: manifest writer fault injected".to_string(),
+        ));
+    }
+
     write_manifest_atomic(&manifest_path(db_path), &manifest)?;
     if !manifest_is_complete(&manifest) {
         return Err(GenerationError::InvalidPointer(
