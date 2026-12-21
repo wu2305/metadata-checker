@@ -701,21 +701,31 @@ impl GraphRuntime {
     /// `acquire_graph_db_lock` 的串行化口径一致（runtime 与 --build-graph
     /// 写者同样互斥）。
     #[cfg(feature = "grafeo-store")]
-    fn open_grafeo_graph_backend(path: &Path) -> Result<RuntimeGraphBackend> {
-        Ok(RuntimeGraphBackend::Grafeo(
-            crate::graph_grafeo::GrafeoGraphStore::open(
-                &crate::grafeo_generation::ActivePointer::for_database(path)
-                    .resolve_candidate()
-                    .map_err(|err| {
-                        anyhow::anyhow!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {err}")
+    fn open_grafeo_graph_backend(
+        path: &Path,
+        project_binding: Option<&ProjectBinding>,
+    ) -> Result<RuntimeGraphBackend> {
+        let active_path = crate::grafeo_generation::ActivePointer::for_database(path)
+            .resolve_candidate()
+            .map_err(|err| {
+                anyhow::anyhow!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {err}")
+            })?
+            .unwrap_or_else(|| path.to_path_buf());
+        let store = match project_binding {
+            Some(binding) => {
+                crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(&active_path, binding)
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "failed to open Grafeo graph with project ownership: {error}"
+                        )
                     })?
-                    .unwrap_or_else(|| path.to_path_buf()),
-            )
-            .map_err(|error| anyhow::anyhow!("打开 grafeo 图库失败：{error}"))?,
-        ))
+            }
+            None => crate::graph_grafeo::GrafeoGraphStore::open(&active_path)
+                .map_err(|error| anyhow::anyhow!("failed to open Grafeo graph: {error}"))?,
+        };
+        Ok(RuntimeGraphBackend::Grafeo(store))
     }
 
-    /// grafeo 后端未编入本构建时同样显式失败，而不是让 redb 去开 grafeo 文件报格式错。
     #[cfg(not(feature = "grafeo-store"))]
     fn open_grafeo_graph_backend(_path: &Path) -> Result<RuntimeGraphBackend> {
         anyhow::bail!("GRAPH_BACKEND_UNSUPPORTED: 本构建未启用 grafeo-store，无法打开 .grafeo 图库")
@@ -738,11 +748,7 @@ impl GraphRuntime {
         // ownership 语义（M59-2 未完成），与扫描入口同口径显式 bail——静默忽略
         // binding 会产生「看着像带项目绑定、实际没有」的 runtime。
         let graph = if crate::graph_store::is_grafeo_db_path(&path) {
-            anyhow::ensure!(
-                project_binding.is_none(),
-                "GRAPH_BACKEND_UNSUPPORTED: grafeo 后端尚未接线 ownership（M59-2 未完成）"
-            );
-            Self::open_grafeo_graph_backend(&path)?
+            Self::open_grafeo_graph_backend(&path, project_binding)?
         } else {
             RuntimeGraphBackend::Redb(match project_binding {
                 Some(binding) => GraphDB::open_readonly_with_ownership(&path, binding)
