@@ -1258,12 +1258,22 @@ impl GraphWriteStore for GrafeoGraphStore {
     }
 
     fn add_edge(&mut self, edge: Edge) -> GraphStoreResult<()> {
-        // 端点缺失静默忽略：扫描顺序会让引用先于定义出现，这不是错误
-        // （与 memory/redb 一致，也不在这里顺手建占位节点）。
-        let (Some(&src), Some(&dst)) = (self.node_ids.get(&edge.from), self.node_ids.get(&edge.to))
-        else {
-            return Ok(());
-        };
+        // 缺端点是提交协议错误，不能静默丢边。调用方必须先 upsert
+        // 两个端点；否则返回稳定 NotFound，让 scanner 失败并保留上一完整代。
+        let src =
+            self.node_ids
+                .get(&edge.from)
+                .copied()
+                .ok_or_else(|| GraphStoreError::NotFound {
+                    resource: format!("edge source node {}", edge.from),
+                })?;
+        let dst =
+            self.node_ids
+                .get(&edge.to)
+                .copied()
+                .ok_or_else(|| GraphStoreError::NotFound {
+                    resource: format!("edge target node {}", edge.to),
+                })?;
         // 按完整事实去重：关系相同但 field_path / meta / 来源不同的是不同事实。
         if self.seen_edges.contains(&edge_dedup_key(&edge)) {
             return Ok(());

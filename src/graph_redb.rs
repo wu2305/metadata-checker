@@ -2291,6 +2291,19 @@ impl GraphWriteStore for GraphDB {
     }
 
     fn add_edge(&mut self, edge: Edge) -> GraphStoreResult<()> {
+        // A missing endpoint is not a harmless scan-order condition: the edge
+        // would otherwise disappear from both the in-memory graph and redb.
+        // Fail the commit so the caller can preserve the previous generation.
+        if !self.node_indices.contains_key(&edge.from) {
+            return Err(GraphStoreError::NotFound {
+                resource: format!("edge source node {}", edge.from),
+            });
+        }
+        if !self.node_indices.contains_key(&edge.to) {
+            return Err(GraphStoreError::NotFound {
+                resource: format!("edge target node {}", edge.to),
+            });
+        }
         self.add_edge_record(edge);
         Ok(())
     }

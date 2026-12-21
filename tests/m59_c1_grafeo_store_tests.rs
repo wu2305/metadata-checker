@@ -408,3 +408,27 @@ fn counts_follow_the_database_after_deletion() {
     assert_eq!(neighbors.outgoing.len(), 1);
     assert_eq!(neighbors.incoming.len(), 0, "b -> c 的入边应已消失");
 }
+
+#[test]
+fn grafeo_add_edge_rejects_missing_endpoint() {
+    let mut store = GrafeoGraphStore::in_memory().expect("in-memory grafeo");
+    store
+        .upsert_node(node_of("source", NodeType::Component, None))
+        .expect("source node");
+    let error = store
+        .add_edge(Edge {
+            from: "source".to_string(),
+            to: "missing".to_string(),
+            edge_type: EdgeType::Reads,
+            field_path: None,
+            meta: None,
+            origin_file: None,
+        })
+        .expect_err("missing endpoint must fail closed");
+    assert!(matches!(
+        error,
+        metadata_checker::graph_store::GraphStoreError::NotFound { resource }
+            if resource.contains("edge target node missing")
+    ));
+    assert_eq!(store.edge_count().expect("edge count"), 0);
+}

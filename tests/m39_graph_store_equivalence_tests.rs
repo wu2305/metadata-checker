@@ -5,7 +5,7 @@ mod memory_graph_store;
 
 use memory_graph_store::MemoryGraphStore;
 use metadata_checker::graph::{Edge, EdgeType, GraphDB, Node, NodeType};
-use metadata_checker::graph_store::{GraphReadStore, GraphWriteStore};
+use metadata_checker::graph_store::{GraphReadStore, GraphStoreError, GraphWriteStore};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -427,5 +427,38 @@ fn test_m39_query_page_logic_equivalence_between_memory_graph_and_graphdb() {
             .len()
     );
 
+    cleanup_graphdb_path(&db_path);
+}
+
+#[test]
+fn redb_add_edge_rejects_missing_endpoint() {
+    let db_path = std::env::temp_dir().join(format!(
+        "m39-missing-edge-{}-{}.graphdb",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let mut graph = GraphDB::open(&db_path).expect("open graphdb");
+    let error = GraphWriteStore::add_edge(
+        &mut graph,
+        Edge {
+            from: "missing-source".to_string(),
+            to: "missing-target".to_string(),
+            edge_type: EdgeType::Reads,
+            field_path: None,
+            meta: None,
+            origin_file: None,
+        },
+    )
+    .expect_err("missing endpoint must fail closed");
+    assert!(matches!(
+        error,
+        GraphStoreError::NotFound { resource }
+            if resource.contains("edge source node missing-source")
+    ));
+    assert_eq!(graph.edge_count().expect("edge count"), 0);
+    drop(graph);
     cleanup_graphdb_path(&db_path);
 }
