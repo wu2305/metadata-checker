@@ -16,8 +16,8 @@ use metadata_checker::graph_store::{GraphReadStore, GraphStoreError, GraphWriteS
 use metadata_checker::graph_write_guard::SchemaGuard;
 use metadata_checker::memory_graph_store::MemoryGraphStore;
 use metadata_checker::scanner::{
-    process_spg_file_from_value, process_spg_file_with_schema, process_tbl_file_from_string,
-    process_tbl_file_with_schema, PageIdentityMode,
+    PageIdentityMode, process_spg_file_from_value, process_spg_file_with_schema,
+    process_tbl_file_from_string, process_tbl_file_with_schema,
 };
 use std::path::{Path, PathBuf};
 

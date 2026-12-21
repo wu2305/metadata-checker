@@ -4,7 +4,7 @@ mod bench_config;
 mod runtime_request;
 
 use bench_config::real_project_criterion_config;
-use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
+use criterion::{BatchSize, Criterion, black_box, criterion_group, criterion_main};
 use metadata_checker::ownership::ProjectBinding;
 use metadata_checker::remote_metadata::{MetadataContentType, RemoteFileContent};
 use metadata_checker::runtime::GraphRuntime;
@@ -13,7 +13,7 @@ use metadata_checker::session::remote_provider::{
     InMemoryRemoteSessionProvider, RemoteMetafileEntry, RemoteProjectInfo,
 };
 use metadata_checker::session::{
-    refresh_session_from_remote, SessionManager, SessionRefreshOptions, SessionSyncMode,
+    SessionManager, SessionRefreshOptions, SessionSyncMode, refresh_session_from_remote,
 };
 use metadata_checker::tool_contract::ToolCommand;
 use runtime_request::runtime_query_request;

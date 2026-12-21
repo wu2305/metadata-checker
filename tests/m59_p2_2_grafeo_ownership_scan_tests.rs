@@ -22,8 +22,8 @@ use metadata_checker::graph_grafeo::GrafeoGraphStore;
 use metadata_checker::graph_redb::GraphDB;
 use metadata_checker::graph_store::{GraphReadStore, GraphWriteStore, OwnershipStore};
 use metadata_checker::ownership::{FileContributionLedger, ProjectBinding};
-use metadata_checker::scanner::indexer::{IndexScanStore, ProjectIndexer};
 use metadata_checker::scanner::IndexReportWithDiagnostics;
+use metadata_checker::scanner::indexer::{IndexScanStore, ProjectIndexer};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

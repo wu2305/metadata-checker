@@ -436,7 +436,7 @@ fn gql_error_display_leads_with_stable_code() {
 /// 不硬编码语料规模。
 #[cfg(feature = "cli-local")]
 mod cli {
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 

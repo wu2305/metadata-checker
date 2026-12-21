@@ -755,9 +755,11 @@ fn grafeo_missing_page_scan_fails_closed_without_candidate_checkpoint() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("dir");
     let db = dir.join("graph.grafeo");
-    let error =
-        metadata_checker::scanner::indexer::ProjectIndexer::scan_with_diagnostics(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test_project"), &db)
-            .expect_err("Grafeo unavailable");
+    let error = metadata_checker::scanner::indexer::ProjectIndexer::scan_with_diagnostics(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test_project"),
+        &db,
+    )
+    .expect_err("Grafeo unavailable");
     assert!(format!("{error}").contains("GRAPH_COMMIT_UNAVAILABLE"));
     let _ = std::fs::remove_dir_all(dir);
 }

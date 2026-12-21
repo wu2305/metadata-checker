@@ -2,7 +2,7 @@
 //! 本 slice 检查 source path 与 JSON path；不读取 origin_file，故不构成 ownership 证据。
 #![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use metadata_checker::graph_redb::GraphDB;
 use metadata_checker::graph_store::{GraphReadStore, IndexStateStore};
 use metadata_checker::scanner::indexer::{IndexScanStore, ProjectIndexer};
