@@ -312,13 +312,15 @@ struct PersistFaultInjector {
 
 impl PersistFaultInjector {
     fn before(&mut self, kind: PersistWriteKind) -> GraphStoreResult<()> {
-        let count = self.counts.entry(kind).or_insert(0);
-        *count += 1;
-        if self.fault == Some(PersistWriteFault { kind, nth: *count }) {
+        let count = {
+            let count = self.counts.entry(kind).or_insert(0);
+            *count += 1;
+            *count
+        };
+        if self.fault == Some(PersistWriteFault { kind, nth: count }) {
             return Err(GraphStoreError::WriteFailed {
                 reason: format!(
-                    "GRAPH_COMMIT_UNAVAILABLE: injected Grafeo persist fault kind={kind:?} nth={}",
-                    *count
+                    "GRAPH_COMMIT_UNAVAILABLE: injected Grafeo persist fault kind={kind:?} nth={count}",
                 ),
             });
         }
