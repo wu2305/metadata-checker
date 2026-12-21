@@ -571,9 +571,10 @@ pub fn grafeo_ownership_ledger_digest_with_fault(
 }
 
 #[cfg(feature = "grafeo-store")]
-/// Write a manifest for the Grafeo database produced by the real scanner path.
-/// This is deliberately a sidecar-only bridge: it does not claim the active pointer
-/// is atomic until candidate install is wired. Missing ledger/diagnostics still fail.
+/// Write the manifest sidecar for a Grafeo candidate produced by the scanner path.
+/// This helper only writes and validates the candidate manifest; the caller must
+/// activate the active pointer after complete candidate persistence. Missing
+/// ledger/diagnostics still fail closed.
 /// Hash the complete persisted diagnostics state for one generation.
 #[cfg(feature = "grafeo-store")]
 pub fn grafeo_diagnostics_digest(
