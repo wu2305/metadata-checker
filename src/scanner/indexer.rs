@@ -849,18 +849,96 @@ pub trait IndexScanStore:
 /// `self -> (graph, ledger)` 的二次拆分（ownership 重建要在**同一个**句柄
 /// 上先清图再回写账本）。枚举把「同一个句柄」这件事留在类型里，两次借用
 /// 各自分给不同的 trait 对象。
+#[cfg(feature = "grafeo-store")]
+fn copy_grafeo_database(source: &Path, destination: &Path) -> Result<()> {
+    if source.is_dir() {
+        std::fs::create_dir_all(destination)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            copy_grafeo_database(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+    } else if source.is_file() {
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(source, destination)?;
+    }
+    Ok(())
+}
+
 enum ScanBackend {
     Redb(GraphDB),
     #[cfg(feature = "grafeo-store")]
     Grafeo(crate::graph_grafeo::GrafeoGraphStore),
+    #[cfg(feature = "grafeo-store")]
+    GrafeoCandidate {
+        store: crate::graph_grafeo::GrafeoGraphStore,
+        pointer: crate::grafeo_generation::ActivePointer,
+        candidate_file: String,
+    },
 }
 
 impl ScanBackend {
+    #[cfg(feature = "grafeo-store")]
+    fn open_grafeo_candidate(
+        db_path: &Path,
+        project_binding: Option<&ProjectBinding>,
+        ownership_enabled: bool,
+    ) -> Result<Self> {
+        let pointer = crate::grafeo_generation::ActivePointer::for_database(db_path);
+        let source = pointer
+            .resolve_candidate()
+            .map_err(|err| anyhow!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {err}"))?
+            .or_else(|| db_path.is_dir().then(|| db_path.to_path_buf()));
+        let name = db_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("graph.grafeo");
+        let nonce = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let candidate_file = format!("{name}.candidate-{}-{nonce}", std::process::id());
+        let parent = pointer.path().parent().unwrap_or_else(|| Path::new("."));
+        let candidate_path = parent.join(&candidate_file);
+        if candidate_path.exists() {
+            return Err(anyhow!(
+                "GRAPH_COMMIT_UNAVAILABLE: Grafeo candidate path already exists"
+            ));
+        }
+        if let Some(source) = source {
+            copy_grafeo_database(&source, &candidate_path)?;
+        }
+        let store = match (project_binding, ownership_enabled) {
+            (Some(binding), true) => {
+                crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(&candidate_path, binding)
+                    .map_err(|err| {
+                        anyhow!("GRAPH_COMMIT_UNAVAILABLE: open candidate failed: {err}")
+                    })?
+            }
+            (Some(_), false) => anyhow::bail!(
+                "GRAPH_BACKEND_UNSUPPORTED: grafeo does not support bound scans without ownership"
+            ),
+            (None, false) => crate::graph_grafeo::GrafeoGraphStore::open(&candidate_path)
+                .map_err(|err| anyhow!("GRAPH_COMMIT_UNAVAILABLE: open candidate failed: {err}"))?,
+            (None, true) => anyhow::bail!(
+                "GRAPH_PROJECT_BINDING_REQUIRED: ownership scanning requires a project binding"
+            ),
+        };
+        Ok(Self::GrafeoCandidate {
+            store,
+            pointer,
+            candidate_file,
+        })
+    }
+
     fn store(&mut self) -> &mut dyn IndexScanStore {
         match self {
             Self::Redb(graph) => graph,
             #[cfg(feature = "grafeo-store")]
             Self::Grafeo(store) => store,
+            #[cfg(feature = "grafeo-store")]
+            Self::GrafeoCandidate { store, .. } => store,
         }
     }
 
@@ -876,12 +954,17 @@ impl ScanBackend {
             Self::Grafeo(_) => Err(anyhow!(
                 "GRAPH_COMMIT_UNAVAILABLE: Grafeo scanner requires candidate staging; direct active persist disabled"
             )),
+            #[cfg(feature = "grafeo-store")]
+            Self::GrafeoCandidate { store, .. } => ProjectIndexer::persist_index(store, commit),
         }
     }
 
-    /// Bridge the real scanner commit to the generation manifest writer.
-    /// This fails closed if the ownership ledger is unavailable. It does not
-    /// yet install a staged candidate or switch the active pointer.
+    #[cfg(feature = "grafeo-store")]
+    fn requires_generation_manifest(&self) -> bool {
+        !matches!(self, Self::Redb(_))
+    }
+
+    /// Complete the candidate side-state manifest and atomically switch active generation.
     #[cfg(feature = "grafeo-store")]
     fn write_generation_manifest(
         &mut self,
@@ -907,6 +990,49 @@ impl ScanBackend {
                     ownership_conflicts,
                 )
                 .map_err(|err| anyhow!("{err}"))?;
+                Ok(())
+            }
+            Self::GrafeoCandidate {
+                store,
+                pointer,
+                candidate_file,
+            } => {
+                if commit.checkpoint.is_none() {
+                    return Err(anyhow!(
+                        "GRAPH_COMMIT_UNAVAILABLE: Grafeo candidate checkpoint is missing"
+                    ));
+                }
+                let db_path = store.database_path().ok_or_else(|| {
+                    anyhow!("GRAPH_COMMIT_UNAVAILABLE: candidate database path is not available")
+                })?;
+                let ledgers = store.ownership_ledgers().ok_or_else(|| {
+                    anyhow!("GRAPH_COMMIT_UNAVAILABLE: candidate ownership ledger is not enabled")
+                })?;
+                let ledger_digest =
+                    crate::grafeo_generation::grafeo_ownership_ledger_digest(ledgers)
+                        .map_err(|err| anyhow!("{err}"))?;
+                let manifest = crate::grafeo_generation::write_existing_grafeo_manifest(
+                    db_path,
+                    commit,
+                    Some(ledger_digest),
+                    ownership_conflicts,
+                )
+                .map_err(|err| anyhow!("{err}"))?;
+                let manifest_digest = crate::grafeo_generation::stable_digest(&manifest)
+                    .map_err(|err| anyhow!("{err}"))?;
+                let next = crate::grafeo_generation::ActiveGeneration::new(
+                    manifest.generation,
+                    manifest.commit_seq,
+                    candidate_file.clone(),
+                    manifest_digest,
+                );
+                pointer.activate(&next).map_err(|err| {
+                    anyhow!(
+                        "activate candidate={} pointer={}: {err}",
+                        db_path.display(),
+                        pointer.path().display()
+                    )
+                })?;
                 Ok(())
             }
         }
@@ -1399,25 +1525,12 @@ impl ProjectIndexer {
                 // `open_with_ownership` 会校验绑定，走未绑定 `open` 会被自己的
                 // 拒载闸挡下。这条组合在 grafeo 上显式拒绝：允许它会写出一个
                 // 「4 个 marker 齐备却不带账本」的库，打开方式与库语义直接错配。
-                let store = match (project_binding, ownership_enabled) {
-                    (Some(binding), true) => {
-                        crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(db_path, binding)
-                            .map_err(|err| anyhow!("打开 grafeo ownership 图库失败：{err}"))?
-                    }
-                    (Some(_binding), false) => anyhow::bail!(
-                        "GRAPH_BACKEND_UNSUPPORTED: grafeo 不支持仅绑定不启用账本的扫描入口"
-                    ),
-                    (None, false) => crate::graph_grafeo::GrafeoGraphStore::open(db_path)
-                        .map_err(|err| anyhow!("打开 grafeo 图库失败：{err}"))?,
-                    // 与 redb 侧同一道拦：ownership 语义必须有绑定，否则账本
-                    // 无从校验「这是谁的项目」，静默降级成普通扫描会写出一个
-                    // 看着像项目的库。
-                    (None, true) => anyhow::bail!(
-                        "GRAPH_PROJECT_BINDING_REQUIRED: ownership scanning requires a project binding"
-                    ),
-                };
                 return Self::scan_store_body(
-                    ScanBackend::Grafeo(store),
+                    ScanBackend::open_grafeo_candidate(
+                        db_path,
+                        project_binding,
+                        ownership_enabled,
+                    )?,
                     project_dir,
                     ownership_enabled,
                 );
@@ -1679,7 +1792,7 @@ impl ProjectIndexer {
             };
             let mut report = backend.persist_commit(commit.clone())?;
             #[cfg(feature = "grafeo-store")]
-            if ownership_enabled {
+            if backend.requires_generation_manifest() {
                 backend.write_generation_manifest(&commit, &ownership_conflicts)?;
             }
             // M58.3 复核返修：per-file 诊断计数已随 commit 同事务落库
@@ -2169,5 +2282,50 @@ mod tests {
         assert!(message.contains("candidate staging"));
         drop(backend);
         let _ = std::fs::remove_dir_all(&path);
+    }
+    #[cfg(feature = "grafeo-store")]
+    #[test]
+    fn grafeo_candidate_commit_switches_only_after_complete_manifest() {
+        let root = std::env::temp_dir().join(format!(
+            "metadata-checker-candidate-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&root).expect("create root");
+        let db_path = root.join("index.grafeo");
+        let binding = ProjectBinding::new("candidate-commit-test").expect("binding");
+        let mut backend = ScanBackend::open_grafeo_candidate(&db_path, Some(&binding), true)
+            .expect("open candidate");
+        let commit = IndexCommit {
+            file_states: HashMap::new(),
+            dirty_nodes: Vec::new(),
+            deleted_nodes: Vec::new(),
+            checkpoint: Some(crate::diff_refresh::DiffRefreshCheckpoint {
+                active: crate::diff_refresh::SourceCursor::new(1, Vec::new()),
+                deleted: crate::diff_refresh::SourceCursor::new(1, Vec::new()),
+            }),
+            delta: None,
+            scanner_entries: Vec::new(),
+            scanner_deleted_paths: Vec::new(),
+        };
+        backend
+            .persist_commit(commit.clone())
+            .expect("persist candidate");
+        backend
+            .write_generation_manifest(&commit, &[])
+            .expect("activate complete candidate");
+
+        let pointer = crate::grafeo_generation::ActivePointer::for_database(&db_path);
+        let selected = pointer
+            .resolve_candidate()
+            .expect("resolve pointer")
+            .expect("active candidate");
+        assert!(selected.is_dir());
+        assert_eq!(pointer.read().expect("read pointer").unwrap().generation, 1);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

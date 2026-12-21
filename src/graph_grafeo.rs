@@ -373,6 +373,7 @@ impl GrafeoGraphStore {
             }
         })?;
         let mut store = Self::attach(db);
+        store.db_path = Some(path.to_path_buf());
         store.rebuild_lookups()?;
         Ok(store)
     }
@@ -384,6 +385,7 @@ impl GrafeoGraphStore {
             reason: err.to_string(),
         })?;
         let mut store = Self::attach(db);
+        store.db_path = Some(path.to_path_buf());
         store.rebuild_lookups()?;
         Ok(store)
     }

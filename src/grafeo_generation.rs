@@ -134,7 +134,7 @@ impl ActivePointer {
         }
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         let candidate = parent.join(&pointer.candidate_file);
-        if !candidate.is_file() {
+        if !candidate.is_file() && !candidate.is_dir() {
             return Err(GenerationError::InvalidPointer(
                 "GRAPH_COMMIT_UNAVAILABLE: active generation candidate is missing".to_string(),
             ));
@@ -271,7 +271,7 @@ fn stable_digest_bytes(bytes: &[u8]) -> String {
 }
 
 #[cfg(feature = "grafeo-store")]
-fn stable_digest<T: Serialize>(value: &T) -> Result<String, GenerationError> {
+pub(crate) fn stable_digest<T: Serialize>(value: &T) -> Result<String, GenerationError> {
     let bytes = serde_json::to_vec(value).map_err(|err| {
         GenerationError::InvalidPointer(format!(
             "GRAPH_COMMIT_UNAVAILABLE: manifest serialization failed: {err}"
@@ -327,6 +327,41 @@ fn manifest_is_complete(manifest: &GrafeoCommitManifest) -> bool {
 }
 
 #[cfg(feature = "grafeo-store")]
+#[cfg(feature = "grafeo-store")]
+fn stable_digest_path(path: &Path) -> Result<String, GenerationError> {
+    if path.is_file() {
+        return Ok(stable_digest_bytes(&fs::read(path)?));
+    }
+    let mut files = Vec::<(String, Vec<u8>)>::new();
+    fn collect(root: &Path, current: &Path, files: &mut Vec<(String, Vec<u8>)>) -> io::Result<()> {
+        let mut entries = fs::read_dir(current)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let child = entry.path();
+            if child.is_dir() {
+                collect(root, &child, files)?;
+            } else if child.is_file() {
+                let relative = child
+                    .strip_prefix(root)
+                    .unwrap_or(&child)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((relative, fs::read(child)?));
+            }
+        }
+        Ok(())
+    }
+    collect(path, path, &mut files)?;
+    let mut payload = Vec::new();
+    for (relative, bytes) in files {
+        payload.extend_from_slice(relative.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        payload.extend_from_slice(&bytes);
+    }
+    Ok(stable_digest_bytes(&payload))
+}
+
 fn commit_manifest(
     candidate: &Path,
     generation: u64,
@@ -348,7 +383,7 @@ fn commit_manifest(
         schema_version: 1,
         generation,
         commit_seq,
-        graph_digest: stable_digest_bytes(&fs::read(candidate)?),
+        graph_digest: stable_digest_path(candidate)?,
         scanner_entries_digest: stable_digest(&scanner_payload)?,
         file_states_digest: stable_digest(&states)?,
         checkpoint_digest: stable_digest(&commit.checkpoint)?,
