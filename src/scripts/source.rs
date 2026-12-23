@@ -53,6 +53,8 @@ pub struct ScriptFacts {
     pub bindings: BTreeMap<String, PageBinding>,
     /// 前端：`CustomJS` 不全是对象字面量，可能还有别的键。
     pub open_bindings: bool,
+    /// 前端：文件在 `CustomJS` 之外直接导出的 `CustomActions`，对加载它的每个页面兜底。
+    pub fallback: Option<PageBinding>,
 }
 
 /// 数据流的脚本节点按名称调用的函数：前两个取数（先找第一个），后两个描述结果的结构。
@@ -224,9 +226,16 @@ fn named_variables<'b, 'a>(
 
 fn read_bindings(program: &Program<'_>, facts: &mut ScriptFacts) {
     let constants = Constants::collect(program);
+    if facts.exports.contains("CustomActions") {
+        let actions = constants.named("CustomActions", 0);
+        facts.fallback = Some(PageBinding {
+            open: actions.open,
+            functions: actions.entries.into_keys().collect(),
+        });
+    }
     if !constants.objects.contains_key("CustomJS") {
-        // 没有这个常量：可能由别的文件转发，也可能写法没见过，不能当作「没有绑定」
-        facts.open_bindings = true;
+        // 导出了却没有这个常量：由别的文件转发，或写法没见过，不能当作「没有绑定」
+        facts.open_bindings = facts.open_exports || facts.exports.contains("CustomJS");
         return;
     }
     let map = constants.named("CustomJS", 0);

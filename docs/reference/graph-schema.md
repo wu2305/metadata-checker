@@ -179,7 +179,7 @@ A script file: a backend Nashorn script (<name>.action.ts) or a project's fronte
 - meta keys:
   - `kind` (string, always present): backend (<name>.action.ts, Nashorn) or frontend (custom.ts).
   - `content_hash` (string, always present): Hash of the script text (xxh64, hex). A later analysis pins itself to this value; it changes whenever the script text changes.
-  - `entry_names` (array): Sorted names that can be called from outside. Backend: the exported names, and the functions a dataflow calls by name (onProcessData, ...). Frontend: every function in a CustomActions map. Names only, no code.
+  - `entry_names` (array): Sorted names that can be called from outside. Backend: the exported names, and the functions a dataflow calls by name (onProcessData, ...). Frontend: every function in a CustomActions map, inside CustomJS or exported directly. Names only, no code.
   - `bindings` (object): Frontend only: the file's CustomJS map as { key: [names in its CustomActions] }, keys as written. A key is an absolute path, a bare file name (every page with that name), a file extension such as spg, or *. An empty list means the entry only has other hooks. Whether a binding takes effect also depends on where the file is; follow ExecutesScript for that.
   - `imports` (array): Backend only: every import specifier as written, in source order. svr-api/... is a platform module; the others are project scripts (see LinksScript).
   - `parse_error` (string): Set when the script has a syntax error; entry_names, bindings and imports are then unknown and absent.
@@ -593,9 +593,9 @@ A page's script action runs a function that a custom.ts binds to the page.
 - endpoints: Action -> Script
 - field_path: always set (Name of the function.)
 - meta keys:
-  - `page_key` (string): The key in the script's CustomJS map that applies to the page: its absolute path, its file name, its extension or *.
+  - `page_key` (string): The key in the script's CustomJS map that applies to the page: its absolute path, its file name, its extension or *. CustomActions when the file exports the function directly, outside that map.
 - produced by:
-  - `scanner/script.rs::process_script_links`: An action of type script. Looks in the custom.ts of the page's own app and in public/hooks/custom.ts. A key for the page itself (path, else file name) wins over its extension, which wins over *; for equal keys the app's file wins.
+  - `scanner/script.rs::process_script_links`: An action of type script. Looks in the custom.ts of the page's own app and in public/hooks/custom.ts. A key for the page itself (path, else file name) wins over its extension, which wins over *, which wins over a CustomActions exported outside the CustomJS map; for equal keys the app's file wins.
 - when absent: A function that neither file binds to the page, or a file whose bindings cannot be read, gives no edge; it is a SCANNER_UNRESOLVED_REFERENCE occurrence in scanner_entry:<page path>. A page embedded in a page of another app runs with that app's custom.ts instead; the edge describes the page opened on its own. The platform's own sysdata scripts are not scanned.
 
 ### LinksScript

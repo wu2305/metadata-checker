@@ -55,7 +55,8 @@ pub struct IndexPlan {
 /// - 7：`.spg` 页面的引用按写法识别，不再局限于固定的属性表；页面参数按名称建节点；
 ///   裸字段名、组件名不再被当成模型。
 /// - 8：绑定项目的扫描读取脚本文件，动作、数据流、脚本导入连到它们调用的脚本。
-const SCANNER_SEMANTICS_VERSION: u32 = 8;
+/// - 9：`custom.ts` 在 `CustomJS` 之外直接导出的 `CustomActions` 也绑定页面函数。
+const SCANNER_SEMANTICS_VERSION: u32 = 9;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
