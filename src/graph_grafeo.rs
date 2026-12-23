@@ -501,24 +501,18 @@ impl GrafeoGraphStore {
     /// 用给定的完整账本替换当前句柄的账本（真正的落盘发生在下一次
     /// `persist_index`）。
     ///
-    /// 先校验再替换：快照校验（版本、绑定、key 与 `origin_file` 一致）放在这里，
-    /// 非法输入不能进入内存状态——否则调用方会看到「替换成功」，直到下次提交
-    /// 才炸，且届时报错与真正的输入错误已经隔了一层。
+    /// 先确认项目绑定并校验 key 与 `origin_file`，再替换内存状态。
+    /// 持久化快照的版本和项目归属仍在加载时验证。
     pub fn replace_ownership_ledgers(
         &mut self,
         ledgers: BTreeMap<String, FileContributionLedger>,
     ) -> GraphStoreResult<()> {
-        let binding = self.require_ownership_binding()?;
-        let snapshot = OwnershipLedgerSnapshot {
-            schema_version: OWNERSHIP_LEDGER_VERSION,
-            project_binding: binding.as_str().to_string(),
-            files: ledgers.clone(),
-        };
-        snapshot
-            .validate(binding)
-            .map_err(|err| GraphStoreError::InvalidArgument {
+        self.require_ownership_binding()?;
+        OwnershipLedgerSnapshot::validate_files(&ledgers).map_err(|err| {
+            GraphStoreError::InvalidArgument {
                 message: format!("来源账本校验失败：{err:#}"),
-            })?;
+            }
+        })?;
         self.ownership_ledgers = ledgers;
         self.ownership_dirty = true;
         Ok(())
@@ -846,18 +840,12 @@ impl GrafeoGraphStore {
         }
         let binding = self.require_ownership_binding()?.clone();
 
-        // 提交前再校验一次快照：内存状态可能在 replace 之后被别处改过，
-        // 而 marker 一旦写下去就是对外承诺。
-        let snapshot = OwnershipLedgerSnapshot {
-            schema_version: OWNERSHIP_LEDGER_VERSION,
-            project_binding: binding.as_str().to_string(),
-            files: self.ownership_ledgers.clone(),
-        };
-        snapshot
-            .validate(&binding)
-            .map_err(|err| GraphStoreError::WriteFailed {
+        // 提交前重新校验内存账本；不改变后续 marker 的写入顺序。
+        OwnershipLedgerSnapshot::validate_files(&self.ownership_ledgers).map_err(|err| {
+            GraphStoreError::WriteFailed {
                 reason: format!("提交前来源账本校验失败：{err:#}"),
-            })?;
+            }
+        })?;
 
         // 1) 新增/更新的账本记录先落盘。
         //    按 key 逐个写而不是整表 `clone()` 一份再遍历：账本可能有成千上万条，
