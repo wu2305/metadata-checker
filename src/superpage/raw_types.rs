@@ -87,6 +87,10 @@ pub struct RawAction {
     pub panel: Option<String>,
     #[serde(default)]
     pub dialog: Option<String>,
+    #[serde(default)]
+    pub url: Option<serde_json::Value>,
+    #[serde(rename = "scriptFunction", default)]
+    pub script_function: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]

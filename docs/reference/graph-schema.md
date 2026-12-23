@@ -179,10 +179,11 @@ A script file: a backend Nashorn script (<name>.action.ts) or a project's fronte
 - meta keys:
   - `kind` (string, always present): backend (<name>.action.ts, Nashorn) or frontend (custom.ts).
   - `content_hash` (string, always present): Hash of the script text (xxh64, hex). A later analysis pins itself to this value; it changes whenever the script text changes.
-  - `entry_names` (array): Frontend only: sorted names of the functions the file exposes to pages (the keys of every CustomActions map in it). Names only, no code.
-  - `bindings` (object): Frontend only: the page bindings declared in the file, as { page key: [function names] }. The page key is a bare file name or an absolute path exactly as written in the file's CustomJS map.
-  - `imports` (array): Backend only: the import specifiers that are project paths, as written, in source order.
-- notes: Registered ahead of the scan: today no Script node and no ExecutesScript / LinksScript edge is written, so their absence says nothing about the project. Once ingestion lands the scan will list scripts and link them, but it will not read what a script does; a script with no further edges is then still not known to be free of side effects.
+  - `entry_names` (array): Sorted names that can be called from outside. Backend: the exported names, and the functions a dataflow calls by name (onProcessData, ...). Frontend: every function in a CustomActions map. Names only, no code.
+  - `bindings` (object): Frontend only: the file's CustomJS map as { key: [names in its CustomActions] }, keys as written. A key is an absolute path, a bare file name (every page with that name), a file extension such as spg, or *. An empty list means the entry only has other hooks. Whether a binding takes effect also depends on where the file is; follow ExecutesScript for that.
+  - `imports` (array): Backend only: every import specifier as written, in source order. svr-api/... is a platform module; the others are project scripts (see LinksScript).
+  - `parse_error` (string): Set when the script has a syntax error; entry_names, bindings and imports are then unknown and absent.
+- notes: Written only for a graph bound to a project (--project-ref). The scan lists scripts and who calls them, but does not read what a script does; a script with no further edges is not known to be free of side effects.
 
 ## Edge types
 
@@ -587,15 +588,28 @@ Declared in the enum, never written by the scanner. Dataflow internals live in t
 
 ### ExecutesScript
 
-Declared in the enum, not yet written by the scanner. It will link a page script action to the frontend custom.ts bound to its page.
+A page's script action runs a function that a custom.ts binds to the page.
 
-- emitted by the scanner: no
+- endpoints: Action -> Script
+- field_path: always set (Name of the function.)
+- meta keys:
+  - `page_key` (string): The key in the script's CustomJS map that applies to the page: its absolute path, its file name, its extension or *.
+- produced by:
+  - `scanner/script.rs::process_script_links`: An action of type script. Looks in the custom.ts of the page's own app and in public/hooks/custom.ts. A key for the page itself (path, else file name) wins over its extension, which wins over *; for equal keys the app's file wins.
+- when absent: A function that neither file binds to the page, or a file whose bindings cannot be read, gives no edge; it is a SCANNER_UNRESOLVED_REFERENCE occurrence in scanner_entry:<page path>. A page embedded in a page of another app runs with that app's custom.ts instead; the edge describes the page opened on its own. The platform's own sysdata scripts are not scanned.
 
 ### LinksScript
 
-Declared in the enum, not yet written by the scanner. It will link a table dataflow Script node, a page webAPI action or a script import to a backend script.
+A webAPI action, a dataflow Script node or a script import points at a backend script.
 
-- emitted by the scanner: no
+- endpoints: Action -> Script; Model -> Script; Script -> Script
+- field_path: set on some edges (Name of the function that runs: the url's method parameter or execute for webAPI; onProcessScriptNode or onProcessData for a dataflow. Absent for an import, and when the name is only known at run time.)
+- meta keys:
+  - `call` (string): webAPI, dataflow or import.
+  - `node_id` (string): For a dataflow: id of the Script node in it.
+- produced by:
+  - `scanner/script.rs::process_script_links`: webAPI: the url's path is a script of this project. Dataflow: data/script/<scriptName>.action.ts, unless the node holds its script inline. Import: resolved from the importing script's folder.
+- when absent: A url that names a host, is computed at run time or points outside the project gives no edge, nor does a script without source; each is a SCANNER_UNRESOLVED_REFERENCE occurrence in scanner_entry:<file path>. An edge can also come with such an occurrence, when the script exists but does not export the function. Calls made inside script code (fetch, require) are not read.
 
 ## Interpretation rules
 
@@ -623,6 +637,8 @@ Declared in the enum, not yet written by the scanner. It will link a table dataf
   `MATCH (a:Node)-[r:FieldWrite]->(f:Node) WHERE r.meta CONTAINS '"operation":"ActionWrites"' RETURN a.id, f.id`
 - Which page does each link action open:
   `MATCH (a:Node)-[r:ActionNavigates]->(p:Node) RETURN a.id, p.id`
+- Which script function does each page action call:
+  `MATCH (a:Node)-[r:LinksScript|ExecutesScript]->(s:Node) WHERE a.node_type = 'Action' RETURN a.id, s.path, r.field_path`
 - Which tables does each dataflow read from:
   `MATCH (m:Node)-[r:DataflowInput]->(t:Node) RETURN m.id, t.id, r.field_path`
 - Which dashboards and reports use a table (replace the id):

@@ -11,6 +11,7 @@ use std::path::Path;
 /// - .tbl：解析 App 类型（可写）和 DataFlow 类型（只读加工流程）
 /// - .dash / .rpt：看板与报表的组件、表达式及其用到的表和字段
 /// - .tpg / .mpg：PC 门户与移动门户列出的页面
+/// - .action.ts / custom.ts：后端与前端脚本，以及哪些动作、数据流、脚本调用它们（只在绑定项目时扫描）
 ///
 /// 支持增量更新：对比文件 mtime/size/hash，只重新处理变更文件。
 /// Scan a project directory and build/update the graph database.
@@ -95,11 +96,15 @@ pub struct IndexReportWithDiagnostics {
 
 #[cfg(feature = "cli-local")]
 pub mod indexer;
+#[cfg(feature = "cli-local")]
+mod script;
 mod spg;
 mod tbl;
 mod ui;
 mod utils;
 
+#[cfg(feature = "cli-local")]
+pub use script::{process_script_file, process_script_links};
 pub use spg::{
     PageIdentityMode, ScanOccurrence, process_spg_file_from_value,
     process_spg_file_from_value_with_identity, process_spg_file_in_catalog,

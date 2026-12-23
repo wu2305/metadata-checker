@@ -6,7 +6,8 @@ use std::time::SystemTime;
 use twox_hash::XxHash64;
 
 use super::{
-    PageCatalog, process_spg_file_in_catalog, process_tbl_file_from_string, process_ui_document,
+    PageCatalog, process_script_file, process_script_links, process_spg_file_in_catalog,
+    process_tbl_file_from_string, process_ui_document,
 };
 use crate::graph::{EdgeType, FileState, GraphDB, Node, NodeType};
 use crate::graph_store::{
@@ -18,6 +19,7 @@ use crate::ownership::{
     ContributionKind, EdgeContribution, EntityContribution, FileContributionLedger, ProjectBinding,
 };
 use crate::parsed_content::ParsedContent;
+use crate::scripts::{ScriptFile, ScriptKind, ScriptLinks, ScriptProject};
 use crate::source_id::{ProjectRef, SourceId};
 use crate::storage_provider::{DocumentProvider, LocalStorageProvider};
 use crate::ui_sources::{UiDocument, UiKind, UiProject};
@@ -52,7 +54,8 @@ pub struct IndexPlan {
 /// - 6：表与内嵌数据流的度量（`measures`）也是字段；看板、报表、门户入图。
 /// - 7：`.spg` 页面的引用按写法识别，不再局限于固定的属性表；页面参数按名称建节点；
 ///   裸字段名、组件名不再被当成模型。
-const SCANNER_SEMANTICS_VERSION: u32 = 7;
+/// - 8：绑定项目的扫描读取脚本文件，动作、数据流、脚本导入连到它们调用的脚本。
+const SCANNER_SEMANTICS_VERSION: u32 = 8;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
@@ -89,6 +92,8 @@ pub enum ParsedGraphContent {
     Tbl(String),
     /// 看板、报表或门户。名称在解析时就要对照被引用的表与页面，所以保存的是解析结果。
     Ui(Box<UiDocument>),
+    /// 后端或前端脚本；只在绑定项目的扫描里出现。
+    Script(Box<ScriptFile>),
 }
 
 /// 将单文件解析结果转换为可撤销的来源账本。
@@ -102,6 +107,7 @@ fn ledger_from_parsed_content(
     logical_path: &str,
     content: &ParsedGraphContent,
     catalog: Option<&PageCatalog>,
+    script_links: &ScriptLinks,
 ) -> Result<FileContributionLedger> {
     let mut temporary = crate::memory_graph_store::MemoryGraphStore::new();
     match content {
@@ -121,7 +127,11 @@ fn ledger_from_parsed_content(
         ParsedGraphContent::Ui(document) => {
             process_ui_document(&mut temporary, document)?;
         }
+        ParsedGraphContent::Script(script) => {
+            process_script_file(&mut temporary, script)?;
+        }
     }
+    process_script_links(&mut temporary, logical_path, script_links)?;
     let mut ledger = FileContributionLedger::new(logical_path, "");
     let nodes: Vec<Node> = temporary.iter_nodes()?.collect();
 
@@ -262,13 +272,21 @@ fn apply_ownership_changes(
     updates: &[ParsedGraphUpdate],
     deleted: &[DeletedFile],
     catalog: &PageCatalog,
+    script_links: &HashMap<String, ScriptLinks>,
 ) -> Result<(
     HashMap<String, Vec<String>>,
     Vec<crate::ownership::OwnershipConflict>,
 )> {
     for update in updates {
-        let mut ledger =
-            ledger_from_parsed_content(&update.logical_path, &update.content, Some(catalog))?;
+        let script_links = script_links.get(&update.logical_path).with_context(|| {
+            format!("script calls of {} were not resolved", update.logical_path)
+        })?;
+        let mut ledger = ledger_from_parsed_content(
+            &update.logical_path,
+            &update.content,
+            Some(catalog),
+            script_links,
+        )?;
         ledger.revision = update.file_hash.clone();
         ledgers.insert(update.logical_path.clone(), ledger);
     }
@@ -381,11 +399,11 @@ struct FileScanDiagnostics {
     /// 此时计数大于记录数，见 [`FileScanDiagnostics::lacks_occurrences`]。
     #[serde(default)]
     occurrences: Vec<crate::scanner::ScanOccurrence>,
-    /// 本文件里路径解析正确的跨页引用目标（含文件不存在的），升序去重。增量扫描
-    /// 凭它找出「目标页面出现、消失或被改写」时需要重解析的引用者。旧库 entry 没有
+    /// 本文件的图内容所依赖的页面与脚本（含文件不存在的），升序去重。增量扫描
+    /// 凭它找出「目标出现、消失或被改写」时需要重解析的引用者。旧库 entry 没有
     /// 这个字段（读作空）：旧语义版本下所有文件本轮都会重解析，不会漏。
     #[serde(default)]
-    referenced_pages: Vec<String>,
+    referenced_files: Vec<String>,
 }
 
 impl FileScanDiagnostics {
@@ -414,7 +432,7 @@ impl FileScanDiagnostics {
             sample_parse_failed_location: counts.sample_parse_failed_location.clone(),
             parse_failed_reason: counts.parse_failed_reason.clone(),
             occurrences: counts.occurrences.clone(),
-            referenced_pages: counts.referenced_pages.iter().cloned().collect(),
+            referenced_files: counts.referenced_files.iter().cloned().collect(),
         }
     }
 
@@ -449,8 +467,9 @@ impl FileScanDiagnostics {
 fn per_file_scan_diagnostic_entry(
     update: &ParsedGraphUpdate,
     catalog: &PageCatalog,
+    script_links: Option<&ScriptLinks>,
 ) -> Result<Option<(String, Vec<u8>)>> {
-    let counts = match &update.content {
+    let mut counts = match &update.content {
         ParsedGraphContent::Spg(value) => {
             let mut counts = crate::scanner::spg::scan_raw_counts(value);
             if let Some(loc) = counts.sample_unrecognized_location.as_mut() {
@@ -471,11 +490,16 @@ fn per_file_scan_diagnostic_entry(
             )?;
             counts
         }
-        ParsedGraphContent::Tbl(_) => crate::scanner::spg::ScanDiagnostics::default(),
+        ParsedGraphContent::Tbl(_) | ParsedGraphContent::Script(_) => {
+            crate::scanner::spg::ScanDiagnostics::collecting()
+        }
         ParsedGraphContent::Ui(document) => {
             crate::scanner::spg::ScanDiagnostics::for_ui_document(document)
         }
     };
+    if let Some(links) = script_links {
+        counts.add_script_links(&update.logical_path, links);
+    }
     let bytes =
         serde_json::to_vec(&FileScanDiagnostics::from_scan(&counts)).with_context(|| {
             format!(
@@ -574,33 +598,33 @@ fn page_catalog_of(discovered: &HashSet<String>) -> PageCatalog {
     PageCatalog::from_logical_paths(discovered.iter().map(String::as_str))
 }
 
-/// 目标页面本轮出现、消失或被改写时，把**未改动**的引用者补进待解析列表。
+/// 目标页面或脚本本轮出现、消失或被改写时，把**未改动**的引用者补进待解析列表。
 ///
 /// 引用者的图内容取决于目标页面的状态：目标出现，原先记的「目标不存在」要换成边；
 /// 目标消失，边要换成诊断；目标被改写，批删它的节点会把引用者指向它的边一并删掉，
 /// 而这些边属于引用者、不会自己长回来。引用者是谁，由每个文件的 scanner entry 里
-/// 记下的 `referenced_pages` 反查。旧版本写的 entry 没有这个字段，但语义版本升级后
+/// 记下的 `referenced_files` 反查。旧版本写的 entry 没有这个字段，但语义版本升级后
 /// 所有文件本轮都会重解析，不会漏。引用者本身也会被重解析（它的 Page 节点随旧节点
 /// 一起被批删），所以补进来的引用者要继续反查它的引用者，直到没有新增（传递闭包）。
 ///
 /// 解码不出来的 entry 不碰（与 [`stale_scanner_diagnostic_paths`] 同一处理）。
-fn extend_dirty_with_page_referrers(
+fn extend_dirty_with_referrers(
     plan: &mut IndexPlan,
     entries: &[(String, Vec<u8>)],
     files: &[PathBuf],
     project_dir: &Path,
     discovered: &HashSet<String>,
 ) {
-    // `referenced_pages` 里是正斜杠路径；Windows 上 `logical_path_of` 带平台分隔符，
+    // `referenced_files` 里是正斜杠路径；Windows 上 `logical_path_of` 带平台分隔符，
     // 比较前统一成正斜杠（与 `PageCatalog` 同一口径）。
-    let mut changed_pages: HashSet<String> = plan
+    let mut changed_targets: HashSet<String> = plan
         .dirty
         .iter()
         .map(|(rel, _, _)| rel.replace('\\', "/"))
         .chain(plan.deleted.iter().map(|(rel, _)| rel.replace('\\', "/")))
-        .filter(|rel| rel.ends_with(".spg"))
+        .filter(|rel| rel.ends_with(".spg") || ScriptKind::from_path(rel).is_some())
         .collect();
-    if changed_pages.is_empty() {
+    if changed_targets.is_empty() {
         return;
     }
     // 只解码一次，下面按轮扫描。
@@ -609,7 +633,7 @@ fn extend_dirty_with_page_referrers(
         .filter(|(path, _)| discovered.contains(path.as_str()))
         .filter_map(|(path, bytes)| {
             let entry = serde_json::from_slice::<FileScanDiagnostics>(bytes).ok()?;
-            (!entry.referenced_pages.is_empty()).then_some((path, entry.referenced_pages))
+            (!entry.referenced_files.is_empty()).then_some((path, entry.referenced_files))
         })
         .collect();
     // 不动点：被补进来的引用者本身也会被重解析，它的 Page 节点随旧节点一起被批删，
@@ -619,14 +643,14 @@ fn extend_dirty_with_page_referrers(
         let mut grew = false;
         for (path, referenced) in &candidates {
             let normalized = path.replace('\\', "/");
-            if changed_pages.contains(&normalized) {
+            if changed_targets.contains(&normalized) {
                 continue;
             }
             if referenced
                 .iter()
-                .any(|target| changed_pages.contains(target))
+                .any(|target| changed_targets.contains(target))
             {
-                changed_pages.insert(normalized);
+                changed_targets.insert(normalized);
                 referrers.insert((*path).clone());
                 grew = true;
             }
@@ -670,30 +694,53 @@ fn extend_dirty_with_ui_documents(plan: &mut IndexPlan, files: &[PathBuf], proje
     plan.dirty.extend(extra);
 }
 
-/// 解析看板、报表、门户时对照的项目：本次发现的全部文件，以及读取它们的方式。
-fn ui_project<'a>(
-    dirty_files: &[DirtyFile],
+/// 解析引用时对照的项目：`files` 是本次发现的全部文件。
+fn project_context<'a>(
+    files: &[PathBuf],
     project_dir: &'a Path,
     provider: &'a dyn DocumentProvider,
-) -> Result<Option<UiProject<'a>>> {
-    if !dirty_files
-        .iter()
-        .any(|(rel, _, _)| UiKind::from_path(rel).is_some())
-    {
-        return Ok(None);
-    }
-    let files = ProjectIndexer::discover_files(project_dir)?;
+) -> Result<UiProject<'a>> {
     let root = project_dir
         .canonicalize()
         .with_context(|| format!("Failed to resolve {}", project_dir.display()))?;
     let root_name = root
         .file_name()
         .map(|name| name.to_string_lossy().to_string());
-    Ok(Some(UiProject::new(
+    Ok(UiProject::new(
         files.iter().map(|path| logical_path_of(path, project_dir)),
         root_name,
         move |path| Ok(provider.read_bytes(&project_dir.join(path))?),
-    )))
+    ))
+}
+
+/// 每个待写文件里的脚本调用，按逻辑路径索引。
+///
+/// 与写图分开解析：同一结果既决定建哪些边，又决定记哪些诊断和依赖。
+fn resolve_script_links(
+    updates: &[ParsedGraphUpdate],
+    files: &[PathBuf],
+    project_dir: &Path,
+    provider: &dyn DocumentProvider,
+) -> Result<HashMap<String, ScriptLinks>> {
+    let context = project_context(files, project_dir, provider)?;
+    let project = ScriptProject::new(&context);
+    updates
+        .iter()
+        .map(|update| {
+            let path = &update.logical_path;
+            let links = match &update.content {
+                ParsedGraphContent::Spg(value) => {
+                    let page = crate::superpage::parse_superpage_from_value(value.clone())
+                        .with_context(|| format!("Failed to parse {path} for script calls"))?;
+                    project.page_links(path, &page)?
+                }
+                ParsedGraphContent::Tbl(text) => project.table_links(path, text)?,
+                ParsedGraphContent::Ui(document) => project.ui_links(document)?,
+                ParsedGraphContent::Script(script) => project.import_links(script)?,
+            };
+            Ok((path.clone(), links))
+        })
+        .collect()
 }
 
 /// 节点上是否还挂着任何边（传出/传入都算）。
@@ -1184,16 +1231,22 @@ impl ScanBackend {
 pub struct ProjectIndexer;
 
 impl ProjectIndexer {
-    /// 阶段 1：递归发现项目目录下全部纳入扫描的文件（[`SCANNED_EXTENSIONS`]）
+    /// 阶段 1：递归发现项目目录下全部纳入扫描的文件（[`SCANNED_EXTENSIONS`]），不含脚本
     ///
     /// 仅做本地路径发现，不读取文件内容。
     pub fn discover_files(project_dir: &Path) -> Result<Vec<PathBuf>> {
+        Self::discover_sources(project_dir, false)
+    }
+
+    /// 发现本次扫描的文件。脚本只有绑定项目的扫描才读：未绑定的扫描按文件增量改图，
+    /// 脚本一变，重解析的表会丢掉其他文件指向它的边。
+    fn discover_sources(project_dir: &Path, with_scripts: bool) -> Result<Vec<PathBuf>> {
         let mut files = Vec::new();
-        Self::collect_files(project_dir, project_dir, &mut files)?;
+        Self::collect_files(project_dir, with_scripts, &mut files)?;
         Ok(files)
     }
 
-    fn collect_files(base: &Path, current: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    fn collect_files(current: &Path, with_scripts: bool, files: &mut Vec<PathBuf>) -> Result<()> {
         // read_dir 的枚举序由文件系统决定（ext4 / APFS / overlayfs 各不相同）。
         // 跨页同名局部实体（如各页的 `model:model2`）按扫描序后写覆盖先写，
         // 序不固定会让建图结果随平台漂移，所以按路径排序后再处理。
@@ -1203,10 +1256,11 @@ impl ProjectIndexer {
         paths.sort();
         for path in paths {
             if path.is_dir() {
-                Self::collect_files(base, &path, files)?;
+                Self::collect_files(&path, with_scripts, files)?;
             } else if path
                 .extension()
                 .is_some_and(|found| SCANNED_EXTENSIONS.iter().any(|known| found == *known))
+                || (with_scripts && ScriptKind::from_path(&path.to_string_lossy()).is_some())
             {
                 files.push(path);
             }
@@ -1289,7 +1343,15 @@ impl ProjectIndexer {
     ) -> Result<(Vec<ParsedGraphUpdate>, Vec<ParseFailure>)> {
         let mut updates = Vec::with_capacity(dirty_files.len());
         let mut failures: Vec<ParseFailure> = Vec::new();
-        let ui_project = ui_project(dirty_files, project_dir, provider)?;
+        let has_ui = dirty_files
+            .iter()
+            .any(|(rel, _, _)| UiKind::from_path(rel).is_some());
+        let ui_project = if has_ui {
+            let files = Self::discover_files(project_dir)?;
+            Some(project_context(&files, project_dir, provider)?)
+        } else {
+            None
+        };
 
         for (rel, path, staged_bytes) in dirty_files {
             let content_bytes = if let Some(bytes) = staged_bytes {
@@ -1365,6 +1427,8 @@ impl ProjectIndexer {
                         continue;
                     }
                 }
+            } else if let Some(kind) = ScriptKind::from_path(rel) {
+                ParsedGraphContent::Script(Box::new(ScriptFile::new(rel, kind, &content_bytes)))
             } else {
                 continue;
             };
@@ -1491,6 +1555,7 @@ impl ProjectIndexer {
                     process_tbl_file_from_string(graph, &update.logical_path, content)?
                 }
                 ParsedGraphContent::Ui(document) => process_ui_document(graph, document)?,
+                ParsedGraphContent::Script(script) => process_script_file(graph, script)?,
             };
             touched_nodes.insert(update.logical_path.clone(), node_ids);
         }
@@ -1534,6 +1599,7 @@ impl ProjectIndexer {
                     process_tbl_file_from_string(&mut sink, &update.logical_path, content)
                 }
                 ParsedGraphContent::Ui(document) => process_ui_document(&mut sink, document),
+                ParsedGraphContent::Script(script) => process_script_file(&mut sink, script),
             };
             let Err(error) = result else { continue };
             match error
@@ -1735,7 +1801,7 @@ impl ProjectIndexer {
     ) -> Result<crate::scanner::IndexReportWithDiagnostics> {
         let prev_states = backend.store().load_file_states()?;
 
-        let files = Self::discover_files(project_dir)?;
+        let files = Self::discover_sources(project_dir, ownership_enabled)?;
         let provider = LocalStorageProvider;
         let mut plan = Self::diff_file_states(&files, &prev_states, project_dir, &provider)?;
 
@@ -1749,7 +1815,7 @@ impl ProjectIndexer {
             .load_scanner_diagnostic_entries()
             .map_err(|err| anyhow!("{err}"))?;
         // 目标页面出现、消失或被改写时，未改动的引用者也要重解析（见函数文档）。
-        extend_dirty_with_page_referrers(
+        extend_dirty_with_referrers(
             &mut plan,
             &scanner_entries_before,
             &files,
@@ -1791,9 +1857,15 @@ impl ProjectIndexer {
             )?;
             // M58.3 PR1 refix（F2）：per-file 诊断计数序列化，随 commit 载荷
             // 与图/file states 在同一事务落库（M58.3 复核返修：原子化）
+            let script_links = if ownership_enabled {
+                resolve_script_links(&updates, &files, project_dir, &provider)?
+            } else {
+                HashMap::new()
+            };
             let mut scanner_entries = Vec::new();
             for update in &updates {
-                if let Some(entry) = per_file_scan_diagnostic_entry(update, &catalog)? {
+                let links = script_links.get(&update.logical_path);
+                if let Some(entry) = per_file_scan_diagnostic_entry(update, &catalog, links)? {
                     scanner_entries.push(entry);
                 }
             }
@@ -1830,6 +1902,7 @@ impl ProjectIndexer {
                     &updates,
                     &plan.deleted,
                     &catalog,
+                    &script_links,
                 )?;
                 ownership_conflicts = conflicts;
                 for (logical_path, _) in &plan.deleted {
@@ -2066,7 +2139,7 @@ impl ProjectIndexer {
         }
 
         let mut current = HashMap::new();
-        for path in Self::discover_files(project_dir)? {
+        for path in Self::discover_sources(project_dir, true)? {
             let content = LocalStorageProvider.read_bytes(&path)?;
             current.insert(
                 logical_path_of(&path, project_dir),
@@ -2164,7 +2237,7 @@ impl ProjectIndexer {
         };
         let prev_states = graph.load_file_states()?;
 
-        let files = Self::discover_files(project_dir)?;
+        let files = Self::discover_sources(project_dir, ownership_enabled)?;
         let provider = LocalStorageProvider;
         let mut plan = Self::diff_file_states(&files, &prev_states, project_dir, &provider)?;
 
@@ -2175,7 +2248,7 @@ impl ProjectIndexer {
         let catalog = page_catalog_of(&discovered);
         let scanner_entries_before = graph.load_scanner_diagnostic_entries()?;
         // 与 scan 同一套：目标页面变化时，未改动的引用者也要重解析。
-        extend_dirty_with_page_referrers(
+        extend_dirty_with_referrers(
             &mut plan,
             &scanner_entries_before,
             &files,
@@ -2209,9 +2282,15 @@ impl ProjectIndexer {
         // M58.3 PR2：与 scan 相同逻辑收集本轮 per-file scanner 诊断 entries，
         // 随 PreparedIndexUpdate 透传给调用方（diff-refresh 编排器）落库，
         // 候选图不落盘不代表诊断可以丢——持久化责任移交调用方。
+        let script_links = if ownership_enabled {
+            resolve_script_links(&updates, &files, project_dir, &provider)?
+        } else {
+            HashMap::new()
+        };
         let mut scanner_entries = Vec::new();
         for update in &updates {
-            if let Some(entry) = per_file_scan_diagnostic_entry(update, &catalog)? {
+            let links = script_links.get(&update.logical_path);
+            if let Some(entry) = per_file_scan_diagnostic_entry(update, &catalog, links)? {
                 scanner_entries.push(entry);
             }
         }
@@ -2242,6 +2321,7 @@ impl ProjectIndexer {
                 &updates,
                 &plan.deleted,
                 &catalog,
+                &script_links,
             )?;
             prepare_conflicts = conflicts;
             for (logical_path, _) in &plan.deleted {

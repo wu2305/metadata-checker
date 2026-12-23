@@ -88,6 +88,7 @@ pub struct SpgAction {
     pub panelbook: Option<String>,
     pub panel: Option<String>,
     pub dialog: Option<String>,
+    pub script_call: Option<crate::scripts::ScriptCall>,
 }
 
 /// 组件上的表达式及其解析出的引用列表

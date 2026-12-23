@@ -14,7 +14,8 @@ mod project;
 
 pub use project::{ModelFields, UiProject};
 
-use crate::graph_identity::{self, NodeIdKind};
+use crate::graph_identity::{self, NodeIdKind, page_local_node_id};
+use crate::scripts::ScriptCall;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -243,6 +244,7 @@ pub struct UiAction {
     pub effects: Vec<(ActionEffect, String)>,
     /// 动作赋值的参数名与所赋的值（源文件写法）。
     pub assignments: Vec<(String, String)>,
+    pub script_call: Option<ScriptCall>,
 }
 
 /// 动作对组件的作用。
@@ -378,6 +380,11 @@ impl UiDocument {
             unresolved: Vec::new(),
             duplicate_components: Vec::new(),
         }
+    }
+
+    pub fn action_node_id(&self, component: &str, action: &str) -> Result<String> {
+        let component = page_local_node_id(NodeIdKind::Action, &self.path, component)?;
+        Ok(format!("{component}|{action}"))
     }
 
     fn report(&mut self, json_path: &str, detail: impl Into<String>) {

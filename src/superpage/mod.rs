@@ -655,6 +655,14 @@ fn extract_components(
             panelbook: a.panelbook.clone(),
             panel: a.panel.clone(),
             dialog: a.dialog.clone(),
+            script_call: crate::scripts::ScriptCall::of_action(
+                &a.action_type,
+                a.url.as_ref().and_then(serde_json::Value::as_str),
+                a.script_function
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str),
+                a.params.iter().map(|param| param.name.as_str()),
+            ),
         })
         .collect();
 

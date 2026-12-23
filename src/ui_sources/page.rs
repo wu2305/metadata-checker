@@ -14,6 +14,7 @@ use super::{
 };
 use crate::graph_identity::{NodeIdKind, page_local_node_id};
 use crate::scanner::ReferenceUnresolved;
+use crate::scripts::ScriptCall;
 use anyhow::{Context, Result};
 use grid::Grid;
 use serde_json::{Map, Value};
@@ -693,6 +694,12 @@ impl Parser<'_, '_> {
                 wait_prev: text(action, "waitPrev").map(str::to_string),
                 effects: Vec::new(),
                 assignments: Vec::new(),
+                script_call: ScriptCall::of_action(
+                    action_type,
+                    text(action, "url"),
+                    text(action, "scriptFunction"),
+                    items(action, "params").filter_map(|param| text(param, "name")),
+                ),
             });
             let effects = self.action_effects(action, action_type, &path);
             let assignments = match action_type {

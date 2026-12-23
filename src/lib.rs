@@ -50,6 +50,7 @@ pub mod route;
 #[cfg(feature = "cli-local")]
 pub mod runtime;
 pub mod scanner;
+pub mod scripts;
 #[cfg(feature = "cli-local")]
 pub mod session;
 pub mod source_id;
