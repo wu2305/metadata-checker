@@ -291,7 +291,7 @@ pub(crate) fn scan_page_reference_failures(
         // 「目标页面出现、消失或改动」时需要重解析的引用者。
         match &outcome {
             Ok(target) | Err(ReferenceUnresolved::TargetMissing { target }) => {
-                diags.referenced_pages.insert(target.clone());
+                diags.referenced_files.insert(target.clone());
             }
             Err(_) => {}
         }
@@ -357,9 +357,8 @@ pub(crate) struct ScanDiagnostics {
     pub(crate) parse_failed: usize,
     /// 跨页引用解析不到 `.spg` 页面的次数（只在 `scan_page_reference_failures` 里产出）。
     pub(crate) unresolved_reference: usize,
-    /// 本文件里路径解析正确的跨页引用目标（含文件不存在的），只在
-    /// `scan_page_reference_failures` 里产出，供增量扫描反查引用者。
-    pub(crate) referenced_pages: std::collections::BTreeSet<String>,
+    /// 本文件的图内容所依赖的页面与脚本（含文件不存在的），供增量扫描反查引用者。
+    pub(crate) referenced_files: std::collections::BTreeSet<String>,
     pub(crate) sample_unrecognized_location: Option<crate::output::Location>,
     pub(crate) sample_duplicate_location: Option<crate::output::Location>,
     pub(crate) sample_parse_failed_location: Option<crate::output::Location>,
@@ -377,7 +376,7 @@ pub(crate) struct ScanDiagnostics {
 impl ScanDiagnostics {
     /// 打开逐次记录的构造；默认关闭，见 `collect_occurrences`。
     #[cfg(any(test, feature = "cli-local"))]
-    fn collecting() -> Self {
+    pub(crate) fn collecting() -> Self {
         Self {
             collect_occurrences: true,
             ..Default::default()
@@ -472,6 +471,25 @@ impl ScanDiagnostics {
         diags
     }
 
+    /// 并入一个文件的脚本调用：没有落到函数的记诊断，查过的脚本记依赖。
+    #[cfg(feature = "cli-local")]
+    pub(crate) fn add_script_links(
+        &mut self,
+        logical_path: &str,
+        links: &crate::scripts::ScriptLinks,
+    ) {
+        for call in &links.unresolved {
+            let location = crate::output::Location {
+                source_file: Some(logical_path.to_string()),
+                node_id: Some(call.node_id.clone()),
+                json_path: Some(call.property.to_string()),
+            };
+            self.record_unresolved_reference(location, call.detail.clone());
+        }
+        self.referenced_files
+            .extend(links.consulted.iter().cloned());
+    }
+
     /// 构造「一个文件解析失败」的诊断（由 indexer 在解析阶段失败时调用）。
     #[cfg(feature = "cli-local")]
     pub(crate) fn parse_failure(logical_path: &str, reason: &str) -> Self {
@@ -559,8 +577,8 @@ impl ScanDiagnostics {
                 self.unresolved_reference,
                 loc,
                 format!(
-                    "{} reference(s) to another page, table, field or component \
-                     could not be resolved; no edge was created for them",
+                    "{} reference(s) to another page, table, field, component or script \
+                     could not be fully resolved",
                     self.unresolved_reference
                 ),
             ));

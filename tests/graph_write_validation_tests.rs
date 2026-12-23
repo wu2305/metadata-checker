@@ -1030,27 +1030,33 @@ fn script_node_requires_kind_and_content_hash() {
     }
 }
 
-/// 链接边在契约里只是登记了枚举、扫描器还不产生：此时真的写出来要被拒，
-/// 而不是悄悄落盘（有写入点之后，登记它们的 PR 再改成会产生）。
+/// 指向脚本的边只接受登记过的调用方；页面、表自身不直接调用脚本。
 #[test]
-fn script_link_edges_are_rejected_until_the_scanner_emits_them() {
-    for edge_type in [EdgeType::ExecutesScript, EdgeType::LinksScript] {
-        let violations = graph_schema::edge_violations(
-            graph_schema::schema(),
-            &edge(
-                "action:app/a.spg|btn|a1",
-                "script:app/a.action.ts",
-                edge_type,
-            ),
-            Some(&NodeType::Action),
-            Some(&NodeType::Script),
-        );
-        assert_eq!(
-            violations
-                .iter()
-                .any(|v| v.contains("契约声明不会产生的边")),
-            true,
-            "尚未启用的边应被拒：{violations:?}"
-        );
+fn script_links_accept_only_registered_callers() {
+    let script = "script:app/a.action.ts";
+    let violations = |edge_type, from: &str, caller: NodeType, function: Option<&str>| {
+        let mut link = edge(from, script, edge_type);
+        link.field_path = function.map(str::to_string);
+        let ends = (Some(&caller), Some(&NodeType::Script));
+        graph_schema::edge_violations(graph_schema::schema(), &link, ends.0, ends.1)
+    };
+    let action = "action:app/a.spg|btn|a1";
+    let runs = violations(
+        EdgeType::ExecutesScript,
+        action,
+        NodeType::Action,
+        Some("pay"),
+    );
+    assert_eq!(runs, Vec::<String>::new());
+    let nameless = violations(EdgeType::ExecutesScript, action, NodeType::Action, None);
+    assert_eq!(nameless.len(), 1, "函数名必填：{nameless:?}");
+    for (from, caller, accepted) in [
+        (action, NodeType::Action, true),
+        ("model:t", NodeType::Model, true),
+        ("script:app/b.action.ts", NodeType::Script, true),
+        ("page:app/a.spg", NodeType::Page, false),
+    ] {
+        let found = violations(EdgeType::LinksScript, from, caller, None);
+        assert_eq!(found.is_empty(), accepted, "{from}：{found:?}");
     }
 }

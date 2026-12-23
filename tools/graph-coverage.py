@@ -369,13 +369,14 @@ def check_page(page, project, graph, tally):
         found = "action:%s|%s|%s" % (path, owner, action.get("id")) in nodes
         tally.add("component has action", "id", "linked" if found else "missing",
                   "%s: %s.%s" % (path, owner, action.get("id")))
-        if action["actionType"] == "webAPI" and action.get("url"):
-            hit = any(t.startswith("script:") for t in graph.targets[(path, owner)])
-            tally.add("action calls script", "webAPI.url", "linked" if hit else "missing",
-                      "%s: %s" % (path, action["url"][:80]))
-        if action["actionType"] == "script" and action.get("scriptFunction"):
-            tally.add("action calls script", "scriptFunction", "missing",
-                      "%s: %s" % (path, action["scriptFunction"]))
+        for kind, key in (("webAPI", "url"), ("script", "scriptFunction")):
+            if action["actionType"] == kind and action.get(key):
+                node = "action:%s|%s|%s" % (path, owner, action.get("id") or "")
+                hit = any(t.startswith("script:") for t in graph.out[node])
+                noted = any(at == [key, node] for _, *at in graph.diagnosed[path])
+                tally.add("action calls script", "%s.%s" % (kind, key),
+                          "linked" if hit else "diagnosed" if noted else "missing",
+                          "%s: %s" % (path, action[key].partition("?")[0][:80]))
         if action["actionType"] == "link":
             check_link_action(page, owner, action, project, graph, tally)
     for ident, component in ((i, c) for i, items in page.components.items() for c in items):

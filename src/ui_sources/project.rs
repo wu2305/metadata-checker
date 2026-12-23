@@ -130,6 +130,23 @@ impl<'a> UiProject<'a> {
         }
     }
 
+    #[cfg(feature = "cli-local")]
+    pub(crate) fn contains(&self, path: &str) -> bool {
+        self.files.contains(path)
+    }
+
+    pub(crate) fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        (self.read)(path).with_context(|| format!("failed to read {path}"))
+    }
+
+    /// `from` 所在项目根目录下的 `path`，不检查是否存在。
+    #[cfg(feature = "cli-local")]
+    pub(crate) fn file_in_project_of(&self, from: &str, path: &str) -> String {
+        let segments: Vec<&str> = from.split('/').filter(|part| !part.is_empty()).collect();
+        let root = locate_project_root(&segments, locate_app_dir(&segments)).unwrap_or_default();
+        join_root_sibling(root, path)
+    }
+
     /// 文件夹（含各级子文件夹）下的全部文件，按路径排序。
     pub fn files_under(&self, folder: &str) -> impl Iterator<Item = &str> {
         let prefix = format!("{folder}/");
@@ -226,7 +243,7 @@ impl<'a> UiProject<'a> {
     }
 
     fn read_json(&self, path: &str) -> Result<Value> {
-        let bytes = (self.read)(path).with_context(|| format!("failed to read {path}"))?;
+        let bytes = self.read_file(path)?;
         serde_json::from_slice(&bytes).with_context(|| format!("failed to parse {path}"))
     }
 }

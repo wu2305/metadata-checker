@@ -143,10 +143,7 @@ impl Writer<'_, '_> {
     }
 
     fn action_id(&self, component: &str, action: &str) -> Result<String> {
-        Ok(format!(
-            "{}|{action}",
-            self.local_id(NodeIdKind::Action, component)?
-        ))
+        self.document.action_node_id(component, action)
     }
 
     fn write_params(&mut self) -> Result<()> {
