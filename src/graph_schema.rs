@@ -1562,8 +1562,8 @@ const LABELS: GraphLabels = GraphLabels {
         },
         IndexStateRecord {
             key_form: "origin_file:<file path>",
-            meaning: "Source contribution ledger of one file, on an ownership-bound graph (.grafeo opened with a project binding). It records what that file contributed: entity definitions, references and edge facts. Its presence is what makes a source revocation possible without touching other files' facts; a graph without these records has no provable provenance, so an empty one plus ownership markers is the normal state of a fresh ownership database.",
-            value_shape: "JSON: origin_file (equal to the key suffix), revision, entities (array of {origin_file, kind: Definition|Reference, node}), edges (array of {origin_file, edge}).",
+            meaning: "Source contribution ledger of one file, on an ownership-bound graph (.grafeo opened with a project binding). It completes what the origin_file property of nodes and edges already says: which nodes the file only mentions, because another file owns them. The file's own nodes and edges are not repeated here; read them from the graph. Its presence is what makes a source revocation possible without touching other files' facts; a graph without these records has no provable provenance, so an empty one plus ownership markers is the normal state of a fresh ownership database.",
+            value_shape: "JSON: origin_file (equal to the key suffix), revision, graph_nodes and graph_edges (how many nodes and edges carry this origin_file), references (ids of this file's nodes that no file defines), shared (array of {origin_file, kind: Definition|Reference, node}: this file's version of nodes the graph holds from another file, or holds as a placeholder). In a graph from an older version, or for a file whose ledger does not match the graph: origin_file, revision, entities, edges in full.",
         },
         IndexStateRecord {
             key_form: "ownership_schema_version",
@@ -1572,8 +1572,8 @@ const LABELS: GraphLabels = GraphLabels {
         },
         IndexStateRecord {
             key_form: "ownership_ledger_version",
-            meaning: "Single record: the payload version of the source ledgers above. A marker whose payload version is missing or different was written by another version of the code, so the ledgers cannot be read.",
-            value_shape: "Plain text holding an integer (currently 1), not JSON.",
+            meaning: "Single record: the payload version of the source ledgers above. Version 1 holds every ledger in full; version 2 leaves out what the graph already says. A missing or newer version was written by another version of the code, so the ledgers cannot be read.",
+            value_shape: "Plain text holding an integer (currently 2; 1 is still readable), not JSON.",
         },
         IndexStateRecord {
             key_form: "project_binding_schema_version",

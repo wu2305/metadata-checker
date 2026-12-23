@@ -1,0 +1,388 @@
+//! `.grafeo` 来源账本只存图里没有的部分：重开后账本完整、旧格式可读、对不上就报错。
+//!
+//! 两个后端逐步比对图与账本的用例在 `m59_p2_2_grafeo_ownership_scan_tests.rs`；
+//! 这里只覆盖落盘形态本身，以及「没有文件变化」时的只读捷径。
+
+#![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
+
+#[path = "support/active_grafeo.rs"]
+mod active_grafeo;
+
+use active_grafeo::{active_path, binding, open, scan};
+use metadata_checker::graph::{Edge, EdgeType, Node, NodeType};
+use metadata_checker::graph_grafeo::GrafeoGraphStore;
+use metadata_checker::graph_store::{GraphReadStore, GraphWriteStore};
+use metadata_checker::ownership::FileContributionLedger;
+use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const PAGE: &str = "app/a.spg";
+const TABLE: &str = "tables/shared.tbl";
+const LEDGER_VERSION: &str = "ownership_ledger_version";
+
+struct Project {
+    dir: PathBuf,
+}
+
+impl Project {
+    fn new(case: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("compact-ledger-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("db")).expect("create dir");
+        let project = Self { dir };
+        project.write(PAGE, &page("A"));
+        project.write("app/b.spg", &page("B"));
+        project.write(TABLE, &table(&["amount", "region"]));
+        project
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let path = self.source().join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+        std::fs::write(path, content).expect("write source");
+    }
+
+    fn remove(&self, rel: &str) {
+        std::fs::remove_file(self.source().join(rel)).expect("remove source");
+    }
+
+    fn source(&self) -> PathBuf {
+        self.dir.join("src")
+    }
+
+    fn db(&self, name: &str) -> PathBuf {
+        self.dir.join("db").join(name)
+    }
+
+    /// 在 `db` 上接着扫，再与从零建的一份逐项比对。
+    fn assert_same_as_clean_build(&self, db: &Path, step: &str) {
+        let clean = self.db(&format!("clean-{step}.grafeo"));
+        let updated_report = scan(&self.source(), db).expect("incremental build");
+        let clean_report = scan(&self.source(), &clean).expect("clean build");
+        assert_eq!(contents(db), contents(&clean), "{step}");
+        assert_eq!(
+            json!(updated_report.diagnostics),
+            json!(clean_report.diagnostics),
+            "{step}"
+        );
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn page(title: &str) -> String {
+    json!({
+        "version": "4.19.7",
+        "sources": [{"id": "src1", "modelType": "dwtable", "path": "$DATA:/tables/shared.tbl"}],
+        "canvas": {"id": "canvas", "type": "canvas", "components": [
+            {"id": "label", "type": "text", "value": title},
+            {"id": "cell", "type": "text", "value": "=src1.amount"}
+        ]}
+    })
+    .to_string()
+}
+
+fn table(fields: &[&str]) -> String {
+    let dimensions: Vec<Value> = fields
+        .iter()
+        .map(|name| json!({"name": name, "dataType": "C"}))
+        .collect();
+    json!({"version": "1.0", "name": "shared", "dimensions": dimensions}).to_string()
+}
+
+type Contents = (
+    Vec<Node>,
+    Vec<String>,
+    BTreeMap<String, FileContributionLedger>,
+);
+
+/// 图里的节点、边，以及重开后拼回的完整账本。
+fn contents(db: &Path) -> Contents {
+    let store = open(db);
+    let nodes: Vec<Node> = store.iter_nodes().expect("nodes").collect();
+    let mut edges = Vec::new();
+    for node in &nodes {
+        let neighbors = store
+            .get_node_edges(&node.id)
+            .expect("edges")
+            .expect("node");
+        edges.extend(
+            neighbors
+                .outgoing
+                .iter()
+                .map(|view| json!(view.edge).to_string()),
+        );
+    }
+    let ledgers = store.ownership_ledgers().expect("ledgers").clone();
+    (nodes, edges, ledgers)
+}
+
+fn record(store: &GrafeoGraphStore, origin: &str) -> Value {
+    let text = store
+        .test_state_record_value(&format!("origin_file:{origin}"))
+        .expect("ledger record");
+    serde_json::from_str(&text).expect("record json")
+}
+
+#[test]
+fn records_hold_only_what_the_graph_does_not_say() {
+    let project = Project::new("shape");
+    let db = project.db("x.grafeo");
+    scan(&project.source(), &db).expect("scan");
+    let store = open(&db);
+
+    let page = record(&store, PAGE);
+    assert!(
+        page.get("edges").is_none(),
+        "边都在图里，不该再存一份：{page}"
+    );
+    let shared: Vec<&str> = page["shared"]
+        .as_array()
+        .expect("shared")
+        .iter()
+        .map(|entry| entry["node"]["id"].as_str().expect("id"))
+        .collect();
+    assert!(shared.contains(&"model:shared"), "{shared:?}");
+    assert!(
+        shared.iter().all(|id| !id.contains(PAGE)),
+        "页面自己的节点已在图里：{shared:?}"
+    );
+
+    let ledger = &store.ownership_ledgers().expect("ledgers")[PAGE];
+    assert_eq!(page["graph_edges"], json!(ledger.edges.len()));
+    assert!(
+        ledger
+            .entities
+            .iter()
+            .any(|entry| entry.node.id == format!("page:{PAGE}"))
+    );
+    assert_eq!(
+        store.test_state_record_value(LEDGER_VERSION).as_deref(),
+        Some("2")
+    );
+}
+
+/// 表被删后，节点由引用它的页面接手；表回来后再交还。每一步都等于从零建一遍。
+#[test]
+fn shared_nodes_change_hands_when_their_owner_comes_and_goes() {
+    let project = Project::new("owner");
+    let db = project.db("x.grafeo");
+    scan(&project.source(), &db).expect("scan");
+    let owner = |db: &Path| {
+        let node = open(db).get_node("model:shared").expect("read");
+        node.expect("shared model").origin_file
+    };
+    assert_eq!(owner(&db).as_deref(), Some(TABLE));
+
+    project.remove(TABLE);
+    project.assert_same_as_clean_build(&db, "table-removed");
+    assert_eq!(owner(&db).as_deref(), Some(PAGE));
+
+    project.remove(PAGE);
+    project.assert_same_as_clean_build(&db, "first-page-removed");
+    assert_eq!(owner(&db).as_deref(), Some("app/b.spg"));
+
+    project.write(TABLE, &table(&["amount"]));
+    project.assert_same_as_clean_build(&db, "table-back");
+    assert_eq!(owner(&db).as_deref(), Some(TABLE));
+}
+
+/// 两个文件定义同一个节点：冲突在无变化的那一轮照样报告，胜出者被删后由另一个补上。
+#[test]
+fn a_second_definition_survives_in_the_record() {
+    let project = Project::new("two-definitions");
+    project.write("tables/z/shared.tbl", &table(&["other"]));
+    let db = project.db("x.grafeo");
+    let first = scan(&project.source(), &db).expect("scan");
+    let again = scan(&project.source(), &db).expect("no change");
+    let conflicts = |report: &metadata_checker::scanner::IndexReportWithDiagnostics| {
+        json!(report.diagnostics)
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .filter(|item| item["code"] == "GRAPH_OWNERSHIP_CONFLICT")
+            .count()
+    };
+    assert_eq!(conflicts(&first), 1);
+    assert_eq!(json!(first.diagnostics), json!(again.diagnostics));
+    assert_eq!(again.report.dirty, 0);
+
+    project.remove(TABLE);
+    project.assert_same_as_clean_build(&db, "winner-removed");
+    assert!(
+        open(&db)
+            .get_node("field:shared.other")
+            .expect("read")
+            .is_some()
+    );
+}
+
+/// 把图库改回上一版的样子：每条记录都是整份账本，版本标记为 1。
+fn downgrade_to_full_records(db: &Path) {
+    let mut store = open(db);
+    let ledgers = store.ownership_ledgers().expect("ledgers").clone();
+    for (origin, ledger) in &ledgers {
+        let text = serde_json::to_string(ledger).expect("ledger json");
+        store
+            .test_force_state_record(&format!("origin_file:{origin}"), &text)
+            .expect("full record");
+    }
+    store
+        .test_force_state_record(LEDGER_VERSION, "1")
+        .expect("old version");
+    store.close().expect("close");
+}
+
+#[test]
+fn graphs_with_full_records_open_and_are_rewritten_by_the_next_change() {
+    let project = Project::new("old-format");
+    let db = project.db("x.grafeo");
+    let first = scan(&project.source(), &db).expect("scan");
+    let before = contents(&db);
+    downgrade_to_full_records(&db);
+    assert_eq!(contents(&db), before);
+
+    let unchanged = scan(&project.source(), &db).expect("no change on an old graph");
+    assert_eq!(unchanged.report.dirty, 0);
+    assert_eq!(json!(unchanged.diagnostics), json!(first.diagnostics));
+    assert_eq!(
+        (unchanged.node_count, unchanged.edge_count),
+        (first.node_count, first.edge_count)
+    );
+
+    project.write(PAGE, &page("A2"));
+    project.assert_same_as_clean_build(&db, "page-changed");
+    let store = open(&db);
+    assert_eq!(
+        store.test_state_record_value(LEDGER_VERSION).as_deref(),
+        Some("2")
+    );
+    // 没改过的文件也换成新格式。
+    assert!(record(&store, TABLE).get("graph_nodes").is_some());
+}
+
+#[test]
+fn a_graph_that_no_longer_matches_its_records_is_rejected() {
+    let project = Project::new("mismatch");
+    let db = project.db("x.grafeo");
+    scan(&project.source(), &db).expect("scan");
+    let mut store = open(&db);
+    store
+        .remove_nodes_by_ids(&["comp:app/a.spg|cell".to_string()])
+        .expect("remove behind the ledger's back");
+    store.close().expect("close");
+
+    let opened = GrafeoGraphStore::open_with_ownership(active_path(&db), &binding());
+    let error = opened.err().expect("must not open").to_string();
+    assert!(
+        error.contains("GRAPH_OWNERSHIP_SCHEMA_STALE") && error.contains(PAGE),
+        "{error}"
+    );
+    // 没有文件变化时也不能绕过核对。
+    let error = scan(&project.source(), &db)
+        .expect_err("must not report a damaged graph as unchanged")
+        .to_string();
+    assert!(error.contains("GRAPH_OWNERSHIP_SCHEMA_STALE"), "{error}");
+}
+
+#[test]
+fn a_build_without_changes_writes_nothing() {
+    let project = Project::new("no-change");
+    let db = project.db("x.grafeo");
+    let first = scan(&project.source(), &db).expect("scan");
+    let stamp = || {
+        let path = active_path(&db);
+        let modified = std::fs::metadata(&path).expect("metadata").modified();
+        (
+            std::fs::read(&path).expect("read"),
+            path,
+            modified.expect("mtime"),
+        )
+    };
+    let before = stamp();
+    let again = scan(&project.source(), &db).expect("no change");
+    assert!(stamp() == before, "图库文件被改写");
+    assert_eq!(again.report.unchanged, 3);
+    assert_eq!(again.report.dirty, 0);
+    assert_eq!(json!(again.diagnostics), json!(first.diagnostics));
+    assert_eq!(
+        (again.node_count, again.edge_count),
+        (first.node_count, first.edge_count)
+    );
+}
+
+fn node(id: &str, meta: Option<Value>) -> Node {
+    Node {
+        id: id.to_string(),
+        node_type: NodeType::Component,
+        path: PAGE.to_string(),
+        name: id.to_string(),
+        meta,
+        origin_file: None,
+    }
+}
+
+fn edge(to: &str, field_path: &str) -> Edge {
+    Edge {
+        from: "a".to_string(),
+        to: to.to_string(),
+        edge_type: EdgeType::DependsOn,
+        field_path: Some(field_path.to_string()),
+        meta: None,
+        origin_file: None,
+    }
+}
+
+/// 只写差异与清空重写同结果：旧 meta 不残留，过期的边和节点都被删掉，重复写不出重边。
+#[test]
+fn replacing_a_graph_leaves_exactly_the_given_content() {
+    let mut store = GrafeoGraphStore::in_memory().expect("store");
+    let old_nodes = [
+        node("a", Some(json!({"old": true}))),
+        node("b", None),
+        node("gone", None),
+    ];
+    let old_edges = [edge("b", "kept"), edge("b", "stale"), edge("gone", "x")];
+    let new_nodes = [
+        node("a", None),
+        node("b", None),
+        node("c", Some(json!({"n": 1}))),
+    ];
+    let new_edges = [edge("b", "kept"), edge("c", "added")];
+
+    for (nodes, edges) in [
+        (&old_nodes, &old_edges[..]),
+        (&new_nodes, &new_edges[..]),
+        (&new_nodes, &new_edges[..]),
+    ] {
+        let borrowed: Vec<Cow<'_, Node>> = nodes.iter().map(Cow::Borrowed).collect();
+        let edge_refs: Vec<&Edge> = edges.iter().collect();
+        assert!(
+            store
+                .replace_graph(&borrowed, &edge_refs)
+                .expect("replace graph")
+        );
+        let stored: Vec<Node> = store.iter_nodes().expect("nodes").collect();
+        assert_eq!(stored, nodes);
+        let mut fields: Vec<String> = store
+            .get_node_edges("a")
+            .expect("edges")
+            .expect("node a")
+            .outgoing
+            .into_iter()
+            .filter_map(|view| view.edge.field_path)
+            .collect();
+        fields.sort();
+        let mut wanted: Vec<String> = edges.iter().filter_map(|e| e.field_path.clone()).collect();
+        wanted.sort();
+        assert_eq!(fields, wanted);
+        assert_eq!(store.edge_count().expect("count"), edges.len());
+    }
+}

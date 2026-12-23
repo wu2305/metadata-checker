@@ -27,6 +27,10 @@
 //! 完整 manifest 与 active pointer 接入；未绑定或不完整状态仍 fail-closed。
 
 use crate::diff_refresh::DiffRefreshCheckpoint;
+use crate::grafeo_ledger::{
+    GraphByOrigin, LEDGER_RECORD_VERSION, LedgerRecord, conflicts_from_records, graph_size,
+    is_readable_version, restore_ledgers,
+};
 use crate::graph::{Edge, FileState, Node, NodeType};
 use crate::graph_store::{
     EdgeFactKey, GqlError, GqlRows, GraphEdgeView, GraphNeighbors, GraphReadStore, GraphStoreError,
@@ -34,10 +38,11 @@ use crate::graph_store::{
     merge_upsert_meta,
 };
 use crate::ownership::{
-    FileContributionLedger, OWNERSHIP_LEDGER_VERSION, OWNERSHIP_SCHEMA_VERSION,
-    OwnershipLedgerSnapshot, PROJECT_BINDING_SCHEMA_VERSION, ProjectBinding,
+    FileContributionLedger, OWNERSHIP_SCHEMA_VERSION, OwnershipConflict, OwnershipLedgerSnapshot,
+    PROJECT_BINDING_SCHEMA_VERSION, ProjectBinding,
 };
 use grafeo::{Config, GrafeoDB, NodeId, Role, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -114,9 +119,8 @@ const PREFIX_OWNERSHIP_LEDGER: &str = "origin_file:";
 
 /// 本项目共用的库配置。
 ///
-/// 去掉单属性 16 MiB 的默认上限：来源账本按文件存成一条记录，大小随文件增长。
-/// 真实项目里一张 1.4 MB 的报表（一万多处取数表达式）就有 23 MB 的账本，
-/// 默认上限会让整个项目建不出图。写入方只有扫描器自己，不需要靠上限防外部输入。
+/// 去掉单属性 16 MiB 的默认上限：每个文件的记录存成一条，大小随文件增长；上一版写的
+/// 整份账本在真实项目里有 23 MB 一条的。写入方只有扫描器自己，不需要靠上限防外部输入。
 fn store_config(config: Config) -> Config {
     config.without_max_property_size()
 }
@@ -131,6 +135,23 @@ fn scanner_entry_key(path: &str) -> String {
 
 fn ownership_ledger_key(origin_file: &str) -> String {
     format!("{PREFIX_OWNERSHIP_LEDGER}{origin_file}")
+}
+
+/// 解出一条账本记录，并核对内容里的来源文件与 key 一致。
+fn read_ledger_record(origin_file: &str, value: &str) -> GraphStoreResult<LedgerRecord> {
+    let record =
+        LedgerRecord::from_json(value).map_err(|err| GraphStoreError::DeserializeFailed {
+            reason: format!("还原来源账本 {origin_file} 失败：{err}"),
+        })?;
+    if record.origin_file() != origin_file {
+        return Err(GraphStoreError::Corrupted {
+            reason: format!(
+                "来源账本 {origin_file} 的 payload origin_file 是 {}，与 key 不一致",
+                record.origin_file()
+            ),
+        });
+    }
+    Ok(record)
 }
 
 /// 是否为 ownership 的 4 个单例 marker 之一。
@@ -197,7 +218,7 @@ fn check_ownership_markers(
     // 2) 账本载荷版本。marker 存在但账本版本缺失/不符，说明 marker 与账本
     //    不是同一版代码写的，账本内容不可解析。
     ensure_marker(
-        ledger_version.as_deref() == Some(OWNERSHIP_LEDGER_VERSION.to_string().as_str()),
+        is_readable_version(ledger_version.as_deref()),
         "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership ledger version marker is missing or incompatible",
     )?;
     // 3) 绑定 schema 版本。它是「绑定记录本身可解释」的前提。
@@ -298,6 +319,78 @@ impl GrafeoQueryReader {
         run_gql_read_only(&self.db, query, max_rows)
     }
 
+    /// 不还原查找表，只读出「没有文件变化」这一轮要报告的内容。
+    ///
+    /// 库里有旧格式的整份账本，或图与账本的总数对不上时返回 `None`，由调用方走完整打开。
+    pub(crate) fn build_state(&self) -> GraphStoreResult<Option<StoredBuildState>> {
+        let query = format!(
+            "MATCH (s:{LABEL_INDEX_STATE}) RETURN s.{PROP_STATE_KEY}, s.{PROP_STATE_VALUE}"
+        );
+        let result =
+            self.db
+                .session()
+                .execute(&query)
+                .map_err(|err| GraphStoreError::Corrupted {
+                    reason: format!("读取索引状态失败：{err}"),
+                })?;
+        let mut file_states = HashMap::new();
+        let mut scanner_entries = Vec::new();
+        let mut records = Vec::new();
+        for row in result.rows() {
+            let [Some(key), Some(value)] = [0, 1].map(|i| row.get(i).and_then(Value::as_str))
+            else {
+                return Err(GraphStoreError::Corrupted {
+                    reason: "索引状态记录缺少 key 或 value".to_string(),
+                });
+            };
+            if let Some(path) = key.strip_prefix(PREFIX_FILE_STATE) {
+                let state: FileState = serde_json::from_str(value).map_err(|err| {
+                    GraphStoreError::DeserializeFailed {
+                        reason: format!("还原 file_state {path} 失败：{err}"),
+                    }
+                })?;
+                file_states.insert(path.to_string(), state);
+            } else if let Some(path) = key.strip_prefix(PREFIX_SCANNER_ENTRY) {
+                scanner_entries.push((path.to_string(), value.as_bytes().to_vec()));
+            } else if let Some(origin_file) = key.strip_prefix(PREFIX_OWNERSHIP_LEDGER) {
+                records.push(read_ledger_record(origin_file, value)?);
+            }
+        }
+
+        let node_count = self.db.node_count().saturating_sub(result.row_count());
+        let edge_count = self.db.edge_count();
+        if graph_size(&records) != Some((node_count, edge_count)) {
+            return Ok(None);
+        }
+        let Some(conflicts) = conflicts_from_records(&records, |id| self.owner_of(id))? else {
+            return Ok(None);
+        };
+        Ok(Some(StoredBuildState {
+            file_states,
+            scanner_entries,
+            conflicts,
+            node_count,
+            edge_count,
+        }))
+    }
+
+    /// 图里这个节点归属哪个来源文件。
+    fn owner_of(&self, node_id: &str) -> GraphStoreResult<Option<String>> {
+        let found = self
+            .db
+            .find_nodes_by_property(PROP_ID, &Value::from(node_id));
+        let node = found
+            .first()
+            .and_then(|id| self.db.session().get_node(*id))
+            .ok_or_else(|| GraphStoreError::Corrupted {
+                reason: format!("来源账本里的节点 {node_id} 不在图中"),
+            })?;
+        Ok(read_text(
+            |key| node.get_property(key).cloned(),
+            PROP_ORIGIN_FILE,
+        ))
+    }
+
     fn ownership_markers(&self) -> GraphStoreResult<[Option<String>; 4]> {
         let mut markers = [None, None, None, None];
         for (marker, key) in markers.iter_mut().zip(OWNERSHIP_MARKER_KEYS) {
@@ -321,8 +414,17 @@ impl GrafeoQueryReader {
     }
 }
 
+/// 一代图库已提交的构建状态，见 [`GrafeoQueryReader::build_state`]。
+pub(crate) struct StoredBuildState {
+    pub file_states: HashMap<String, FileState>,
+    pub scanner_entries: Vec<(String, Vec<u8>)>,
+    pub conflicts: Vec<OwnershipConflict>,
+    pub node_count: usize,
+    pub edge_count: usize,
+}
+
 /// 引擎放在单文件库旁边的 WAL 目录；正常关闭时由引擎删除。
-fn wal_path(db_path: &Path) -> PathBuf {
+pub(crate) fn wal_path(db_path: &Path) -> PathBuf {
     let mut path = db_path.as_os_str().to_owned();
     path.push(".wal");
     PathBuf::from(path)
@@ -857,8 +959,7 @@ impl GrafeoGraphStore {
     /// grafeo 在 `edge + storage` 特性集下没有事务，写序列本身没有原子性保证，
     /// 所以只能靠**顺序**换取「失败后仍可判读」：
     /// 1. 先把 4 个 marker 的旧记录清干净（正常情况下一个都没有）；
-    /// 2. 写空账本形状（此刻账本为空，本步实际不写任何记录）；
-    /// 3. **最后**写 4 个 marker。
+    /// 2. **最后**写 4 个 marker（空账本就是没有记录，不需要另写）。
     ///
     /// 反过来的话，中途崩溃会留下「标记齐了、账本却没有」的半 marker 库——
     /// 这种库在下次打开时会被严格校验判成残缺而要求重建，等于把一次可重试的
@@ -878,14 +979,7 @@ impl GrafeoGraphStore {
         }
         self.ownership_ledgers.clear();
 
-        // 第 2 步：写账本记录。初始化时账本恒为空，这一步是「保持形状正确」的
-        // 显式占位——将来若允许带初始账本初始化，写入点就在这里，且仍排在
-        // marker 之前。
-        for (origin_file, ledger) in self.ownership_ledgers.clone() {
-            self.put_ownership_ledger(&origin_file, &ledger)?;
-        }
-
-        // 第 3 步（最后一笔）：写 marker。走到这里账本已经就位，
+        // 第 2 步（最后一笔）：写 marker。空库的账本就是「一条记录都没有」，
         // marker 一旦落盘就代表「这个库的 ownership 状态是完整的」。
         self.put_state(
             KEY_OWNERSHIP_SCHEMA_VERSION,
@@ -893,7 +987,7 @@ impl GrafeoGraphStore {
         )?;
         self.put_state(
             KEY_OWNERSHIP_LEDGER_VERSION,
-            &OWNERSHIP_LEDGER_VERSION.to_string(),
+            &LEDGER_RECORD_VERSION.to_string(),
         )?;
         self.put_state(
             KEY_PROJECT_BINDING_SCHEMA_VERSION,
@@ -908,20 +1002,7 @@ impl GrafeoGraphStore {
         check_ownership_markers(self.disk_ownership_markers(), binding)
     }
 
-    /// upsert 一条账本记录（`origin_file:` 前缀 + 来源文件路径）
-    fn put_ownership_ledger(
-        &mut self,
-        origin_file: &str,
-        ledger: &FileContributionLedger,
-    ) -> GraphStoreResult<()> {
-        let text =
-            serde_json::to_string(ledger).map_err(|err| GraphStoreError::SerializeFailed {
-                reason: format!("序列化来源账本 {origin_file} 失败：{err}"),
-            })?;
-        self.put_state(&ownership_ledger_key(origin_file), &text)
-    }
-
-    /// 把内存账本原样落到磁盘，并保证「账本 → marker」的写入顺序。
+    /// 把内存账本中图没有记下的部分落到磁盘，并保证「账本 → marker」的写入顺序。
     ///
     /// 这一步是 `persist_index` 的尾部动作，也是本包最需要小心的地方：
     /// grafeo 没有事务，任何一步失败都可能留下半状态。这里按下面的顺序换取
@@ -964,23 +1045,33 @@ impl GrafeoGraphStore {
             }
         })?;
 
-        // 1) 新增/更新的账本记录先落盘。
-        //    按 key 逐个写而不是整表 `clone()` 一份再遍历：账本可能有成千上万条，
-        //    整表深拷贝纯属为绕开「遍历时可变借用 `self`」多付一份内存。先把 key
-        //    收集出来、再按 key 回查，写入语义完全相同（快照不变，`put_*` 不动
-        //    账本）。与下面第 2 步的删除段同一做法。
-        let write_keys: Vec<String> = self.ownership_ledgers.keys().cloned().collect();
-        for origin_file in write_keys {
-            let Some(ledger) = self.ownership_ledgers.get(&origin_file) else {
-                continue;
-            };
-            let key = ownership_ledger_key(&origin_file);
-            let text =
-                serde_json::to_string(ledger).map_err(|err| GraphStoreError::SerializeFailed {
+        // 1) 新增/更新的账本记录先落盘。图里已有的内容不再存一遍（见 `grafeo_ledger`）；
+        //    没有改动的文件也要重算：别的文件增删定义，会改变共享节点归谁所有。
+        let graph = GraphByOrigin::new(
+            self.iter_nodes()?,
+            self.seen_edges
+                .iter()
+                .filter_map(|(_, _, _, _, _, origin)| origin.as_deref()),
+        );
+        let records: Vec<LedgerRecord> = self
+            .ownership_ledgers
+            .values()
+            .map(|ledger| {
+                graph.compact(ledger, |edge| {
+                    self.seen_edges.contains(&edge_dedup_key(edge))
+                })
+            })
+            .collect();
+        drop(graph);
+        for record in records {
+            let origin_file = record.origin_file();
+            let text = record
+                .to_json()
+                .map_err(|err| GraphStoreError::SerializeFailed {
                     reason: format!("序列化来源账本 {origin_file} 失败：{err}"),
                 })?;
             injector.before(PersistWriteKind::OwnershipLedgerUpsert)?;
-            self.put_state(&key, &text)?;
+            self.put_state(&ownership_ledger_key(origin_file), &text)?;
         }
 
         // 2) 删除磁盘上已不再属于本快照的账本记录。判据是「当前磁盘有、快照里
@@ -1013,7 +1104,7 @@ impl GrafeoGraphStore {
         injector.before(PersistWriteKind::OwnershipLedgerVersionMarker)?;
         self.put_state(
             KEY_OWNERSHIP_LEDGER_VERSION,
-            &OWNERSHIP_LEDGER_VERSION.to_string(),
+            &LEDGER_RECORD_VERSION.to_string(),
         )?;
         injector.before(PersistWriteKind::ProjectBindingSchemaMarker)?;
         self.put_state(
@@ -1103,11 +1194,14 @@ impl GrafeoGraphStore {
             }
             by_node_id.insert(node.id, id);
         }
+        let mut ledger_records = Vec::new();
         for (key, value, node_id) in state_records {
-            self.load_state_record(key, value, node_id)?;
+            self.load_state_record(key, value, node_id, &mut ledger_records)?;
         }
 
         let mut facts = HashSet::new();
+        // 只有带账本的库才需要留下边的内容，用来拼回账本。
+        let mut owned_edges = Vec::new();
         for edge in self.db.iter_edges() {
             let (Some(from), Some(to)) = (by_node_id.get(&edge.src), by_node_id.get(&edge.dst))
             else {
@@ -1119,8 +1213,16 @@ impl GrafeoGraphStore {
                 edge.get_property(key).cloned()
             })?;
             facts.insert(edge_dedup_key(&restored));
+            if !ledger_records.is_empty() {
+                owned_edges.push(restored);
+            }
         }
         self.seen_edges = facts;
+        if !ledger_records.is_empty() {
+            let ledgers =
+                restore_ledgers(ledger_records, self.iter_nodes()?, owned_edges.into_iter())?;
+            self.ownership_ledgers = ledgers;
+        }
         Ok(())
     }
 
@@ -1134,6 +1236,7 @@ impl GrafeoGraphStore {
         key: Option<String>,
         value: Option<String>,
         node_id: NodeId,
+        ledger_records: &mut Vec<LedgerRecord>,
     ) -> GraphStoreResult<()> {
         let key = key.ok_or_else(|| GraphStoreError::Corrupted {
             reason: format!("索引状态节点 {node_id:?} 缺少 {PROP_STATE_KEY} 属性"),
@@ -1170,20 +1273,7 @@ impl GrafeoGraphStore {
             // `load_ownership_ledgers_from_path` 的同类断言同口径）。
             // 不一致意味着 key 与内容已经分叉，按损坏处理比「信 key 丢 payload」
             // 或「信 payload 丢 key」都诚实。
-            let ledger: FileContributionLedger =
-                serde_json::from_str(&value).map_err(|err| GraphStoreError::DeserializeFailed {
-                    reason: format!("还原来源账本 {origin_file} 失败：{err}"),
-                })?;
-            if ledger.origin_file != origin_file {
-                return Err(GraphStoreError::Corrupted {
-                    reason: format!(
-                        "来源账本 {origin_file} 的 payload origin_file 是 {}，与 key 不一致",
-                        ledger.origin_file
-                    ),
-                });
-            }
-            self.ownership_ledgers
-                .insert(ledger.origin_file.clone(), ledger);
+            ledger_records.push(read_ledger_record(origin_file, &value)?);
         } else {
             return Err(GraphStoreError::Corrupted {
                 reason: format!("未知索引状态 key：{key}"),
@@ -1352,6 +1442,91 @@ impl GraphReadStore for GrafeoGraphStore {
     }
 }
 
+impl GrafeoGraphStore {
+    /// 用给定内容覆盖已有节点；与 `upsert_node` 不同，旧 meta 不参与合并。
+    fn overwrite_node(&mut self, node: &Node) -> GraphStoreResult<()> {
+        let existing = *self
+            .node_ids
+            .get(&node.id)
+            .ok_or_else(|| GraphStoreError::NotFound {
+                resource: format!("node {}", node.id),
+            })?;
+        self.set_node_content(existing, node, node.meta.as_ref())?;
+        self.dirty_nodes.insert(node.id.clone());
+        Ok(())
+    }
+
+    /// 写一个已有节点除 id 以外的全部属性。
+    fn set_node_content(
+        &self,
+        existing: NodeId,
+        node: &Node,
+        meta: Option<&serde_json::Value>,
+    ) -> GraphStoreResult<()> {
+        let session = self.db.session();
+        let updates = [
+            (
+                PROP_NODE_TYPE,
+                Value::from(enum_name(&node.node_type)?.as_str()),
+            ),
+            (PROP_PATH, Value::from(node.path.as_str())),
+            (PROP_NAME, Value::from(node.name.as_str())),
+            (PROP_META, meta_to_text(meta)?),
+            (PROP_ORIGIN_FILE, optional_text(node.origin_file.as_deref())),
+        ];
+        for (key, value) in updates {
+            session
+                .set_node_property(existing, key, value)
+                .map_err(|err| GraphStoreError::WriteFailed {
+                    reason: format!("写节点属性 {key} 失败：{err}"),
+                })?;
+        }
+        Ok(())
+    }
+
+    /// 按完整事实删边。找不到对应的边说明去重表与库不一致，按损坏报错。
+    fn remove_edges(&mut self, facts: &HashSet<EdgeFactKey>) -> GraphStoreResult<()> {
+        if facts.is_empty() {
+            return Ok(());
+        }
+        let names: HashMap<NodeId, &str> = self
+            .node_ids
+            .iter()
+            .map(|(id, node)| (*node, id.as_str()))
+            .collect();
+        let sources: HashSet<&str> = facts.iter().map(|(from, ..)| from.as_str()).collect();
+        let session = self.db.session();
+        let mut removed = 0;
+        for from in sources {
+            let Some(&source) = self.node_ids.get(from) else {
+                continue;
+            };
+            for (target, edge_id) in session.get_neighbors_outgoing(source) {
+                let (Some(edge), Some(to)) = (session.get_edge(edge_id), names.get(&target)) else {
+                    return Err(GraphStoreError::Corrupted {
+                        reason: format!("节点 {from} 的边 {edge_id:?} 不完整"),
+                    });
+                };
+                let edge =
+                    edge_from_props(from.to_string(), to.to_string(), &edge.edge_type, |key| {
+                        edge.get_property(key).cloned()
+                    })?;
+                if facts.contains(&edge_dedup_key(&edge)) {
+                    session.delete_edge(edge_id);
+                    removed += 1;
+                }
+            }
+        }
+        if removed != facts.len() {
+            return Err(GraphStoreError::Corrupted {
+                reason: format!("要删除 {} 条边，库里只找到 {removed} 条", facts.len()),
+            });
+        }
+        self.seen_edges.retain(|fact| !facts.contains(fact));
+        Ok(())
+    }
+}
+
 impl GraphWriteStore for GrafeoGraphStore {
     fn upsert_node(&mut self, node: Node) -> GraphStoreResult<()> {
         let session = self.db.session();
@@ -1371,20 +1546,7 @@ impl GraphWriteStore for GrafeoGraphStore {
                 read_meta(|key| previous.get_property(key).cloned())?,
                 node.meta.clone(),
             );
-            let updates = [
-                (PROP_NODE_TYPE, Value::from(node_type.as_str())),
-                (PROP_PATH, Value::from(node.path.as_str())),
-                (PROP_NAME, Value::from(node.name.as_str())),
-                (PROP_META, meta_to_text(merged.as_ref())?),
-                (PROP_ORIGIN_FILE, optional_text(node.origin_file.as_deref())),
-            ];
-            for (key, value) in updates {
-                session
-                    .set_node_property(existing, key, value)
-                    .map_err(|err| GraphStoreError::WriteFailed {
-                        reason: format!("写节点属性 {key} 失败：{err}"),
-                    })?;
-            }
+            self.set_node_content(existing, &node, merged.as_ref())?;
             self.dirty_nodes.insert(node.id.clone());
             self.removed_nodes.remove(&node.id);
             return Ok(());
@@ -1480,6 +1642,46 @@ impl GraphWriteStore for GrafeoGraphStore {
             !removed.contains(from.as_str()) && !removed.contains(to.as_str())
         });
         Ok(())
+    }
+
+    /// 只写差异：大图里改一个页面，绝大多数节点和边原样不动。
+    ///
+    /// 先删后加：节点被删时引擎不级联删边，过期的边要在端点还在时先摘掉。
+    fn replace_graph(
+        &mut self,
+        nodes: &[Cow<'_, Node>],
+        edges: &[&Edge],
+    ) -> GraphStoreResult<bool> {
+        let wanted_edges: HashSet<EdgeFactKey> =
+            edges.iter().map(|edge| edge_dedup_key(edge)).collect();
+        let stale_edges: HashSet<EdgeFactKey> =
+            self.seen_edges.difference(&wanted_edges).cloned().collect();
+        drop(wanted_edges);
+        self.remove_edges(&stale_edges)?;
+
+        let wanted_ids: HashSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
+        let stale_ids: Vec<String> = self
+            .node_ids
+            .keys()
+            .filter(|id| !wanted_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        if !stale_ids.is_empty() {
+            self.remove_nodes_by_ids(&stale_ids)?;
+        }
+
+        for node in nodes {
+            match self.get_node(&node.id)? {
+                None => self.upsert_node(node.clone().into_owned())?,
+                Some(current) if current == **node => {}
+                Some(_) => self.overwrite_node(node)?,
+            }
+        }
+        for edge in edges {
+            // `add_edge` 自带去重，已有的边不会重写。
+            self.add_edge((*edge).clone())?;
+        }
+        Ok(true)
     }
 
     fn node_type_of(&self, node_id: &str) -> GraphStoreResult<Option<NodeType>> {
