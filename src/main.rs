@@ -2177,9 +2177,8 @@ fn main() -> Result<()> {
                     report.node_count,
                     report.edge_count
                 );
-                if report.diagnostics.is_empty() {
-                    println!("Graph database built at {:?}", db_path);
-                } else {
+                println!("Graph database built at {:?}", db_path);
+                if !report.diagnostics.is_empty() {
                     println!("{}", payload);
                 }
             } else {

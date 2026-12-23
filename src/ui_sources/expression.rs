@@ -106,6 +106,8 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
     while let Some(current) = input[at..].chars().next() {
         if current.is_whitespace() {
             at += current.len_utf8();
+        } else if let Some(comment) = comment_length(&input[at..]) {
+            at += comment;
         } else if matches!(current, '\'' | '"') {
             at = read_quoted(input, at + 1, current)?.1;
             tokens.push(Token::Literal);
@@ -134,6 +136,15 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
         }
     }
     Ok(tokens)
+}
+
+/// 以注释开头时返回注释的长度：`//` 到行尾，`/* */` 到结束符；没有闭合的 `/*` 一直到末尾。
+fn comment_length(rest: &str) -> Option<usize> {
+    if rest.starts_with("//") {
+        return Some(rest.find('\n').unwrap_or(rest.len()));
+    }
+    let body = rest.strip_prefix("/*")?;
+    Some(body.find("*/").map_or(rest.len(), |end| end + 4))
 }
 
 fn is_name_char(value: char) -> bool {
@@ -193,6 +204,16 @@ mod tests {
             ["date1", "model1.收入", "model1.NY.year"]
         );
         assert!(chains("SUM(1.5) AND 'model1.a'").is_empty());
+    }
+
+    /// 注释掉的部分不是引用；字符串里的 `//` 不是注释。
+    #[test]
+    fn comments_are_skipped() {
+        assert_eq!(
+            chains("//model1.a\nmodel1.b/2 /* model1.c\n */ + IF(x='http://y', model1.d, 0) //e"),
+            ["model1.b", "x", "model1.d"]
+        );
+        assert!(chains("/* model1.a").is_empty());
     }
 
     /// 方括号里的任何文字都是名称，包括关键字和 `]]`。

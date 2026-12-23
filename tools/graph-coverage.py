@@ -161,6 +161,9 @@ class Page:
         self.params = {p.get("name") for p in data.get("params") or []} | \
                       {p.get("id") for p in data.get("params") or []}
         self.params -= {None, ""}
+        # 页面内按 id 写参数，图里按 name 建节点；没有 name 的只能按 id。
+        self.param_names = {p.get("id"): p.get("name") or p.get("id") for p in data.get("params") or []}
+        self.param_ids = {name: ident for ident, name in self.param_names.items()}
         self.components, self.actions = collections.defaultdict(list), []
         self._collect(data.get("canvas"))
         names = sorted(self.sources, key=len, reverse=True)
@@ -236,6 +239,7 @@ class Project:
         self.root = root
         self.files = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
         self.tables = {}
+        self.pages = {}
         for path in sorted(self.files):
             if path.endswith(".tbl"):
                 self.tables[path] = self.load(path)
@@ -245,6 +249,11 @@ class Project:
             return json.loads((self.root / path).read_text("utf-8-sig"))
         except (OSError, ValueError) as error:
             fail("cannot read %s: %s" % (path, error))
+
+    def page(self, path):
+        if path not in self.pages:
+            self.pages[path] = self.load(path)
+        return self.pages[path]
 
     def table_ids(self, path):
         """一张表在图里可能用的两个节点 id：文件名和物理表名。"""
@@ -413,7 +422,7 @@ def check_page(page, project, graph, tally):
                     graph, path, owner, lambda t, g=target: t == g, None, other), sample)
         if page.param_ref and (bare.lower().endswith(("exp", "condition", "value")) or "${" in value):
             for param in sorted(set(page.param_ref.findall(text))):
-                target = "param:%s|%s" % (path, param)
+                target = "param:%s|%s" % (path, page.param_names.get(param, param))
                 tally.add(place + " uses page parameter", label, status_of(
                     graph, path, owner, lambda t, g=target: t == g, None, param), sample)
 
@@ -423,6 +432,7 @@ def check_link_action(page, owner, action, project, graph, tally):
     if action.get("targetType") != "url":
         if isinstance(action.get("path"), int):
             check_page_link("action opens file", page, owner, action["path"], project, graph, tally)
+            check_passed_params(page, owner, action, project, graph, tally)
         return
     link = re.search(r"/([^\s?#'\"]+\.(?:spg|mpg|tpg|rpt|dash))(?![\w.])", unquote(action.get("url") or ""))
     if link:
@@ -434,6 +444,28 @@ def check_link_action(page, owner, action, project, graph, tally):
             found = any(t.partition(":")[2] == target for t in graph.targets[(page.path, owner)])
             tally.add("action opens file", "by URL", "linked" if found else "missing",
                       "%s: %s -> %s" % (page.path, owner, target))
+
+
+def check_passed_params(page, owner, action, project, graph, tally):
+    """传给目标页面的参数，和目标页面里使用它的组件，必须落在同一个节点上。"""
+    refs = page.data.get("referenceResources") or []
+    reference = refs[action["path"]] if 0 <= action["path"] < len(refs) else None
+    target = resolve(reference, page.path, project) if isinstance(reference, str) else None
+    if target not in project.files or not target.endswith(".spg"):
+        return
+    content = project.page(target)
+    ids = {p.get("name"): p.get("id") for p in content.get("params") or []}
+    text = json.dumps(content.get("canvas"), ensure_ascii=False)
+    for item in action.get("data") or []:
+        name, ident = item.get("name"), ids.get(item.get("name"))
+        if not ident or not re.search(r"(?<![\w.])%s(?!\w)" % re.escape(ident), text):
+            continue
+        nodes = {"param:%s|%s" % (target, n) for n in (name, ident)}
+        sent = nodes & graph.targets[(page.path, owner)]
+        shared = sent & graph.page_targets[target]
+        tally.add("passed parameter reaches its users", "link.data",
+                  "linked" if shared else "partial" if sent else "missing",
+                  "%s: %s -> %s %s" % (page.path, owner, target, name))
 
 
 def check_page_link(kind, page, owner, index, project, graph, tally):
@@ -478,6 +510,8 @@ def check_edges(pages, project, graph):
         if prefix not in ("field", "model", "comp", "param") or "|" not in rest:
             continue
         name = rest.partition("|")[2]
+        if prefix == "param":
+            name = name if name in own_text(page, owner[1]) else page.param_ids.get(name, name)
         if name.endswith((".*", ".totalRowCount__")):
             name = name.rpartition(".")[0]
         if prefix == "param" and rest.partition("|")[0] != page.path:
@@ -506,6 +540,29 @@ def check_edges(pages, project, graph):
     unknown = set(invented)
     touching = sum(1 for source, _, target in graph.edges if source in unknown or target in unknown)
     return result, samples, invented, touching
+
+
+def check_used_columns(project, graph):
+    """页面读写的物理表字段，表文件里是否真有这一列。totalRowCount__ 和 * 是平台的隐含写法。"""
+    columns = collections.defaultdict(set)
+    for path, data in project.tables.items():
+        for group in ("dimensions", "measures"):
+            for column in data.get(group) or []:
+                columns[posixpath.basename(path)[:-4]] |= {column.get("name"), column.get("dbfield")}
+    result, samples = collections.Counter(), []
+    for source, kind, target in graph.edges:
+        if kind in ("Contains", "FieldAlias") or not target.startswith("field:") or "|" in target:
+            continue
+        table, _, field = target[len("field:"):].partition(".")
+        if table not in columns:
+            status = "table has no file"
+        elif field in columns[table] or field in ("totalRowCount__", "*"):
+            status = "column exists"
+        else:
+            status = "no such column"
+            samples.append("%s -> %s" % (source, target))
+        result[status] += 1
+    return result, samples[:10]
 
 
 # ---------------------------------------------------------------- 输出
@@ -537,6 +594,7 @@ def main():
     for page in pages.values():
         check_page(page, project, graph, tally)
     supported, bad_samples, invented, touching = check_edges(pages, project, graph)
+    used_columns, column_samples = check_used_columns(project, graph)
 
     kinds = collections.defaultdict(collections.Counter)
     for (kind, _), counts in tally.rows.items():
@@ -549,11 +607,13 @@ def main():
              **({} if args.no_samples else {"samples": {
                  s: tally.samples[(k, key, s)] for s in STATUSES if tally.samples.get((k, key, s))}})}
             for (k, key), c in sorted(tally.rows.items())],
+        "used_columns": dict(used_columns),
         "edge_support": {k: dict(v) for k, v in supported.items()},
         "invented_models": len(invented), "edges_touching_invented_models": touching,
     }
     if not args.no_samples:
         report["unsupported_samples"] = dict(bad_samples)
+        report["used_column_samples"] = column_samples
         report["invented_model_samples"] = sorted(invented)[:20]
     if args.json:
         Path(args.json).write_text(json.dumps(report, ensure_ascii=False, indent=1), "utf-8")
@@ -576,6 +636,8 @@ def main():
         print("%-26s %7d supported %6d unsupported" % (kind, counts["supported"], counts["unsupported"]))
     print("\nModel nodes with no table file, page source or output table: %d, with %d edges"
           % (len(invented), touching))
+    print("physical table fields used by pages: "
+          + ", ".join("%s %d" % item for item in sorted(used_columns.items())))
 
 
 if __name__ == "__main__":

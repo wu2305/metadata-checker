@@ -18,6 +18,10 @@
     {
       "code": "LINEAGE_EXPR_UNPARSED",
       "severity": "Info"
+    },
+    {
+      "code": "SCANNER_UNRESOLVED_REFERENCE",
+      "severity": "Warning"
     }
   ],
   "evidence": [

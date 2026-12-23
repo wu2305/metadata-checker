@@ -1,3 +1,5 @@
+mod references;
+
 use super::{
     PageCatalog, ReferenceUnresolved, add_edge_with_meta, add_identified_node, add_node,
     resolve_reference_path_in,
@@ -44,6 +46,12 @@ struct PageScope<'a> {
     page: &'a str,
     /// 页面局部模型的局部名（source id）集合。
     local_models: &'a HashSet<String>,
+    /// 局部模型绑定的表文件；内嵌数据流没有表文件，不在其中。
+    source_paths: &'a HashMap<String, String>,
+    /// 数据源上用表达式定义的字段（`<数据源>.<字段>`）；它们只在本页存在，表里没有这一列。
+    custom_fields: HashSet<String>,
+    /// 本页声明的参数，按 id 查。
+    params: HashMap<&'a str, &'a crate::superpage::SpgParam>,
     /// 是否启用页面局部身份；false 时所有 model/field 保持全局。
     enabled: bool,
 }
@@ -51,6 +59,40 @@ struct PageScope<'a> {
 impl<'a> PageScope<'a> {
     fn is_local(&self, model: &str) -> bool {
         self.enabled && self.local_models.contains(model)
+    }
+
+    /// 该名字是否不可能是模型：页面局部身份下，模型只能是本页声明的 source。
+    ///
+    /// 语法树解析不看页面声明，会把列表里的裸字段名、组件名猜成模型；这类名字由
+    /// [`link_references`] 按声明和数据上下文解释。
+    fn rejects(&self, model: &str) -> bool {
+        self.enabled && !self.local_models.contains(model)
+    }
+
+    /// 模型所在的文件：表文件；内嵌数据流就在本页里。
+    fn model_path(&self, model: &str) -> String {
+        match self.source_paths.get(model) {
+            Some(path) => path.clone(),
+            None if self.is_local(model) => self.page.to_string(),
+            None => format!("{model}.tbl"),
+        }
+    }
+
+    /// 模型背后的物理表名；内嵌数据流没有物理表。
+    fn physical_table(&self, model: &str) -> Option<String> {
+        if self.is_local(model) && !self.source_paths.contains_key(model) {
+            return None;
+        }
+        resolve_physical_table_name(&self.model_path(model))
+    }
+
+    /// 引用写到的字段所在的列。`客户.名称` 是先取本表的 `客户` 列，再取维表的 `名称`，
+    /// 本表里没有叫 `客户.名称` 的列。
+    fn column<'f>(&self, field: &'f str) -> &'f str {
+        match field.split_once('.') {
+            Some((column, _)) if self.enabled => column,
+            _ => field,
+        }
     }
 
     /// 模型 id：局部 source 带页面段，其余走全局身份。
@@ -263,6 +305,17 @@ pub(crate) fn scan_page_reference_failures(
                 reason.to_string(),
             );
         }
+    }
+    let page = logical_path.replace('\\', "/");
+    for name in crate::superpage::references::page_references(&meta).unresolved {
+        diags.record_unresolved_reference(
+            crate::output::Location {
+                source_file: Some(logical_path.to_string()),
+                node_id: Some(name.owner.node_id(&page)),
+                json_path: Some(name.json_path),
+            },
+            name.detail,
+        );
     }
     Ok(())
 }
@@ -817,6 +870,32 @@ fn model_field_path(model: &str, field: &str) -> String {
     }
 }
 
+fn array_items<'v>(
+    value: &'v serde_json::Value,
+    key: &str,
+) -> impl Iterator<Item = &'v serde_json::Value> + use<'v> {
+    let items = value.get(key).and_then(|items| items.as_array());
+    items.into_iter().flatten()
+}
+
+/// 页面数据源的自定义字段；引用时写 `dbfield`，也可以写业务名。
+fn custom_fields(page: &serde_json::Value) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for source in array_items(page, "sources") {
+        let Some(id) = source.get("id").and_then(|id| id.as_str()) else {
+            continue;
+        };
+        for field in array_items(source, "customFields") {
+            for key in ["dbfield", "name"] {
+                if let Some(name) = field.get(key).and_then(|name| name.as_str()) {
+                    names.insert(format!("{id}.{name}"));
+                }
+            }
+        }
+    }
+    names
+}
+
 /// 从模型路径中提取物理表名（去除路径前缀和 .tbl 后缀）。
 /// - "$DATA:/主数据/fact_qwSidebar.tbl" -> "fact_qwSidebar"
 /// - "data/table1.tbl" -> "table1"
@@ -832,92 +911,131 @@ fn resolve_physical_table_name(model_path: &str) -> Option<String> {
     Some(stem)
 }
 
+/// 一处模型引用涉及的节点：页面里的模型，以及它背后的物理表。
+struct ReferencedNodes {
+    model_id: String,
+    /// 只写了模型名、没有字段时为空。
+    field_id: Option<String>,
+    physical: Option<PhysicalNodes>,
+}
+
+struct PhysicalNodes {
+    table: String,
+    model_id: String,
+    field_id: Option<String>,
+}
+
+/// 确保一处模型引用涉及的节点都存在，并把局部字段与物理表字段用别名边连起来。
+fn ensure_referenced_nodes(
+    graph: &mut dyn GraphWriteStore,
+    model: &str,
+    field: &str,
+    scope: &PageScope<'_>,
+) -> Result<ReferencedNodes> {
+    let model_path = scope.model_path(model);
+    let column = scope.column(field);
+    let (model_id, field_id) = ensure_model_field_with_scope(
+        graph,
+        model,
+        column,
+        &model_path,
+        None,
+        ModelIdentity::Local,
+        Some(scope),
+    )?;
+    let mut nodes = ReferencedNodes {
+        model_id,
+        field_id,
+        physical: None,
+    };
+    // 物理表身份恒为全局：即便与局部 source 同名也是另一个实体，必须各写各的节点。
+    let Some(table) = scope.physical_table(model) else {
+        return Ok(nodes);
+    };
+    if nodes.model_id == scope.physical_model_id(&table)? {
+        return Ok(nodes);
+    }
+    // 自定义字段不是表里的列：只连到表，不给表添一个不存在的字段。
+    let is_custom = scope.custom_fields.contains(&format!("{model}.{column}"));
+    let column = if is_custom { "" } else { column };
+    let (model_id, field_id) = ensure_model_field_with_scope(
+        graph,
+        &table,
+        column,
+        &model_path,
+        None,
+        ModelIdentity::Global,
+        Some(scope),
+    )?;
+    if let (Some(local), Some(physical)) = (&nodes.field_id, &field_id) {
+        add_edge_with_meta(
+            graph,
+            local,
+            physical,
+            EdgeType::FieldAlias,
+            Some(model_field_path(model, column)),
+            None,
+        )?;
+    }
+    nodes.physical = Some(PhysicalNodes {
+        table,
+        model_id,
+        field_id,
+    });
+    Ok(nodes)
+}
+
+/// 从 `from_id` 连到一处模型引用的模型与字段；局部模型和物理表各连一份。
+///
+/// `edge_type` 用于模型，`field_edge_type` 用于字段。
+fn link_model_reference(
+    graph: &mut dyn GraphWriteStore,
+    from_id: &str,
+    model: &str,
+    field: &str,
+    (edge_type, field_edge_type): (EdgeType, EdgeType),
+    edge_meta: &serde_json::Value,
+    scope: &PageScope<'_>,
+) -> Result<()> {
+    if scope.rejects(model) {
+        return Ok(());
+    }
+    let nodes = ensure_referenced_nodes(graph, model, field, scope)?;
+    let mut link = |to: &str, edge_type: &EdgeType, name: &str| {
+        add_edge_with_meta(
+            graph,
+            from_id,
+            to,
+            edge_type.clone(),
+            Some(model_field_path(name, field)),
+            Some(edge_meta.clone()),
+        )
+    };
+    link(&nodes.model_id, &edge_type, model)?;
+    if let Some(field_id) = &nodes.field_id {
+        link(field_id, &field_edge_type, model)?;
+    }
+    if let Some(physical) = &nodes.physical {
+        link(&physical.model_id, &edge_type, &physical.table)?;
+        if let Some(field_id) = &physical.field_id {
+            link(field_id, &field_edge_type, &physical.table)?;
+        }
+    }
+    Ok(())
+}
+
 /// 添加从 from_id 读取 model.field 的关系边。
 fn add_model_read_with_scope(
     graph: &mut dyn GraphWriteStore,
     from_id: &str,
     model: &str,
     field: &str,
-    model_path: &str,
     edge_meta: serde_json::Value,
     edge_type: EdgeType,
-    scope: Option<&PageScope<'_>>,
+    scope: &PageScope<'_>,
 ) -> Result<()> {
-    let (model_id, field_id) = ensure_model_field_with_scope(
-        graph,
-        model,
-        field,
-        model_path,
-        None,
-        ModelIdentity::Local,
-        scope,
-    )?;
-    add_edge_with_meta(
-        graph,
-        from_id,
-        &model_id,
-        edge_type.clone(),
-        Some(model_field_path(model, field)),
-        Some(edge_meta.clone()),
-    )?;
-    // 字段级读取边：组件直接指向字段节点（字段名为空时无字段节点，只保留模型级边）
-    if let Some(field_id) = &field_id {
-        add_edge_with_meta(
-            graph,
-            from_id,
-            field_id,
-            edge_type.clone(),
-            Some(model_field_path(model, field)),
-            Some(edge_meta.clone()),
-        )?;
-    }
-
-    // 同时创建到物理表的读取边（如果局部模型 ID 与物理表名不同）
-    if let Some(physical_name) = resolve_physical_table_name(model_path) {
-        // 物理表身份恒为全局：即便与局部 source 同名也是另一个实体，必须各写各的节点。
-        if model_id != resolve_model_identity(&physical_name, ModelIdentity::Global, scope)? {
-            let (phy_model_id, phy_field_id) = ensure_model_field_with_scope(
-                graph,
-                &physical_name,
-                field,
-                model_path,
-                None,
-                ModelIdentity::Global,
-                scope,
-            )?;
-            add_edge_with_meta(
-                graph,
-                from_id,
-                &phy_model_id,
-                edge_type.clone(),
-                Some(model_field_path(&physical_name, field)),
-                Some(edge_meta.clone()),
-            )?;
-            // 字段级读取边：组件直接指向物理字段节点（字段名为空时无字段节点）
-            if let Some(phy_field_id) = &phy_field_id {
-                add_edge_with_meta(
-                    graph,
-                    from_id,
-                    phy_field_id,
-                    edge_type.clone(),
-                    Some(model_field_path(&physical_name, field)),
-                    Some(edge_meta.clone()),
-                )?;
-                // 局部模型字段到物理表字段的别名映射
-                if let Some(field_id) = &field_id {
-                    add_edge_with_meta(
-                        graph,
-                        field_id,
-                        phy_field_id,
-                        EdgeType::FieldAlias,
-                        Some(model_field_path(model, field)),
-                        None,
-                    )?;
-                }
-            }
-        }
-    }
-    Ok(())
+    let edge_types = (edge_type.clone(), edge_type);
+    link_model_reference(graph, from_id, model, field, edge_types, &edge_meta, scope)
 }
 
 /// 添加从 from_id 写入 model.field 的关系边。
@@ -926,85 +1044,12 @@ fn add_model_write_with_scope(
     from_id: &str,
     model: &str,
     field: &str,
-    model_path: &str,
     edge_type: EdgeType,
     edge_meta: serde_json::Value,
-    scope: Option<&PageScope<'_>>,
+    scope: &PageScope<'_>,
 ) -> Result<()> {
-    let (model_id, field_id) = ensure_model_field_with_scope(
-        graph,
-        model,
-        field,
-        model_path,
-        None,
-        ModelIdentity::Local,
-        scope,
-    )?;
-    add_edge_with_meta(
-        graph,
-        from_id,
-        &model_id,
-        edge_type.clone(),
-        Some(model_field_path(model, field)),
-        Some(edge_meta.clone()),
-    )?;
-    // 字段级写入边：action 直接指向字段节点（字段名为空时无字段节点，只保留模型级边）
-    if let Some(field_id) = &field_id {
-        add_edge_with_meta(
-            graph,
-            from_id,
-            field_id,
-            EdgeType::FieldWrite,
-            Some(model_field_path(model, field)),
-            Some(edge_meta.clone()),
-        )?;
-    }
-
-    // 同时创建到物理表的写入边（如果局部模型 ID 与物理表名不同）
-    if let Some(physical_name) = resolve_physical_table_name(model_path) {
-        if model_id != resolve_model_identity(&physical_name, ModelIdentity::Global, scope)? {
-            let (phy_model_id, phy_field_id) = ensure_model_field_with_scope(
-                graph,
-                &physical_name,
-                field,
-                model_path,
-                None,
-                ModelIdentity::Global,
-                scope,
-            )?;
-            add_edge_with_meta(
-                graph,
-                from_id,
-                &phy_model_id,
-                edge_type.clone(),
-                Some(model_field_path(&physical_name, field)),
-                Some(edge_meta.clone()),
-            )?;
-            // 字段级写入边：action 直接指向物理字段节点（字段名为空时无字段节点）
-            if let Some(phy_field_id) = &phy_field_id {
-                add_edge_with_meta(
-                    graph,
-                    from_id,
-                    phy_field_id,
-                    EdgeType::FieldWrite,
-                    Some(model_field_path(&physical_name, field)),
-                    Some(edge_meta.clone()),
-                )?;
-                // 局部模型字段到物理表字段的别名映射
-                if let Some(field_id) = &field_id {
-                    add_edge_with_meta(
-                        graph,
-                        field_id,
-                        phy_field_id,
-                        EdgeType::FieldAlias,
-                        Some(model_field_path(model, field)),
-                        None,
-                    )?;
-                }
-            }
-        }
-    }
-    Ok(())
+    let edge_types = (edge_type, EdgeType::FieldWrite);
+    link_model_reference(graph, from_id, model, field, edge_types, &edge_meta, scope)
 }
 
 /// 参数身份取所属页面的完整路径；赋值、读取和跨页传参指向同一节点。
@@ -1024,6 +1069,40 @@ fn add_page_param(graph: &mut dyn GraphWriteStore, page_path: &str, name: &str) 
         Some(serde_json::json!({"kind": "param"})),
     )?;
     Ok(id)
+}
+
+/// 本页自己用到的参数。表达式和动作按内部 id（`param1`）写，别的页面打开本页时按参数名传值；
+/// 节点统一用参数名，两边才能落到同一个节点。内部 id 记在 `param_id`。
+fn add_own_param(
+    graph: &mut dyn GraphWriteStore,
+    scope: &PageScope<'_>,
+    id: &str,
+) -> Result<String> {
+    let declared = scope
+        .params
+        .get(id)
+        .filter(|param| scope.enabled && !param.name.is_empty());
+    let Some(param) = declared else {
+        return add_page_param(graph, scope.page, id);
+    };
+    let node_id = crate::graph_identity::page_local_node_id(
+        crate::graph_identity::NodeIdKind::Param,
+        scope.page,
+        &param.name,
+    )?;
+    let mut meta = serde_json::json!({"kind": "param", "param_id": param.id, "declared": true});
+    if let Some(description) = param.desc.as_ref().filter(|text| !text.is_empty()) {
+        meta["description"] = serde_json::json!(description);
+    }
+    add_node(
+        graph,
+        node_id.clone(),
+        NodeType::Field,
+        scope.page.to_string(),
+        param.name.clone(),
+        Some(meta),
+    )?;
+    Ok(node_id)
 }
 
 /// 兼容旧签名：按旧全局身份建图（无页面局部 id），保持既有测试与 CLI 行为。
@@ -1125,6 +1204,9 @@ pub fn process_spg_file_in_catalog(
     let scope = PageScope {
         page: &page_key,
         local_models: &local_models,
+        source_paths: &source_path_map,
+        custom_fields: custom_fields(&meta.raw),
+        params: meta.params.iter().map(|p| (p.id.as_str(), p)).collect(),
         enabled: identity_mode == PageIdentityMode::OwnershipPageLocal,
     };
 
@@ -1351,10 +1433,6 @@ pub fn process_spg_file_in_catalog(
                     && let Some(ctx) = ctx
                     && let Some(data_set) = &ctx.inherited_data_context_data_set
                 {
-                    let model_path = source_path_map
-                        .get(data_set.as_str())
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| format!("{}.tbl", data_set));
                     let edge_meta = serde_json::json!({
                         "reason": format!(
                             "Component '{}' reads bare field '{}' from inherited dataSet '{}'",
@@ -1370,7 +1448,7 @@ pub fn process_spg_file_in_catalog(
                         "resolution": "inherited_container_data_context",
                         "target_model": data_set,
                         "target_field": bare_symbol,
-                        "target_model_path": model_path,
+                        "target_model_path": scope.model_path(data_set),
                         "data_context_component_id": ctx.inherited_data_context_component_id.as_deref(),
                         "data_context_json_path": ctx.inherited_data_context_json_path.as_deref(),
                         "data_context_source": ctx.inherited_data_context_source.as_deref(),
@@ -1381,19 +1459,14 @@ pub fn process_spg_file_in_catalog(
                         &comp_id,
                         data_set,
                         &bare_symbol,
-                        &model_path,
                         edge_meta,
                         EdgeType::Reads,
-                        Some(&scope),
+                        &scope,
                     )?;
                 }
                 for ref_type in &expr.refs {
                     match ref_type {
                         crate::superpage::RefType::ModelField(model, field) => {
-                            let model_path = source_path_map
-                                .get(model.as_str())
-                                .map(|p| p.to_string())
-                                .unwrap_or_else(|| format!("{}.tbl", model));
                             let edge_meta = serde_json::json!({
                                 "reason": format!("Component '{}' reads from model '{}'", comp.id, model),
                                 "actor_kind": "component",
@@ -1410,10 +1483,9 @@ pub fn process_spg_file_in_catalog(
                                 &comp_id,
                                 model,
                                 field,
-                                &model_path,
                                 edge_meta,
                                 EdgeType::Reads,
-                                Some(&scope),
+                                &scope,
                             )?;
                         }
                         crate::superpage::RefType::ComponentValue(target_id, _) => {
@@ -1477,7 +1549,7 @@ pub fn process_spg_file_in_catalog(
                             )?;
                         }
                         crate::superpage::RefType::Param(param_name) => {
-                            let param_id = add_page_param(graph, rel_path, &param_name)?;
+                            let param_id = add_own_param(graph, &scope, param_name)?;
                             let edge_meta = serde_json::json!({
                                 "reason": format!(
                                     "Component '{}' depends on param '{}' via field '{}'",
@@ -1576,10 +1648,6 @@ pub fn process_spg_file_in_catalog(
             let parts: Vec<&str> = submit_field.split('.').collect();
             if parts.len() >= 2 {
                 let model = parts[0];
-                let model_path = source_path_map
-                    .get(model)
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|| format!("{}.tbl", model));
                 let field = parts[1..].join(".");
 
                 let submit_meta = serde_json::json!({
@@ -1597,10 +1665,9 @@ pub fn process_spg_file_in_catalog(
                     &comp_id,
                     model,
                     &field,
-                    &model_path,
                     EdgeType::Writes,
                     submit_meta,
-                    Some(&scope),
+                    &scope,
                 )?;
             }
         }
@@ -1694,10 +1761,6 @@ pub fn process_spg_file_in_catalog(
                             let parts: Vec<&str> = submit_field.split('.').collect();
                             if parts.len() >= 2 {
                                 let model = parts[0];
-                                let model_path = source_path_map
-                                    .get(model)
-                                    .map(|p| p.to_string())
-                                    .unwrap_or_else(|| format!("{}.tbl", model));
                                 let field = parts[1..].join(".");
                                 let action_meta = serde_json::json!({
                                     "reason": format!("Action 'submitData' writes to field '{}'", field),
@@ -1714,10 +1777,9 @@ pub fn process_spg_file_in_catalog(
                                     &action_id,
                                     model,
                                     &field,
-                                    &model_path,
                                     EdgeType::ActionWrites,
                                     action_meta,
-                                    Some(&scope),
+                                    &scope,
                                 )?;
                             }
                         }
@@ -1725,10 +1787,6 @@ pub fn process_spg_file_in_catalog(
                 }
                 "updateData" | "insertData" | "deleteData" => {
                     if let Some(ref data_set) = action.data_set {
-                        let data_set_path = source_path_map
-                            .get(data_set)
-                            .map(|p| p.to_string())
-                            .unwrap_or_else(|| format!("{}.tbl", data_set));
                         for (field_name, field_value, value_type) in &action.field_values {
                             let ud_meta = serde_json::json!({
                                 "reason": format!("Action '{}' writes to field '{}'", action.action_type, field_name),
@@ -1745,10 +1803,9 @@ pub fn process_spg_file_in_catalog(
                                 &action_id,
                                 data_set,
                                 field_name,
-                                &data_set_path,
                                 EdgeType::ActionWrites,
                                 ud_meta,
-                                Some(&scope),
+                                &scope,
                             )?;
                             // If value_type is "exp", parse expression refs for dependency analysis
                             if value_type == "exp" {
@@ -1757,10 +1814,6 @@ pub fn process_spg_file_in_catalog(
                                     if let crate::superpage::RefType::ModelField(model, field) =
                                         ref_type
                                     {
-                                        let model_path = source_path_map
-                                            .get(&model)
-                                            .map(|p| p.to_string())
-                                            .unwrap_or_else(|| format!("{}.tbl", model));
                                         let read_meta = serde_json::json!({
                                                 "actor_kind": "action",
                                                 "actor_id": action_id,
@@ -1776,10 +1829,9 @@ pub fn process_spg_file_in_catalog(
                                             &action_id,
                                             &model,
                                             &field,
-                                            &model_path,
                                             read_meta,
                                             EdgeType::ActionReads,
-                                            Some(&scope),
+                                            &scope,
                                         )?;
                                     }
                                 }
@@ -1871,10 +1923,6 @@ pub fn process_spg_file_in_catalog(
                                 if let crate::superpage::RefType::ModelField(model, field) =
                                     ref_type
                                 {
-                                    let model_path = source_path_map
-                                        .get(&model)
-                                        .map(|p| p.to_string())
-                                        .unwrap_or_else(|| format!("{}.tbl", model));
                                     let read_meta = serde_json::json!({
                                         "actor_kind": "action",
                                         "actor_id": action_id,
@@ -1890,10 +1938,9 @@ pub fn process_spg_file_in_catalog(
                                         &action_id,
                                         &model,
                                         &field,
-                                        &model_path,
                                         read_meta,
                                         EdgeType::ActionReads,
-                                        Some(&scope),
+                                        &scope,
                                     )?;
                                 }
                             }
@@ -1902,7 +1949,7 @@ pub fn process_spg_file_in_catalog(
                 }
                 "setParamValue" => {
                     for (param_name, param_value) in &action.params {
-                        let param_id = add_page_param(graph, rel_path, param_name)?;
+                        let param_id = add_own_param(graph, &scope, param_name)?;
                         let sets_meta = serde_json::json!({
                             "reason": format!("setParamValue sets param '{}'", param_name),
                             "actor_kind": "action",
@@ -1924,10 +1971,6 @@ pub fn process_spg_file_in_catalog(
                         let refs = crate::superpage::parse_expression_refs(param_value);
                         for ref_type in refs {
                             if let crate::superpage::RefType::ModelField(model, field) = ref_type {
-                                let model_path = source_path_map
-                                    .get(&model)
-                                    .map(|p| p.to_string())
-                                    .unwrap_or_else(|| format!("{}.tbl", model));
                                 let read_meta = serde_json::json!({
                                     "actor_kind": "action",
                                     "actor_id": action_id,
@@ -1943,10 +1986,9 @@ pub fn process_spg_file_in_catalog(
                                     &action_id,
                                     &model,
                                     &field,
-                                    &model_path,
                                     read_meta,
                                     EdgeType::ActionReads,
-                                    Some(&scope),
+                                    &scope,
                                 )?;
                             }
                         }
@@ -2072,10 +2114,6 @@ pub fn process_spg_file_in_catalog(
                             let parts: Vec<&str> = submit_field.split('.').collect();
                             if parts.len() >= 2 {
                                 let model = parts[0];
-                                let model_path = source_path_map
-                                    .get(model)
-                                    .map(|p| p.to_string())
-                                    .unwrap_or_else(|| format!("{}.tbl", model));
                                 let field = parts[1..].join(".");
                                 let val_meta = serde_json::json!({
                                     "reason": format!("Action 'validateData' validates field '{}'", field),
@@ -2092,30 +2130,25 @@ pub fn process_spg_file_in_catalog(
                                     &action_id,
                                     model,
                                     &field,
-                                    &model_path,
                                     EdgeType::ActionValidates,
                                     val_meta,
-                                    Some(&scope),
+                                    &scope,
                                 )?;
                             }
                         }
                     }
                 }
                 "resetData" | "newData" | "refreshModels" | "refreshData" | "loadData" => {
-                    let mut targets: Vec<(String, String)> = Vec::new();
+                    let mut targets: Vec<String> = Vec::new();
                     if let Some(ref ds) = action.data_set {
-                        targets.push((ds.clone(), format!("{}.tbl", ds)));
+                        targets.push(ds.clone());
                     }
                     for sc in &action.submit_component {
                         if let Some(submit_field) = submit_field_map.get(sc) {
                             let parts: Vec<&str> = submit_field.split('.').collect();
                             if !parts.is_empty() {
                                 let model = parts[0].to_string();
-                                let model_path = source_path_map
-                                    .get(&model)
-                                    .map(|p| p.to_string())
-                                    .unwrap_or_else(|| format!("{}.tbl", model));
-                                targets.push((model, model_path));
+                                targets.push(model);
                             }
                         }
                     }
@@ -2141,7 +2174,7 @@ pub fn process_spg_file_in_catalog(
                             )?;
                         }
                     }
-                    for (model, model_path) in targets {
+                    for model in targets {
                         let load_meta = serde_json::json!({
                             "reason": format!("Action '{}' loads/resets model '{}'", action.action_type, model),
                             "actor_kind": "action",
@@ -2155,10 +2188,9 @@ pub fn process_spg_file_in_catalog(
                             &action_id,
                             &model,
                             "*",
-                            &model_path,
                             EdgeType::ActionLoadsData,
                             load_meta,
-                            Some(&scope),
+                            &scope,
                         )?;
                     }
                 }
@@ -2315,13 +2347,35 @@ pub fn process_spg_file_in_catalog(
             // 静默丢弃——整整三个类别的 cond→依赖边悬挂。这里按与组件表达式路径
             // 完全一致的 id / NodeType / meta 补建节点（add_node 幂等），符号本身
             // 就是事实，不存在凭空造节点的问题。
+            let mut condition_fields = Vec::new();
             let (target_node_id, target_property) = match kind {
                 "param" => {
-                    let param_id = add_page_param(graph, rel_path, target_id)?;
+                    let param_id = add_own_param(graph, &scope, target_id)?;
                     (param_id, None)
                 }
                 "model" => {
-                    let model_name = target_id.split('.').next().unwrap_or(target_id);
+                    let (model_name, field) = target_id.split_once('.').unwrap_or((target_id, ""));
+                    let owner = cond.owner_id.split(':').next().unwrap_or_default();
+                    let data_set = match cond.owner_type {
+                        crate::conditions::OwnerType::ModelSource => Some(owner),
+                        _ => component_contexts
+                            .get(owner)
+                            .and_then(|ctx| ctx.inherited_data_context_data_set.as_deref()),
+                    };
+                    let (model_name, field) = match data_set {
+                        _ if !scope.rejects(model_name) => (model_name, field),
+                        // 没写数据源的名称是外层数据集的字段
+                        Some(data_set) if !scope.rejects(data_set) => (data_set, target_id),
+                        // 对不上任何声明：不造模型节点，由扫描诊断报告
+                        _ => continue,
+                    };
+                    if scope.enabled
+                        && !field.is_empty()
+                        && let Some(field_id) =
+                            ensure_referenced_nodes(graph, model_name, field, &scope)?.field_id
+                    {
+                        condition_fields.push(field_id);
+                    }
                     (scope.model_id(model_name)?, None)
                 }
                 "component" => {
@@ -2371,14 +2425,17 @@ pub fn process_spg_file_in_catalog(
             {
                 obj.insert("target_property".to_string(), serde_json::json!(prop));
             }
-            add_edge_with_meta(
-                graph,
-                &cond_node_id,
-                &target_node_id,
-                EdgeType::DependsOn,
-                Some(sym.clone()),
-                Some(dep_edge_meta),
-            )?;
+            condition_fields.push(target_node_id);
+            for target in &condition_fields {
+                add_edge_with_meta(
+                    graph,
+                    &cond_node_id,
+                    target,
+                    EdgeType::DependsOn,
+                    Some(sym.clone()),
+                    Some(dep_edge_meta.clone()),
+                )?;
+            }
         }
     }
 
@@ -2431,6 +2488,13 @@ pub fn process_spg_file_in_catalog(
                 Some(trc_edge_meta),
             )?;
         }
+    }
+
+    if scope.enabled {
+        for param in &meta.params {
+            add_own_param(&mut guard, &scope, &param.id)?;
+        }
+        references::link_references(&mut guard, &meta, &scope)?;
     }
 
     // FileState.node_ids 落库口径要求跨后端字节一致：HashSet 枚举序依赖

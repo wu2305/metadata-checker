@@ -91,8 +91,8 @@ A table field, or a non-table symbol: a page parameter, a user property or a sys
   - `dataType` (string): Field data type.
   - `dbfield` (string): Physical column name.
   - `isDimension` (bool): Whether the field is a dimension; false on a measure.
-  - `param_id` (string): On a dashboard or report parameter: the internal id (param1) expressions use for it.
-  - `declared` (bool): On a dashboard or report parameter: whether that page declares it. False means another page passes a parameter the target does not have.
+  - `param_id` (string): On a declared page parameter: the internal id (param1) that expressions on the page use for it. The node is named by the parameter's name, which is what other pages pass.
+  - `declared` (bool): On a page parameter: true when the page declares it. False means another page passes a parameter that a dashboard or report does not have; absent when it is not known.
   - `length` (number or null): Declared length; null on some dimensions copied from a page-embedded dataflow.
   - `description` (string): Field description.
   - `inputField` (string): Dataflow: upstream input field.
@@ -254,6 +254,7 @@ A component's expression reads a model field.
   - `scanner/spg.rs::add_model_read_with_scope`: Writes the Component -> Model edge and, when the field name is known, the Component -> Field edge; a local model whose source maps to a physical table gets the same pair again on the physical table.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A bare symbol in a component's value that is not a model, component or parameter, inside an inherited data context: resolved against the context's data set.
   - `scanner/ui.rs::process_ui_document`: Dashboards and reports: one edge per component and field, over all expressions of the component (filters, sorts and text included), and through custom fields to the fields they use. The expressions themselves are the Condition nodes that depend on the same field.
+  - `scanner/spg/references.rs::link_references`: Every other place in a component that names a declared page source: a property whose whole value is <source>.<field> (a list column's field, a combobox's dimension), ${...} inside text, an = expression, and a property whose value is a source id (dataSet). A name with no source in front is a field of the surrounding data set. The meta holds only source_expr, source_field, json_path and target_model.
 - when absent: A component whose expressions reference no model or field has no Reads edge. A component bound through a data context may only show a Reads edge with a bare_symbol resolution. On dashboards and reports the fields used by a source filter are not on the components: they are on the filter's Condition node.
 
 ### Writes
@@ -289,6 +290,8 @@ Field-level edge written next to a model-level one by the same actor: a componen
   - `source_expr` (string): Value expression, when the write has one.
   - `target_model` (string): Model written.
   - `target_field` (string): Field written; absent on ActionLoadsData.
+  - `source_field` (string): The property holding the reference.
+  - `json_path` (string): Where in the page JSON the reference is.
 - produced by:
   - `scanner/spg.rs::add_model_write_with_scope`: Called for every model-level Writes / ActionWrites / ActionValidates / ActionLoadsData edge; when the field name is non-empty it adds Actor -> Field with the same meta, on the local model and again on the physical table.
 - when absent: A write whose field cannot be resolved has only the model-level edge.
@@ -308,9 +311,12 @@ An action writes to a model (submitData, insertData, updateData, deleteData, ...
   - `source_expr` (string): Value expression.
   - `target_model` (string): Model written.
   - `target_field` (string): Field written.
+  - `source_field` (string): The property holding the reference.
+  - `json_path` (string): Where in the page JSON the reference is.
 - produced by:
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: submitData: for each component in the submit range that has a submitField, one edge per model.field.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: updateData / insertData / deleteData: one edge per configured field value of the action's data set.
+  - `scanner/spg/references.rs::link_references`: copyDataTo / importData: one edge per mapped field of the target data set. insertData / updateData / deleteData without field values, and any other target data set: one model-level edge.
 - when absent: Action types that write nothing have no such edge.
 
 ### ActionReads
@@ -318,21 +324,25 @@ An action writes to a model (submitData, insertData, updateData, deleteData, ...
 An action reads a model or field (as a query input, a link parameter value or a set-parameter value).
 
 - endpoints: Action -> Field; Action -> Model; Action -> Component
-- field_path: always set (<model>.<field> that is read; just <model> when the expression names the model without a field (a bare ${model1}), which goes with a Model target; the component id for a Component target.)
+- field_path: always set (<model>.<field> that is read; just <model> when the expression names the model without a field (a bare ${model1}), which goes with a Model target; the component id for a Component target; param:<id>, $user.<property> or $<variable> for the other symbols, as written on the page.)
 - meta keys:
   - `actor_kind` (string): action.
   - `actor_id` (string): Action id.
-  - `operation` (string): Reads; ActionReads on a Component target.
+  - `operation` (string): Reads or ActionReads; ActionReads on a Component, parameter, user property or system variable target.
   - `trigger` (string): Event that fires the action.
   - `reason` (string): Why the edge exists.
   - `source_expr` (string): Expression text.
   - `target_model` (string): Model read.
   - `target_field` (string): Field read.
+  - `source_field` (string): The property holding the reference.
+  - `json_path` (string): Where in the page JSON the reference is.
+  - `target_component` (string): Component id, on a Component target.
 - produced by:
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: An expression-valued field of an insertData / updateData / deleteData action that references model.field.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A link(app) action's data entries: expressions in parameter values.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A setParamValue action's params: expressions in parameter values.
   - `scanner/ui.rs::process_ui_document`: Any expression inside an action on a dashboard or report; and exportData, which reads the component or sheet it exports.
+  - `scanner/spg/references.rs::link_references`: Every other place in an action that names a page source, a component, a parameter, a user property or a system variable, for all action types: the target is that field, model, component or symbol.
 - when absent: Only expressions that reference a model or field produce it.
 
 ### ActionNavigates
@@ -407,12 +417,16 @@ An action controls a UI component: opens or closes a dialog, shows or hides a co
   - `dialog` (string): Dialog id, for showDialog.
   - `panel` (string or null): Panel id, for switchPanel; null when unset.
   - `panelbook` (string): Panel book id, for switchPanel.
+  - `source_field` (string): The property holding the reference.
+  - `json_path` (string): Where in the page JSON the reference is.
+  - `source_expr` (string): The property's value, on edges found by property name.
 - produced by:
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: showComponent / hideComponent: one edge per entry of the action's target components.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: showDialog: the dialog component named by the action.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: closeDialog: points at the component the action sits on (the dialog being closed).
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: switchPanel: the action's panel book.
   - `scanner/ui.rs::process_ui_document`: Dashboards and reports: switchPanel (the panel book), setComponentProperty (the component) and filter (each component in its scope).
+  - `scanner/spg/references.rs::link_references`: setComponentProperty / invokeComponentMethod (the component they act on) and scroll (the component scrolled to).
 - when absent: Only UI-control action types produce it. A showComponent / hideComponent whose target id is not a component of the page produces no edge (the scanner does not create the target, and the store drops an edge to a missing node), and nothing in the graph marks the gap.
 
 ### ActionValidates
@@ -493,6 +507,7 @@ Overloaded edge. operation = DependsOn: an expression depends on an upstream sym
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A model source filter: Condition -> the model's implicit field totalRowCount__, operation DependsOn.
   - `scanner/ui.rs::process_ui_document`: Every expression on a dashboard or report: Condition -> its owner (component, action, or the page for source filters and custom fields), operation Conditions; and Condition -> every field, model, component, parameter and user property it names, operation DependsOn. Condition -> Condition is a report cell that uses another cell, or an expression that uses a custom field or a data item of the same component.
   - `scanner/ui.rs::process_ui_document`: One Component -> Component, Component -> parameter or user property edge per pair, over all expressions of the component.
+  - `scanner/spg/references.rs::link_references`: A component property outside the expression list above that names a component, a parameter, a user property or a system variable.
 - when absent: Only symbols the expression parser recognises (component, param, user, system, model field) produce edges; other text is not tracked.
 
 ### DataflowInput

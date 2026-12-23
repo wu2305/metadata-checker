@@ -259,11 +259,15 @@ fn new_codes_registered_in_severity_and_impact_tables() {
 fn query_side_diagnostics_survive_merge_with_load_diagnostics() -> anyhow::Result<()> {
     let db_path = fixture_graph("merge-keep")?;
     let mut rt = GraphRuntime::load(&db_path)?;
-    assert!(
-        rt.load_diagnostics.is_empty(),
-        "fixture 正常路径 load_diagnostics 应为空（pr1 基线同口径）: {:?}",
-        rt.load_diagnostics
-    );
+    // visibility_contract.spg 故意写了一个对不上任何声明的名称 `foo.bar`，扫描会报告它；
+    // 本用例要的基线是「没有 load 诊断」。
+    let loaded: Vec<&str> = rt
+        .load_diagnostics
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect();
+    assert_eq!(loaded, ["SCANNER_UNRESOLVED_REFERENCE"]);
+    rt.load_diagnostics.clear();
 
     // 基线：无 load 诊断时查询侧自带的 diagnostics
     let baseline = result_diagnostics(&rt.query(query_page_logic_request())?.result);

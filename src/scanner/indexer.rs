@@ -50,7 +50,9 @@ pub struct IndexPlan {
 /// - 4：link 传参使用目标页的完整路径作为参数作用域；清理旧的页面名参数占位。
 /// - 5：只被自身过滤引用的 dwtable 来源也有模型节点，过滤条件不再丢归属边。
 /// - 6：表与内嵌数据流的度量（`measures`）也是字段；看板、报表、门户入图。
-const SCANNER_SEMANTICS_VERSION: u32 = 6;
+/// - 7：`.spg` 页面的引用按写法识别，不再局限于固定的属性表；页面参数按名称建节点；
+///   裸字段名、组件名不再被当成模型。
+const SCANNER_SEMANTICS_VERSION: u32 = 7;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];

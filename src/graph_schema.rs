@@ -395,12 +395,12 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             opt(
                 "param_id",
                 Str,
-                "On a dashboard or report parameter: the internal id (param1) expressions use for it.",
+                "On a declared page parameter: the internal id (param1) that expressions on the page use for it. The node is named by the parameter's name, which is what other pages pass.",
             ),
             opt(
                 "declared",
                 Bool,
-                "On a dashboard or report parameter: whether that page declares it. False means another page passes a parameter the target does not have.",
+                "On a page parameter: true when the page declares it. False means another page passes a parameter that a dashboard or report does not have; absent when it is not known.",
             ),
             opt("length", Number, "Declared length; null on some dimensions copied from a page-embedded dataflow.").nullable(),
             opt("description", Str, "Field description."),
@@ -628,6 +628,8 @@ const SPG: &str = "scanner/spg.rs::process_spg_file_from_value_with_identity";
 const SPG_READ: &str = "scanner/spg.rs::add_model_read_with_scope";
 /// 模型字段写入（含 action 的 validate / load）最终经由这个函数落边。
 const SPG_WRITE: &str = "scanner/spg.rs::add_model_write_with_scope";
+/// 按写法找到的引用（不依赖属性表）经由这个函数落边。
+const SPG_REFERENCES: &str = "scanner/spg/references.rs::link_references";
 const TBL: &str = "scanner/tbl.rs::process_tbl_file_from_string";
 
 /// 看板、报表、门户写图的总入口。
@@ -799,6 +801,10 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 UI,
                 "Dashboards and reports: one edge per component and field, over all expressions of the component (filters, sorts and text included), and through custom fields to the fields they use. The expressions themselves are the Condition nodes that depend on the same field.",
             ),
+            producer(
+                SPG_REFERENCES,
+                "Every other place in a component that names a declared page source: a property whose whole value is <source>.<field> (a list column's field, a combobox's dimension), ${...} inside text, an = expression, and a property whose value is a source id (dataSet). A name with no source in front is a field of the surrounding data set. The meta holds only source_expr, source_field, json_path and target_model.",
+            ),
         ],
         absent_when: "A component whose expressions reference no model or field has no Reads edge. A component bound through a data context may only show a Reads edge with a bare_symbol resolution. On dashboards and reports the fields used by a source filter are not on the components: they are on the filter's Condition node.",
     },
@@ -847,6 +853,8 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 Str,
                 "Field written; absent on ActionLoadsData.",
             ),
+            opt("source_field", Str, "The property holding the reference."),
+            opt("json_path", Str, "Where in the page JSON the reference is."),
         ],
         producers: &[producer(
             SPG_WRITE,
@@ -870,6 +878,8 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             opt("source_expr", Str, "Value expression."),
             opt("target_model", Str, "Model written."),
             opt("target_field", Str, "Field written."),
+            opt("source_field", Str, "The property holding the reference."),
+            opt("json_path", Str, "Where in the page JSON the reference is."),
         ],
         producers: &[
             producer(
@@ -879,6 +889,10 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             producer(
                 SPG,
                 "updateData / insertData / deleteData: one edge per configured field value of the action's data set.",
+            ),
+            producer(
+                SPG_REFERENCES,
+                "copyDataTo / importData: one edge per mapped field of the target data set. insertData / updateData / deleteData without field values, and any other target data set: one model-level edge.",
             ),
         ],
         absent_when: "Action types that write nothing have no such edge.",
@@ -893,20 +907,27 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             pair(NodeType::Action, NodeType::Component),
         ],
         field_path: FieldPathUse::Always,
-        field_path_meaning: "<model>.<field> that is read; just <model> when the expression names the model without a field (a bare ${model1}), which goes with a Model target; the component id for a Component target.",
+        field_path_meaning: "<model>.<field> that is read; just <model> when the expression names the model without a field (a bare ${model1}), which goes with a Model target; the component id for a Component target; param:<id>, $user.<property> or $<variable> for the other symbols, as written on the page.",
         meta_keys: &[
             opt("actor_kind", Str, "action."),
             opt("actor_id", Str, "Action id."),
             opt(
                 "operation",
                 Str,
-                "Reads; ActionReads on a Component target.",
+                "Reads or ActionReads; ActionReads on a Component, parameter, user property or system variable target.",
             ),
             opt("trigger", Str, "Event that fires the action."),
             opt("reason", Str, "Why the edge exists."),
             opt("source_expr", Str, "Expression text."),
             opt("target_model", Str, "Model read."),
             opt("target_field", Str, "Field read."),
+            opt("source_field", Str, "The property holding the reference."),
+            opt("json_path", Str, "Where in the page JSON the reference is."),
+            opt(
+                "target_component",
+                Str,
+                "Component id, on a Component target.",
+            ),
         ],
         producers: &[
             producer(
@@ -924,6 +945,10 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             producer(
                 UI,
                 "Any expression inside an action on a dashboard or report; and exportData, which reads the component or sheet it exports.",
+            ),
+            producer(
+                SPG_REFERENCES,
+                "Every other place in an action that names a page source, a component, a parameter, a user property or a system variable, for all action types: the target is that field, model, component or symbol.",
             ),
         ],
         absent_when: "Only expressions that reference a model or field produce it.",
@@ -1046,6 +1071,13 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             opt("dialog", Str, "Dialog id, for showDialog."),
             opt("panel", Str, "Panel id, for switchPanel; null when unset.").nullable(),
             opt("panelbook", Str, "Panel book id, for switchPanel."),
+            opt("source_field", Str, "The property holding the reference."),
+            opt("json_path", Str, "Where in the page JSON the reference is."),
+            opt(
+                "source_expr",
+                Str,
+                "The property's value, on edges found by property name.",
+            ),
         ],
         producers: &[
             producer(
@@ -1061,6 +1093,10 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             producer(
                 UI,
                 "Dashboards and reports: switchPanel (the panel book), setComponentProperty (the component) and filter (each component in its scope).",
+            ),
+            producer(
+                SPG_REFERENCES,
+                "setComponentProperty / invokeComponentMethod (the component they act on) and scroll (the component scrolled to).",
             ),
         ],
         absent_when: "Only UI-control action types produce it. A showComponent / hideComponent whose target id is not a component of the page produces no edge (the scanner does not create the target, and the store drops an edge to a missing node), and nothing in the graph marks the gap.",
@@ -1234,6 +1270,10 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             producer(
                 UI,
                 "One Component -> Component, Component -> parameter or user property edge per pair, over all expressions of the component.",
+            ),
+            producer(
+                SPG_REFERENCES,
+                "A component property outside the expression list above that names a component, a parameter, a user property or a system variable.",
             ),
         ],
         absent_when: "Only symbols the expression parser recognises (component, param, user, system, model field) produce edges; other text is not tracked.",

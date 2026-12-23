@@ -1,0 +1,499 @@
+//! 从页面原始 JSON 里找出组件和动作引用了哪些数据源字段、组件、参数。
+//!
+//! [`super::extract_components`] 只认识一张固定的属性表，没列进去的属性（例如列表列的
+//! `field`、下拉框的 `dimension`、多数动作的参数）里的引用会无声丢失。这里反过来：遍历
+//! 组件下的全部文字，按**写法**判断它是不是引用，再用页面自己声明的名称核对。页面新增
+//! 一种属性时，只要写法不变就不需要改代码。
+//!
+//! 认识的写法：
+//! - 整个值就是 `<数据源>.<字段>`，数据源必须是本页声明过的；
+//! - 以 `=` 开头的表达式、文字里的 `${...}`，以及按键名约定装表达式的属性；
+//! - 少数属性的整个值是数据源 id 或组件 id（见 [`SOURCE_KEYS`]、[`component_use`]）。
+//!
+//! 对不上任何声明的名称不猜测，放进 [`PageReferences::unresolved`]，由扫描诊断如实报告。
+
+use super::{NON_COMPONENT_CONTAINER_KEYS, SuperPageMetadata};
+use crate::ui_sources::expression;
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+
+/// 整个值是数据源 id 的属性。
+const SOURCE_KEYS: [&str; 6] = [
+    "dataSet",
+    "dimension",
+    "models",
+    "sourceDataSetId",
+    "targetDataSetId",
+    "joinDatasetId",
+];
+
+/// 装名称、说明或平台内部标识的属性：只有里面的 `${...}` 和 `=` 表达式才是引用，
+/// 恰好与某个声明同形的文字不算。
+const TEXT_KEYS: [&str; 10] = [
+    "id",
+    "type",
+    "name",
+    "caption",
+    "desc",
+    "actionType",
+    "triggerType",
+    "waitPrev",
+    "inputType",
+    "jsFileName",
+];
+
+/// 以 `Exp` 结尾，但装的是带 `${...}` 的路径或文件名，不是表达式。
+const TEMPLATE_KEYS: [&str; 2] = ["resPathExp", "fileNameExp"];
+
+/// 值可能是表达式，也可能就是一段普通文字的属性：只认带有本页声明的名称，
+/// 不按数据上下文解释裸名称，也不报告对不上的名称。
+const LOOSE_KEYS: [&str; 4] = ["propertyValue", "comment", "earliest", "latest"];
+
+/// 引用写在哪个对象上。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ReferenceOwner {
+    Component(String),
+    /// 动作 id 只在所属组件内唯一。
+    Action {
+        component: String,
+        action: String,
+    },
+}
+
+impl ReferenceOwner {
+    /// 所属组件的 id。
+    pub fn component(&self) -> &str {
+        match self {
+            Self::Component(component) | Self::Action { component, .. } => component,
+        }
+    }
+
+    /// 在 `page` 页面里的节点 id。
+    pub fn node_id(&self, page: &str) -> String {
+        match self {
+            Self::Component(component) => format!("comp:{page}|{component}"),
+            Self::Action { component, action } => format!("action:{page}|{component}|{action}"),
+        }
+    }
+}
+
+/// 引用的目标；数据源、组件、参数都是本页声明过的 id。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ReferenceTarget {
+    /// `field` 是数据源后面的完整写法；`客户.名称` 这样再取维表属性的保留多段。
+    Model {
+        source: String,
+        field: Option<String>,
+    },
+    Component {
+        id: String,
+        property: Option<String>,
+    },
+    Param(String),
+    /// `$user.id` 一类，不含开头的 `$`。
+    UserProperty(String),
+    /// `$now` 一类，含开头的 `$`。
+    SystemVar(String),
+}
+
+/// 所属对象对目标做什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ReferenceUse {
+    Read,
+    Write,
+    /// 改变目标组件的状态：设置属性、调用方法、滚动到。
+    Control,
+}
+
+/// 一处引用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageReference {
+    pub owner: ReferenceOwner,
+    pub target: ReferenceTarget,
+    pub usage: ReferenceUse,
+    /// 装着这处引用的属性名。
+    pub key: String,
+    pub json_path: String,
+    /// 属性的原文。
+    pub text: String,
+    /// 名称没有写数据源，由外层的数据集补全。
+    pub from_context: bool,
+}
+
+/// 写成引用、但对不上本页任何声明的名称。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedName {
+    pub owner: ReferenceOwner,
+    pub json_path: String,
+    pub detail: String,
+}
+
+/// 一个页面的全部引用，按原文出现的顺序。
+#[derive(Debug, Default)]
+pub struct PageReferences {
+    pub found: Vec<PageReference>,
+    pub unresolved: Vec<UnresolvedName>,
+}
+
+/// 收集一个页面里组件与动作写到的全部引用。
+///
+/// 数据源自己的过滤条件不在这里：它们是 Condition 节点，见 [`crate::conditions`]。
+pub fn page_references(meta: &SuperPageMetadata) -> PageReferences {
+    let mut collector = Collector {
+        sources: meta.sources.iter().map(|s| s.id.as_str()).collect(),
+        components: meta.components.iter().map(|c| c.id.as_str()).collect(),
+        params: meta.params.iter().map(|p| p.id.as_str()).collect(),
+        result: PageReferences::default(),
+    };
+    if let Some(canvas) = meta.raw.get("canvas") {
+        collector.value(canvas, "", "canvas", &Scope::default());
+    }
+    collector.result
+}
+
+/// 遍历到某一处时的上下文。
+#[derive(Clone, Default)]
+struct Scope<'v> {
+    owner: Option<ReferenceOwner>,
+    /// 外层最近的、声明了数据集的组件所用的数据源；裸名称是它的字段。
+    data_set: Option<&'v str>,
+    /// 所在的动作；组件属性里为空。
+    action: Option<&'v Map<String, Value>>,
+}
+
+impl<'v> Scope<'v> {
+    fn action_type(&self) -> &'v str {
+        self.action
+            .and_then(|action| action.get("actionType"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+}
+
+/// 一段文字里名称的解释方式。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// 确定是表达式。
+    Expression,
+    /// 可能只是普通文字，见 [`LOOSE_KEYS`]。
+    Loose,
+}
+
+struct Collector<'v> {
+    sources: HashSet<&'v str>,
+    components: HashSet<&'v str>,
+    params: HashSet<&'v str>,
+    result: PageReferences,
+}
+
+impl<'v> Collector<'v> {
+    fn value(&mut self, value: &'v Value, key: &str, path: &str, scope: &Scope<'v>) {
+        match value {
+            Value::Object(object) => self.object(object, key, path, scope),
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    self.value(item, key, &format!("{path}[{index}]"), scope);
+                }
+            }
+            Value::String(text) if !text.is_empty() => self.text(text, key, path, scope),
+            _ => {}
+        }
+    }
+
+    fn object(&mut self, object: &'v Map<String, Value>, key: &str, path: &str, outer: &Scope<'v>) {
+        let mut scope = outer.clone();
+        let text = |name: &str| object.get(name).and_then(Value::as_str);
+        if key == "actions"
+            && let (Some(owner), Some(action)) = (&outer.owner, text("id"))
+        {
+            scope.owner = Some(ReferenceOwner::Action {
+                component: owner.component().to_string(),
+                action: action.to_string(),
+            });
+            scope.action = Some(object);
+            self.field_writes(object, path, &scope);
+        } else if !NON_COMPONENT_CONTAINER_KEYS.contains(&key)
+            && let (Some(id), Some(_)) = (text("id"), text("type"))
+            && self.components.contains(id)
+        {
+            scope.owner = Some(ReferenceOwner::Component(id.to_string()));
+            scope.action = None;
+            let own_data_set = ["dataSet", "source"]
+                .iter()
+                .filter_map(|name| object.get(*name))
+                .find_map(|value| self.first_source(value));
+            scope.data_set = own_data_set.or(outer.data_set);
+        }
+        for (name, child) in object {
+            // `value` 装的是不是表达式由并列的 `valueType` 说明；动作链接的 `data` 恒为表达式。
+            let is_expression = name == "value"
+                && (text("valueType") == Some("exp")
+                    || (key == "data" && scope.action_type() == "link"));
+            let child_path = format!("{path}.{name}");
+            match child {
+                Value::String(expression) if is_expression => {
+                    self.expression(
+                        expression,
+                        Reading::Expression,
+                        (name, expression, &child_path),
+                        &scope,
+                    );
+                }
+                _ => self.value(child, name, &child_path, &scope),
+            }
+        }
+    }
+
+    /// 数据集属性可以是单个 id，也可以是 id 数组。
+    fn first_source(&self, value: &'v Value) -> Option<&'v str> {
+        let candidates = match value {
+            Value::Array(items) => items.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        candidates
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|name| self.sources.contains(name))
+    }
+
+    /// 导入、复制类动作按字段对应关系写目标数据集；对应关系拆在几个属性里，单看一个值认不出。
+    fn field_writes(&mut self, action: &'v Map<String, Value>, path: &str, scope: &Scope<'v>) {
+        if !matches!(scope.action_type(), "copyDataTo" | "importData") {
+            return;
+        }
+        let source_of = |key: &str| action.get(key).and_then(|value| self.first_source(value));
+        let (from, to) = (source_of("sourceDataSetId"), source_of("targetDataSetId"));
+        let pairs = action.get("fieldValues").and_then(Value::as_array);
+        for (index, pair) in pairs.into_iter().flatten().enumerate() {
+            let path = format!("{path}.fieldValues[{index}]");
+            let text = |name: &str| pair.get(name).and_then(Value::as_str);
+            if let (Some(source), Some(field)) = (to, text("name")) {
+                let target = model_field(source, field);
+                self.push(target, ReferenceUse::Write, ("name", field, &path), scope);
+            }
+            if text("valueType") == Some("sourceDatasetField")
+                && let (Some(source), Some(field)) = (from, text("value"))
+            {
+                let target = model_field(source, field);
+                self.push(target, ReferenceUse::Read, ("value", field, &path), scope);
+            }
+        }
+    }
+
+    fn text(&mut self, text: &str, key: &str, path: &str, scope: &Scope<'v>) {
+        let place = (key, text, path);
+        // `operator` 的值是 `=`、`=~` 这样的比较符。
+        if let Some(expression) = text.strip_prefix('=')
+            && key != "operator"
+        {
+            return self.expression(expression, Reading::Expression, place, scope);
+        }
+        if text.contains("${") {
+            for expression in expression::macros(text) {
+                self.expression(expression, Reading::Expression, place, scope);
+            }
+            return;
+        }
+        if TEXT_KEYS.contains(&key) {
+            return;
+        }
+        if holds_expression(key) {
+            return self.expression(text, Reading::Expression, place, scope);
+        }
+        if self.names_undeclared_source(key, text) {
+            let detail = format!("data source of '{text}' is not declared on this page");
+            return self.unresolved(path, detail, scope);
+        }
+        // 表单提交到的字段是写入，由主流程连边。
+        if key == "submitField" {
+            return;
+        }
+        if let Some((source, field)) = text.trim().split_once('.')
+            && self.sources.contains(source)
+            && is_plain_field(field)
+        {
+            return self.push(model_field(source, field), ReferenceUse::Read, place, scope);
+        }
+        if SOURCE_KEYS.contains(&key) && self.sources.contains(text) {
+            let target = ReferenceTarget::Model {
+                source: text.to_string(),
+                field: None,
+            };
+            return self.push(target, source_use(key, scope.action_type()), place, scope);
+        }
+        if let Some(usage) = component_use(key)
+            && self.components.contains(text)
+        {
+            let target = ReferenceTarget::Component {
+                id: text.to_string(),
+                property: None,
+            };
+            return self.push(target, usage, place, scope);
+        }
+        if LOOSE_KEYS.contains(&key) {
+            self.expression(text, Reading::Loose, place, scope);
+        }
+    }
+
+    /// 必须指向数据源的属性，却写了本页没有声明的 id。
+    fn names_undeclared_source(&self, key: &str, text: &str) -> bool {
+        let source = match key {
+            "submitField" => text.split('.').next().unwrap_or(text),
+            // `dimension` 也可以装别的内容；刷新动作用 `all` 表示全部数据源
+            _ if SOURCE_KEYS.contains(&key) && key != "dimension" && text != "all" => text,
+            _ => return false,
+        };
+        !self.sources.contains(source)
+    }
+
+    fn expression(
+        &mut self,
+        expression: &str,
+        reading: Reading,
+        place: (&str, &str, &str),
+        scope: &Scope<'v>,
+    ) {
+        let names = match expression::names(expression) {
+            Ok(names) => names,
+            Err(reason) => {
+                if reading == Reading::Expression {
+                    self.unresolved(place.2, reason, scope);
+                }
+                return;
+            }
+        };
+        for name in names {
+            let Some((first, rest)) = name.chain.split_first() else {
+                continue;
+            };
+            let rest = (!rest.is_empty()).then(|| rest.join("."));
+            let first = first.as_str();
+            let mut from_context = false;
+            let target = if self.sources.contains(first) {
+                ReferenceTarget::Model {
+                    source: first.to_string(),
+                    field: rest,
+                }
+            } else if self.components.contains(first) {
+                ReferenceTarget::Component {
+                    id: first.to_string(),
+                    property: rest,
+                }
+            } else if self.params.contains(first) {
+                ReferenceTarget::Param(first.to_string())
+            } else if let Some(root) = first.strip_prefix('$') {
+                match rest {
+                    Some(rest) => ReferenceTarget::UserProperty(format!("{root}.{rest}")),
+                    None => ReferenceTarget::SystemVar(first.to_string()),
+                }
+            } else if reading == Reading::Loose {
+                continue;
+            } else if let Some(source) = scope.data_set {
+                from_context = true;
+                model_field(source, &name.chain.join("."))
+            } else {
+                let written = name.chain.join(".");
+                self.unresolved(
+                    place.2,
+                    format!(
+                        "'{written}' is not a data source, component or parameter of this page, \
+                         and no data set surrounds it"
+                    ),
+                    scope,
+                );
+                continue;
+            };
+            self.push_with(target, ReferenceUse::Read, place, from_context, scope);
+        }
+    }
+
+    fn unresolved(&mut self, path: &str, detail: String, scope: &Scope<'v>) {
+        if let Some(owner) = &scope.owner {
+            self.result.unresolved.push(UnresolvedName {
+                owner: owner.clone(),
+                json_path: path.to_string(),
+                detail,
+            });
+        }
+    }
+
+    fn push(
+        &mut self,
+        target: ReferenceTarget,
+        usage: ReferenceUse,
+        place: (&str, &str, &str),
+        scope: &Scope<'v>,
+    ) {
+        self.push_with(target, usage, place, false, scope);
+    }
+
+    fn push_with(
+        &mut self,
+        target: ReferenceTarget,
+        usage: ReferenceUse,
+        (key, text, json_path): (&str, &str, &str),
+        from_context: bool,
+        scope: &Scope<'v>,
+    ) {
+        let Some(owner) = &scope.owner else { return };
+        // 组件引用自己的值（例如上传组件的 `value`）不是依赖。
+        if let (ReferenceOwner::Component(own), ReferenceTarget::Component { id, .. }) =
+            (owner, &target)
+            && own == id
+        {
+            return;
+        }
+        self.result.found.push(PageReference {
+            owner: owner.clone(),
+            target,
+            usage,
+            key: key.to_string(),
+            json_path: json_path.to_string(),
+            text: text.to_string(),
+            from_context,
+        });
+    }
+}
+
+fn model_field(source: &str, field: &str) -> ReferenceTarget {
+    ReferenceTarget::Model {
+        source: source.to_string(),
+        field: Some(field.to_string()),
+    }
+}
+
+/// `<数据源>.` 之后是否就是一个字段名，而不是以它开头的表达式。字段业务名可以含空格和括号。
+fn is_plain_field(field: &str) -> bool {
+    !field.is_empty() && !field.contains(['=', '<', '>', '!', '\'', '"', '&', '|', '+', '*', ','])
+}
+
+/// 按键名约定装表达式的属性：`exp`、`calcExp`、`visibleCondition`……
+fn holds_expression(key: &str) -> bool {
+    !TEMPLATE_KEYS.contains(&key)
+        && (["exp", "condition"].contains(&key)
+            || key.ends_with("Exp")
+            || key.ends_with("Condition"))
+}
+
+/// 动作对它指定的数据集是写还是读；组件（`action_type` 为空）只读。
+fn source_use(key: &str, action_type: &str) -> ReferenceUse {
+    match (key, action_type) {
+        ("targetDataSetId", _) | ("dataSet", "insertData" | "updateData" | "deleteData") => {
+            ReferenceUse::Write
+        }
+        _ => ReferenceUse::Read,
+    }
+}
+
+/// 整个值是组件 id 的属性，以及它对那个组件做什么。
+fn component_use(key: &str) -> Option<ReferenceUse> {
+    match key {
+        "compId" | "scrollComponent" => Some(ReferenceUse::Control),
+        "submitComponent"
+        | "dataComponent"
+        | "listComponent"
+        | "importFileComponent"
+        | "checkboxComp" => Some(ReferenceUse::Read),
+        _ => None,
+    }
+}
