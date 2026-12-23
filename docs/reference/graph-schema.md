@@ -461,7 +461,7 @@ Overloaded edge. operation = DependsOn: an expression depends on an upstream sym
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: Every Condition node: Condition -> its owner (component, action or model source), operation Conditions.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: Every symbol a Condition references (component, param, model, user, system): Condition -> that symbol, operation DependsOn.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A model source filter: Condition -> the model's implicit field totalRowCount__, operation DependsOn.
-- when absent: Only symbols the expression parser recognises (component, param, user, system, model field) produce edges; other text is not tracked. A filter on a dwtable source that nothing else on the page references loses its Condition -> model owner edge: the scanner writes condition edges before it creates that Model node, and the store drops an edge whose endpoint is missing. The Condition node and its DependsOn edge to totalRowCount__ are still there.
+- when absent: Only symbols the expression parser recognises (component, param, user, system, model field) produce edges; other text is not tracked.
 
 ### DataflowInput
 

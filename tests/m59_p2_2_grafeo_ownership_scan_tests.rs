@@ -1004,3 +1004,340 @@ fn embedded_dataflows_keep_distinct_declared_table_paths_after_reopen() {
     assert_paths(&grafeo);
     grafeo.close().expect("close grafeo");
 }
+
+/// 重开同时校验图与侧状态，覆盖实际落盘边界。
+fn reopen_pair(pair: &Pair) -> [StoreFacts; 2] {
+    let redb =
+        GraphDB::open_readonly_with_ownership(&pair.redb_path, &pair.binding).expect("reopen redb");
+    let grafeo = GrafeoGraphStore::open_read_only_with_ownership(
+        &active_path(&pair.grafeo_path),
+        &pair.binding,
+    )
+    .expect("reopen grafeo");
+    let facts = [facts_of(&redb), facts_of(&grafeo)];
+    grafeo.close().expect("close grafeo");
+    facts
+}
+
+/// 不只比较两端：重试必须仍脏，真正没有改动的轮次必须安静。
+fn scan_expect_changes(
+    pair: &Pair,
+    dirty: usize,
+    deleted: usize,
+) -> [IndexReportWithDiagnostics; 2] {
+    let reports = [
+        pair.redb_scan_with_diagnostics(),
+        pair.grafeo_scan_with_diagnostics(),
+    ];
+    for result in &reports {
+        assert_eq!(result.report.dirty, dirty);
+        assert_eq!(result.report.deleted, deleted);
+    }
+    reports
+}
+
+/// 即使关系不变，冲突诊断更新和来源账本也必须落盘。
+#[test]
+fn unchanged_graph_does_not_hide_added_or_removed_definition_conflict() {
+    let pair = Pair::new("same-graph-conflict");
+    let table = table_json("dup", &[]);
+    let conflict = ["GRAPH_OWNERSHIP_CONFLICT|model:dup|2".to_string()];
+    pair.write("a/dup.tbl", &table);
+    scan_expect_changes(&pair, 1, 0);
+    let before = reopen_pair(&pair);
+    for original in &before {
+        assert_eq!(original.nodes.len(), 1);
+        assert!(original.nodes[0].starts_with("N|model:dup|Model|a/dup.tbl|"));
+        assert_eq!(original.ledgers.len(), 1);
+        assert_eq!(original.file_states.len(), 1);
+    }
+    pair.write("b/dup.tbl", &table);
+    for dirty in [1, 0] {
+        for result in scan_expect_changes(&pair, dirty, 0) {
+            assert_eq!(conflict_fingerprints(&result), conflict);
+        }
+        for (current, original) in reopen_pair(&pair).iter().zip(&before) {
+            assert_eq!(current.nodes, original.nodes);
+            assert_eq!(current.edges, original.edges);
+            assert_eq!(current.ledgers.len(), 2);
+            assert!(current.ledgers[1].starts_with("b/dup.tbl|"));
+            assert_eq!(current.file_states.len(), 2);
+            assert!(current.file_states[1].starts_with("F|b/dup.tbl|b/dup.tbl|"));
+        }
+    }
+    pair.remove("b/dup.tbl");
+    for result in scan_expect_changes(&pair, 0, 1) {
+        assert!(conflict_fingerprints(&result).is_empty());
+    }
+    for (current, original) in reopen_pair(&pair).iter().zip(&before) {
+        assert_eq!(current.nodes, original.nodes);
+        assert_eq!(current.edges, original.edges);
+        assert_eq!(current.ledgers, original.ledgers);
+        assert_eq!(current.file_states, original.file_states);
+        assert_eq!(current.scanner_entries, original.scanner_entries);
+    }
+}
+
+/// 从持久化诊断的计数验证失败状态，不依赖渲染后的诊断码。
+fn has_persisted_parse_failure(facts: &StoreFacts, source: &str) -> bool {
+    let prefix = format!("S|{source}|");
+    facts
+        .scanner_entries
+        .iter()
+        .filter_map(|entry| entry.strip_prefix(&prefix))
+        .any(|payload| {
+            let entry: serde_json::Value = serde_json::from_str(payload).expect("scanner entry");
+            entry["parse_failed"].as_u64() == Some(1)
+        })
+}
+
+#[test]
+fn malformed_revision_keeps_last_good_facts_and_retryable_state() {
+    let pair = Pair::new("last-good-graph");
+    let source = "data/only.tbl";
+    let table = table_json("only", &["id"]);
+    let parse_code = "SCANNER_FILE_PARSE_FAILED";
+    pair.write(source, &table);
+    scan_expect_changes(&pair, 1, 0);
+    let before = reopen_pair(&pair);
+    for original in &before {
+        assert_eq!(original.edges.len(), 1);
+        assert!(original.edges[0].starts_with("E|model:only->field:only.id|Contains|"));
+        assert_eq!(original.ledgers.len(), 1);
+        assert_eq!(original.file_states.len(), 1);
+    }
+    pair.write(source, "{broken");
+    for _ in 0..2 {
+        for result in scan_expect_changes(&pair, 1, 0) {
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|item| item.code == parse_code)
+            );
+        }
+        for (current, original) in reopen_pair(&pair).iter().zip(&before) {
+            assert_eq!(current.nodes, original.nodes);
+            assert_eq!(current.edges, original.edges);
+            assert_eq!(current.ledgers, original.ledgers);
+            assert_eq!(current.file_states, original.file_states);
+            assert!(has_persisted_parse_failure(current, source));
+        }
+    }
+    pair.write(source, &table);
+    for result in scan_expect_changes(&pair, 0, 0) {
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|item| item.code == parse_code)
+        );
+    }
+    for (current, original) in reopen_pair(&pair).iter().zip(&before) {
+        assert_eq!(current.nodes, original.nodes);
+        assert_eq!(current.edges, original.edges);
+        assert_eq!(current.ledgers, original.ledgers);
+        assert_eq!(current.file_states, original.file_states);
+        assert!(!has_persisted_parse_failure(current, source));
+    }
+}
+
+/// 空白编辑不动图，但账本版本必须与新文件指纹同步；不能只更新文件大小。
+#[test]
+fn whitespace_revision_updates_ledger_and_file_fingerprint_without_changing_graph() {
+    let pair = Pair::new("whitespace-revision");
+    let source = "data/only.tbl";
+    let table = table_json("only", &["id"]);
+    pair.write(source, &table);
+    scan_expect_changes(&pair, 1, 0);
+    let before = reopen_pair(&pair);
+    pair.write(source, &format!("{table}\n"));
+    for dirty in [1, 0] {
+        scan_expect_changes(&pair, dirty, 0);
+        for (current, original) in reopen_pair(&pair).iter().zip(&before) {
+            assert_eq!(current.nodes, original.nodes);
+            assert_eq!(current.edges, original.edges);
+            assert_eq!(current.scanner_entries, original.scanner_entries);
+            assert_eq!(current.file_states.len(), 1);
+            assert_eq!(current.ledgers.len(), 1);
+            let hash = current.file_states[0].split('|').nth(3).expect("hash");
+            assert!(!hash.is_empty());
+            assert_ne!(original.file_states[0].split('|').nth(3), Some(hash));
+            assert!(current.ledgers[0].starts_with(&format!("{source}|rev={hash}|")));
+        }
+    }
+}
+
+/// 相同端点与表达式的两个槽位必须可分别撤销，且来源证据必须落盘。
+#[test]
+fn ownership_refresh_preserves_independent_expression_slots() {
+    const PAGE: &str = "app/slots.spg";
+    const READER: &str = "comp:app/slots.spg|reader";
+    const TARGET: &str = "comp:app/slots.spg|target";
+    const EXPR: &str = "${target}";
+
+    fn fixture(show: bool) -> String {
+        let mut reader = serde_json::json!({"id": "reader", "type": "text", "value": EXPR});
+        if show {
+            reader["visible"] = serde_json::json!(EXPR);
+        }
+        serde_json::json!({
+            "canvas": {"id": "canvas", "type": "canvas", "components": [
+                reader, {"id": "target", "type": "text"}
+            ]}
+        })
+        .to_string()
+    }
+
+    fn slots<'a>(edges: impl Iterator<Item = &'a Edge>) -> Vec<(&'a str, &'a str)> {
+        let mut rows = Vec::new();
+        for edge in edges.filter(|edge| {
+            edge.from == READER
+                && edge.to == TARGET
+                && edge.edge_type == metadata_checker::graph::EdgeType::DependsOn
+        }) {
+            assert_eq!(edge.field_path.as_deref(), Some("comp:target.value"));
+            assert_eq!(edge.origin_file.as_deref(), Some(PAGE));
+            let meta = edge.meta.as_ref().expect("expression evidence");
+            assert_eq!(meta["source_expr"].as_str(), Some(EXPR));
+            assert_eq!(meta["source_file"].as_str(), Some(PAGE));
+            rows.push((
+                meta["source_field"].as_str().expect("slot"),
+                meta["json_path"].as_str().expect("locator"),
+            ));
+        }
+        rows.sort_unstable();
+        rows
+    }
+
+    fn assert_slots(graph: &(impl GraphReadStore + OwnershipStore), show: bool) {
+        let mut expected = vec![("value", "canvas.components[0].value")];
+        if show {
+            expected.push(("visible", "canvas.components[0].visible"));
+        }
+        assert_eq!(graph.get_node(TARGET).unwrap().unwrap().id, TARGET);
+        let neighbors = graph.get_node_edges(READER).unwrap().unwrap();
+        assert_eq!(
+            slots(neighbors.outgoing.iter().map(|view| &view.edge)),
+            expected
+        );
+        let ledger = &graph.ownership_ledgers().unwrap()[PAGE];
+        assert_eq!(slots(ledger.edges.iter().map(|item| &item.edge)), expected);
+    }
+
+    fn check_pair(pair: &Pair, show: bool) {
+        let redb = GraphDB::open_readonly_with_ownership(&pair.redb_path, &pair.binding).unwrap();
+        assert_slots(&redb, show);
+        let grafeo = GrafeoGraphStore::open_read_only_with_ownership(
+            &active_path(&pair.grafeo_path),
+            &pair.binding,
+        )
+        .unwrap();
+        assert_slots(&grafeo, show);
+        grafeo.close().unwrap();
+    }
+
+    let pair = Pair::new("source-slot-evidence");
+    for show in [true, false, true] {
+        let contents = fixture(show);
+        pair.write(PAGE, &contents);
+        pair.scan_both();
+        check_pair(&pair, show);
+
+        let fresh = Pair::new("fresh-slot-evidence");
+        fresh.write(PAGE, &contents);
+        fresh.scan_both();
+        check_pair(&fresh, show);
+        std::fs::remove_dir_all(fresh.project.parent().unwrap()).unwrap();
+    }
+    std::fs::remove_dir_all(pair.project.parent().unwrap()).unwrap();
+}
+
+/// 未被组件使用的筛选仍属于来源模型；撤销筛选不删除模型的物理来源。
+#[test]
+fn unused_dwtable_source_preserves_filter_owner_after_refresh() {
+    use metadata_checker::graph::EdgeType;
+
+    const PAGE: &str = "app/filtered.spg";
+    const MODEL: &str = "model:app/filtered.spg|filtered";
+    const ROW_COUNT: &str = "field:app/filtered.spg|filtered.totalRowCount__";
+    const CONDITION: &str = "cond:app/filtered.spg|filtered#filter#0#exp";
+    const LOCATOR: &str = "sources[0].filter.clauses[0].exp";
+    const DECLARED_PATH: &str = "$DATA:/tables/shared.tbl";
+
+    fn fixture(with_filter: bool) -> String {
+        let mut source = serde_json::json!({
+            "id": "filtered", "modelType": "dwtable", "path": DECLARED_PATH
+        });
+        if with_filter {
+            source["filter"] = serde_json::json!({"clauses": [{"exp": "1 = 1"}]});
+        }
+        serde_json::json!({
+            "sources": [source],
+            "canvas": {"id": "canvas", "type": "canvas", "components": []}
+        })
+        .to_string()
+    }
+
+    fn assert_source(graph: &impl GraphReadStore, with_filter: bool) {
+        let outgoing = graph.get_node_edges(MODEL).unwrap().unwrap().outgoing;
+        let inputs = outgoing.iter().filter(|view| {
+            let edge = &view.edge;
+            edge.edge_type == EdgeType::DataflowInput
+                && edge.to == "model:shared"
+                && edge.field_path.as_deref() == Some(DECLARED_PATH)
+        });
+        assert_eq!(inputs.count(), 1, "物理来源绑定不能随筛选撤销");
+        let row_count = outgoing
+            .iter()
+            .filter(|view| view.edge.edge_type == EdgeType::Contains && view.edge.to == ROW_COUNT);
+        assert_eq!(row_count.count(), if with_filter { 1 } else { 0 });
+        if with_filter {
+            let condition = graph.get_node(CONDITION).unwrap().unwrap();
+            let meta = condition.meta.unwrap();
+            assert_eq!(meta["raw_expr"].as_str(), Some("1 = 1"));
+            assert_eq!(meta["json_path"].as_str(), Some(LOCATOR));
+            let edges = graph.get_node_edges(CONDITION).unwrap().unwrap().outgoing;
+            let owners: Vec<_> = edges
+                .iter()
+                .filter(|view| {
+                    view.edge.edge_type == EdgeType::DependsOn
+                        && view
+                            .edge
+                            .meta
+                            .as_ref()
+                            .and_then(|meta| meta["operation"].as_str())
+                            == Some("Conditions")
+                })
+                .collect();
+            assert_eq!(owners.len(), 1);
+            assert_eq!(owners[0].edge.to, MODEL);
+            assert_eq!(owners[0].edge.field_path.as_deref(), Some(LOCATOR));
+            assert_eq!(owners[0].edge.origin_file.as_deref(), Some(PAGE));
+            let effects = edges.iter().filter(|view| {
+                view.edge.edge_type == EdgeType::DependsOn && view.edge.to == ROW_COUNT
+            });
+            assert_eq!(effects.count(), 1);
+        } else {
+            assert_eq!(graph.get_node(CONDITION).unwrap().is_none(), true);
+            assert_eq!(graph.get_node(ROW_COUNT).unwrap().is_none(), true);
+        }
+    }
+
+    let pair = Pair::new("unused-dwtable-filter-owner");
+    pair.write("tables/shared.tbl", &table_json("shared", &["status"]));
+    for with_filter in [true, false, true] {
+        pair.write(PAGE, &fixture(with_filter));
+        pair.scan_both();
+        let redb = GraphDB::open_readonly_with_ownership(&pair.redb_path, &pair.binding).unwrap();
+        assert_source(&redb, with_filter);
+        let grafeo = GrafeoGraphStore::open_read_only_with_ownership(
+            &active_path(&pair.grafeo_path),
+            &pair.binding,
+        )
+        .unwrap();
+        assert_source(&grafeo, with_filter);
+        grafeo.close().unwrap();
+    }
+    std::fs::remove_dir_all(pair.project.parent().unwrap()).unwrap();
+}
