@@ -2,6 +2,7 @@
 
 #![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
 
+use metadata_checker::grafeo_generation::{ActivePointer, reopen_complete_grafeo_candidate};
 use metadata_checker::graph_grafeo::GrafeoGraphStore;
 use metadata_checker::graph_redb::GraphDB;
 use metadata_checker::graph_store::GraphReadStore;
@@ -49,7 +50,9 @@ fn input_paths(graph: &impl GraphReadStore) -> Vec<String> {
 fn rebuild_or_refresh(project: &Path, db: &Path, binding: &ProjectBinding) -> Vec<String> {
     ProjectIndexer::scan_with_diagnostics_for_project(project, db, binding).unwrap();
     if db.extension().unwrap() == "grafeo" {
-        let graph = GrafeoGraphStore::open_read_only_with_ownership(db, binding).unwrap();
+        // 扫描写候选文件再切换指针，`db` 路径本身不是图库。
+        let active = reopen_complete_grafeo_candidate(&ActivePointer::for_database(db)).unwrap();
+        let graph = GrafeoGraphStore::open_read_only_with_ownership(&active, binding).unwrap();
         let paths = input_paths(&graph);
         graph.close().unwrap();
         paths

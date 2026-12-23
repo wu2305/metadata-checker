@@ -102,9 +102,14 @@ fn scan(project: &Path, db: &Path) -> Result<(ScanCounts, u128)> {
 fn open_bound(db: &Path, binding: &ProjectBinding) -> Result<Box<dyn GraphReadStore>> {
     #[cfg(feature = "grafeo-store")]
     if db.extension().and_then(|value| value.to_str()) == Some("grafeo") {
+        use metadata_checker::grafeo_generation::{
+            ActivePointer, reopen_complete_grafeo_candidate,
+        };
         use metadata_checker::graph_grafeo::GrafeoGraphStore;
+        // 扫描写候选文件再切换指针，`db` 路径本身不是图库。
+        let active = reopen_complete_grafeo_candidate(&ActivePointer::for_database(db))?;
         return Ok(Box::new(GrafeoGraphStore::open_read_only_with_ownership(
-            db, binding,
+            &active, binding,
         )?));
     }
     Ok(Box::new(GraphDB::open_readonly_with_ownership(

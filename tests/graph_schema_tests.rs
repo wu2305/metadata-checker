@@ -494,7 +494,7 @@ fn documented_boundary_cases_match_the_scanner() {
     // 没有组件引用的 dwtable 来源仍有属主边；同端点的表达式引用是独立证据。
     let condition_edges = gql_rows(
         &db,
-        "MATCH (c:Node)-[r:DependsOn]->(m:Node) WHERE m.id = 'model:model1' RETURN c.id, r.field_path",
+        "MATCH (c:Node)-[r:DependsOn]->(m:Node) WHERE m.id = 'model:a.spg|model1' RETURN c.id, r.field_path",
     );
     assert_eq!(condition_edges.len(), 2);
     for locator in ["sources[0].filter.clauses[0].exp", "model:model1.status"] {
