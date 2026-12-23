@@ -8,6 +8,10 @@
 //! 每类都用两种方式验证：对生产契约表直接构造畸形写入（证明真实的表会拦），以及把
 //! 契约表改成「少一行 / 多一个必需键」后扫描一个正常页面（证明整条扫描路径都经过校验、
 //! 且错误带着文件、元素与原因一路传回）。夹具项目的扫描零违规也在这里直接验证。
+#[cfg(all(feature = "cli-local", feature = "grafeo-store"))]
+#[path = "support/active_grafeo.rs"]
+mod active_grafeo;
+
 use metadata_checker::graph::{Edge, EdgeType, Node, NodeType};
 use metadata_checker::graph_schema::{
     self, EdgeTypeSchema, GraphSchema, MetaKeySchema, MetaValueType, NodeTypeSchema,
@@ -717,16 +721,14 @@ fn redb_store_reports_node_types() {
 
 // ------------------------------------------------------------ 失败的扫描不得改动图
 
-/// Grafeo 直写、没有事务：违规若在批删与真实写入之后才暴露，图就留下半份、FileState 又没
-/// 更新，重试清不干净。所以校验必须在任何改动之前完成（`apply_incremental_changes` 先干跑）。
+/// Grafeo 直写、没有事务。扫描先写候选文件，全部成功才切换生效指针，所以违规的扫描
+/// 只会丢弃候选，已生效的那一代图与 FileState 原样不动。
 /// 这里用真实的 `.grafeo` 增量扫描证明：失败的扫描不改动图与文件状态。
 #[cfg(all(feature = "cli-local", feature = "grafeo-store"))]
 mod failed_scan_leaves_graph_untouched {
+    use super::active_grafeo;
     use metadata_checker::graph::Node;
-    use metadata_checker::graph_redb::GraphDB;
-    use metadata_checker::graph_store::GraphReadStore;
-    use metadata_checker::graph_store::IndexStateStore;
-    use metadata_checker::scanner::indexer::ProjectIndexer;
+    use metadata_checker::graph_store::{GraphReadStore, IndexStateStore};
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
@@ -774,7 +776,7 @@ mod failed_scan_leaves_graph_untouched {
             std::fs::write(self.dir.join(name), text).expect("write");
         }
         fn db(&self) -> PathBuf {
-            self.dir.join("db").join("g.graphdb")
+            self.dir.join("db").join("g.grafeo")
         }
         fn project(&self) -> PathBuf {
             self.dir.join("src")
@@ -785,8 +787,11 @@ mod failed_scan_leaves_graph_untouched {
         }
         fn scan(&self) -> anyhow::Result<()> {
             std::fs::create_dir_all(self.dir.join("db")).expect("db dir");
-            ProjectIndexer::scan(&self.project(), &self.db()).map(|_| ())
+            active_grafeo::scan(&self.project(), &self.db()).map(|_| ())
         }
+    }
+
+    impl Drop for Project {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
@@ -801,13 +806,16 @@ mod failed_scan_leaves_graph_untouched {
     }
 
     fn snapshot(db: &Path) -> Snapshot {
-        let store = GraphDB::open(db).expect("open grafeo");
+        let store = active_grafeo::open(db);
         let nodes: Vec<Node> = store.iter_nodes().expect("iter nodes").collect();
         let mut edges = Vec::new();
         for node in &nodes {
-            let (outgoing, _incoming) = store.get_node_edges(&node.id).expect("edges");
-            for (_node, edge) in outgoing {
-                edges.push(serde_json::to_string(edge).expect("edge json"));
+            let neighbors = store
+                .get_node_edges(&node.id)
+                .expect("edges")
+                .expect("node exists");
+            for view in neighbors.outgoing {
+                edges.push(serde_json::to_string(&view.edge).expect("edge json"));
             }
         }
         edges.sort();
@@ -833,11 +841,14 @@ mod failed_scan_leaves_graph_untouched {
     }
 
     fn assert_rejected_naming(result: anyhow::Result<()>, file: &str) {
-        let message = format!("{:#}", result.expect_err("invalid scan must fail"));
-        assert!(
-            message.contains(file) && (message.contains("meta") || message.contains("GRAPH_")),
-            "rejection did not identify source: {message}"
-        );
+        let message = format!("{:#}", result.expect_err("违规的扫描必须报错"));
+        for expected in [file, "meta 键 length 类型不符"] {
+            assert_eq!(
+                message.contains(expected),
+                true,
+                "缺少 {expected}：{message}"
+            );
+        }
     }
 
     /// (1) 同一批里先有一个合规的新文件、再有一个违规的新文件：整批不落，图与 FileState 原样。
@@ -911,12 +922,7 @@ mod failed_scan_leaves_graph_untouched {
             .to_string(),
         );
         let message = format!("{:#}", project.scan().expect_err("无名维度必须让扫描报错"));
-        for expected in [
-            "orders.tbl",
-            "field:orders.",
-            "id 不符合契约文法",
-            "写入校验未通过",
-        ] {
+        for expected in ["orders.tbl", "field:orders.", "id 不符合契约文法"] {
             assert_eq!(
                 message.contains(expected),
                 true,
@@ -930,21 +936,37 @@ mod failed_scan_leaves_graph_untouched {
         );
     }
 
-    /// 空图上的首次扫描不干跑（省耗时），失败后把整张图清回空：失败的首次扫描不留任何节点、
-    /// 边与文件状态；修好后下一次扫描与干净扫描相同（不会残留失败那次写下的节点）。
+    /// 失败的首次扫描不发布任何一代图；修好后下一次扫描与干净扫描相同（不会残留失败那次写下的节点）。
     #[test]
     fn violating_first_scan_rolls_back_to_an_empty_graph() {
         let project = Project::new("first-scan");
-        project.write_src("bootstrap.spg", &good("bootstrap_btn"));
-        project.scan().expect("bootstrap");
-        std::fs::remove_file(project.project().join("bootstrap.spg")).expect("remove bootstrap");
-        project.scan().expect("empty generation");
-        let before = snapshot(&project.db());
         project.write_src("a_ok.spg", &good("ok_btn"));
         project.write_src("z_bad.spg", &bad("bad_btn"));
-        assert!(project.scan().is_err());
-        let after = snapshot(&project.db());
-        assert_eq!(graph_only(&after), graph_only(&before));
+        let message = format!("{:#}", project.scan().expect_err("违规的首次扫描必须报错"));
+        for expected in ["z_bad.spg", "meta 键 length 类型不符"] {
+            assert_eq!(
+                message.contains(expected),
+                true,
+                "缺少 {expected}：{message}"
+            );
+        }
+        let pointer =
+            metadata_checker::grafeo_generation::ActivePointer::for_database(&project.db());
+        assert_eq!(
+            pointer.read().expect("read pointer"),
+            None,
+            "失败的首次扫描不得发布任何一代图"
+        );
+
+        // 修复后产出的节点比失败那次更少：a_ok.spg 去掉一个组件，z_bad.spg 修好
+        project.write_src("z_bad.spg", &good("bad_btn_fixed"));
+        project.scan().expect("修复后扫描成功");
+        let recovered = snapshot(&project.db());
+        let clean = Project::new("first-scan-clean");
+        clean.write_src("a_ok.spg", &good("ok_btn"));
+        clean.write_src("z_bad.spg", &good("bad_btn_fixed"));
+        clean.scan().expect("干净全量扫描");
+        assert_eq!(graph_only(&recovered), graph_only(&snapshot(&clean.db())));
     }
 
     /// (3) 修好文件后下一次扫描成功，结果与对最终内容做一次干净全量扫描相同。

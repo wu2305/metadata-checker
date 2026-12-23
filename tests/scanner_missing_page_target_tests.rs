@@ -11,18 +11,22 @@
 //!
 //! 每个场景在 redb 与 grafeo 两个后端上各跑一遍（两者共用同一套扫描编排）。
 
+#[path = "support/active_grafeo.rs"]
+mod active_grafeo;
+
 use metadata_checker::graph::{EdgeType, FileState, GraphDB, Node, NodeType};
 use metadata_checker::graph_grafeo::GrafeoGraphStore;
 use metadata_checker::graph_store::{
     GraphReadStore, GraphWriteStore, IndexCommit, IndexStateStore,
 };
 use metadata_checker::ownership::ProjectBinding;
+use metadata_checker::scanner::IndexReportWithDiagnostics;
 use metadata_checker::scanner::indexer::{IndexScanStore, ProjectIndexer};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const CODE_UNRESOLVED: &str = "SCANNER_UNRESOLVED_REFERENCE";
-const BACKENDS: [&str; 1] = ["graph.graphdb"];
+const BACKENDS: [&str; 2] = ["graph.grafeo", "graph.graphdb"];
 
 fn unique_dir(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -114,13 +118,14 @@ fn snapshot_with_binding(db: &Path, binding: Option<&ProjectBinding>) -> Vec<Str
 
     let grafeo = db.extension().is_some_and(|ext| ext == "grafeo");
     match (grafeo, binding) {
-        (true, Some(binding)) => {
-            read(&GrafeoGraphStore::open_with_ownership(db, binding).expect("open bound grafeo"))
-        }
+        (true, Some(binding)) => read(
+            &GrafeoGraphStore::open_with_ownership(&active_grafeo::active_path(db), binding)
+                .expect("open bound grafeo"),
+        ),
         (false, Some(binding)) => {
             read(&GraphDB::open_with_ownership(db, binding).expect("open bound redb"))
         }
-        (true, None) => read(&GrafeoGraphStore::open(db).expect("open grafeo")),
+        (true, None) => read(&active_grafeo::open(db)),
         (false, None) => read(&GraphDB::open(db).expect("open redb")),
     }
 }
@@ -190,8 +195,17 @@ fn page_paths(db: &Path) -> Vec<String> {
 /// 在 `project` 上从零全量扫一遍，返回快照（用 `tag` 区分库文件）。
 fn full_snapshot(project: &Path, dir: &Path, backend: &str, tag: &str) -> Vec<String> {
     let db = dir.join(format!("{tag}-{backend}"));
-    ProjectIndexer::scan_with_diagnostics(project, &db).expect("full scan");
+    scan(project, &db).expect("full scan");
     snapshot(&db)
+}
+
+/// 按后端走各自的生产扫描入口：`.grafeo` 必须带项目绑定，redb 走普通入口。
+fn scan(project: &Path, db: &Path) -> anyhow::Result<IndexReportWithDiagnostics> {
+    if metadata_checker::graph_store::is_grafeo_db_path(db) {
+        active_grafeo::scan(project, db)
+    } else {
+        ProjectIndexer::scan_with_diagnostics(project, db)
+    }
 }
 
 fn assert_same(label: &str, full: &[String], incremental: &[String]) {
@@ -214,7 +228,7 @@ fn missing_target_leaves_no_page_edge_or_param_node_and_one_record_per_site() {
         write(&project, "app/a.spg", &page_a());
         write(&project, "app/b.spg", &plain_page("B"));
         let db = dir.join(backend);
-        ProjectIndexer::scan_with_diagnostics(&project, &db).expect("scan");
+        scan(&project, &db).expect("scan");
 
         assert_eq!(
             page_paths(&db),
@@ -272,10 +286,10 @@ fn target_appearing_later_turns_the_diagnostic_into_an_edge() {
         write(&project, "app/a.spg", &page_a());
         write(&project, "app/b.spg", &plain_page("B"));
         let db = dir.join(backend);
-        ProjectIndexer::scan_with_diagnostics(&project, &db).expect("initial scan");
+        scan(&project, &db).expect("initial scan");
 
         write(&project, "app/ghost.spg", &plain_page("now real"));
-        let report = ProjectIndexer::scan_with_diagnostics(&project, &db).expect("incremental");
+        let report = scan(&project, &db).expect("incremental");
         assert_eq!(
             report.report.dirty, 2,
             "{backend}：新文件与它的引用者 a.spg"
@@ -310,7 +324,7 @@ fn target_disappearing_turns_the_edge_into_a_diagnostic() {
         write(&project, "app/b.spg", &plain_page("B"));
         write(&project, "app/ghost.spg", &plain_page("real"));
         let db = dir.join(backend);
-        ProjectIndexer::scan_with_diagnostics(&project, &db).expect("initial scan");
+        scan(&project, &db).expect("initial scan");
         assert_eq!(
             snapshot(&db).iter().any(|l| l.starts_with("R|")),
             false,
@@ -318,7 +332,7 @@ fn target_disappearing_turns_the_edge_into_a_diagnostic() {
         );
 
         std::fs::remove_file(project.join("app/ghost.spg")).expect("remove target");
-        ProjectIndexer::scan_with_diagnostics(&project, &db).expect("incremental");
+        scan(&project, &db).expect("incremental");
 
         let full = full_snapshot(&project, &dir, backend, "disappear-full");
         let incremental = snapshot(&db);
@@ -345,10 +359,10 @@ fn rewriting_the_target_keeps_the_referrers_edges() {
         write(&project, "app/a.spg", &page_a());
         write(&project, "app/b.spg", &plain_page("B 旧"));
         let db = dir.join(backend);
-        ProjectIndexer::scan_with_diagnostics(&project, &db).expect("initial scan");
+        scan(&project, &db).expect("initial scan");
 
         write(&project, "app/b.spg", &plain_page("B 新"));
-        ProjectIndexer::scan_with_diagnostics(&project, &db).expect("incremental");
+        scan(&project, &db).expect("incremental");
 
         let full = full_snapshot(&project, &dir, backend, "rewrite-full");
         let incremental = snapshot(&db);
@@ -372,11 +386,11 @@ fn unrelated_page_changes_do_not_reparse_other_files() {
     write(&project, "app/a.spg", &page_a());
     write(&project, "app/b.spg", &plain_page("B"));
     write(&project, "app/lonely.spg", &plain_page("没人引用"));
-    let db = dir.join("graph.graphdb");
-    ProjectIndexer::scan_with_diagnostics(&project, &db).expect("initial scan");
+    let db = dir.join("graph.grafeo");
+    scan(&project, &db).expect("initial scan");
 
     write(&project, "app/lonely.spg", &plain_page("改了"));
-    let report = ProjectIndexer::scan_with_diagnostics(&project, &db).expect("incremental");
+    let report = scan(&project, &db).expect("incremental");
     assert_eq!(report.report.dirty, 1, "只有被改的文件重解析");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -392,10 +406,10 @@ fn rewriting_a_page_reparses_referrers_of_referrers() {
         write(&project, "app/b.spg", &page_embedding("a.spg"));
         write(&project, "app/c.spg", &page_embedding("b.spg"));
         let db = dir.join(backend);
-        ProjectIndexer::scan_with_diagnostics(&project, &db).expect("initial scan");
+        scan(&project, &db).expect("initial scan");
 
         write(&project, "app/a.spg", &plain_page("A 新"));
-        let report = ProjectIndexer::scan_with_diagnostics(&project, &db).expect("incremental");
+        let report = scan(&project, &db).expect("incremental");
         assert_eq!(
             report.report.dirty, 3,
             "{backend}：a 与它的引用者 b、b 的引用者 c"
@@ -437,6 +451,10 @@ fn link_params_are_scoped_to_target_paths_and_survive_independent_caller_changes
 
     for backend in BACKENDS {
         for bound in [false, true] {
+            // `.grafeo` 没有不带绑定的扫描入口。
+            if !bound && backend.ends_with(".grafeo") {
+                continue;
+            }
             let dir = unique_dir("path-scoped-param");
             let project = dir.join("proj");
             let binding = ProjectBinding::new("param-scope").expect("binding");
@@ -624,11 +642,11 @@ fn upgrade_scan_sweeps_stubs_left_by_the_previous_scanner_version() {
     let project = dir.join("proj");
     write(&project, "app/a.spg", &page_a());
     write(&project, "app/b.spg", &plain_page("B"));
-    let db = dir.join("graph.graphdb");
-    ProjectIndexer::scan_with_diagnostics(&project, &db).expect("scan");
+    let db = dir.join("graph.grafeo");
+    scan(&project, &db).expect("scan");
     let expected = snapshot(&db);
 
-    plant_legacy_stubs(&mut GraphDB::open(&db).expect("open"));
+    plant_legacy_stubs(&mut active_grafeo::open(&db));
     assert_eq!(
         snapshot(&db)
             .iter()
@@ -637,10 +655,10 @@ fn upgrade_scan_sweeps_stubs_left_by_the_previous_scanner_version() {
         "前置：旧版本的占位已就位"
     );
 
-    ProjectIndexer::scan_with_diagnostics(&project, &db).expect("upgrade scan");
+    scan(&project, &db).expect("upgrade scan");
     assert_same("升级扫描", &expected, &snapshot(&db));
 
-    let again = ProjectIndexer::scan_with_diagnostics(&project, &db).expect("no-op scan");
+    let again = scan(&project, &db).expect("no-op scan");
     assert_eq!(again.report.dirty, 0, "升级之后的扫描是空操作");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -653,7 +671,7 @@ fn upgrade_prepare_sweeps_stubs_left_by_the_previous_scanner_version() {
     write(&project, "app/a.spg", &page_a());
     write(&project, "app/b.spg", &plain_page("B"));
     let db = dir.join("graph.graphdb");
-    ProjectIndexer::scan_with_diagnostics(&project, &db).expect("scan");
+    scan(&project, &db).expect("scan");
     plant_legacy_stubs(&mut GraphDB::open(&db).expect("open"));
 
     let prepared = ProjectIndexer::prepare(&project, &db).expect("prepare");
@@ -671,7 +689,9 @@ fn upgrade_prepare_sweeps_stubs_left_by_the_previous_scanner_version() {
 /// 公共查询应区分悬空引用告警与无关页面本身的关系。
 #[test]
 fn public_query_keeps_project_scan_warning_distinct_from_unrelated_page_facts() {
-    use metadata_checker::runtime::{GraphRuntime, RuntimeQueryCommand, RuntimeQueryRequest};
+    use metadata_checker::runtime::{
+        GraphRuntime, RuntimeMode, RuntimeQueryCommand, RuntimeQueryRequest,
+    };
 
     for backend in BACKENDS {
         let dir = unique_dir("query-unresolved");
@@ -688,9 +708,18 @@ fn public_query_keeps_project_scan_warning_distinct_from_unrelated_page_facts() 
             } else if stage == "deleted" {
                 std::fs::remove_file(project.join("app/ghost.spg")).expect("remove target");
             }
-            ProjectIndexer::scan_with_diagnostics(&project, &db).expect("scan fixture");
-            let mut runtime =
-                GraphRuntime::load_with_project_dir(&db, Some(&project)).expect("reload runtime");
+            scan(&project, &db).expect("scan fixture");
+            let mut runtime = if backend.ends_with(".grafeo") {
+                GraphRuntime::load_with_project_dir_and_mode_for_project(
+                    &db,
+                    Some(&project),
+                    RuntimeMode::OneShot,
+                    &active_grafeo::binding(),
+                )
+            } else {
+                GraphRuntime::load_with_project_dir(&db, Some(&project))
+            }
+            .expect("reload runtime");
 
             for target in ["page:app/a.spg", "page:app/unrelated.spg"] {
                 let response = runtime
@@ -747,19 +776,4 @@ fn public_query_keeps_project_scan_warning_distinct_from_unrelated_page_facts() 
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-#[test]
-fn grafeo_missing_page_scan_fails_closed_without_candidate_checkpoint() {
-    let dir = std::env::temp_dir().join("m59-missing-page-grafeo-fail");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dir");
-    let db = dir.join("graph.grafeo");
-    let error = metadata_checker::scanner::indexer::ProjectIndexer::scan_with_diagnostics(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test_project"),
-        &db,
-    )
-    .expect_err("Grafeo unavailable");
-    assert!(format!("{error}").contains("GRAPH_COMMIT_UNAVAILABLE"));
-    let _ = std::fs::remove_dir_all(dir);
 }

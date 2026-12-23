@@ -1,5 +1,8 @@
 #![cfg(feature = "grafeo-store")]
 
+use metadata_checker::grafeo_generation::{ActivePointer, reopen_complete_grafeo_candidate};
+use metadata_checker::graph_grafeo::GrafeoGraphStore;
+use metadata_checker::ownership::ProjectBinding;
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
@@ -32,11 +35,46 @@ fn grafeo_project_binding_reopen_row_count_and_manifest_are_consistent() {
         .output()
         .expect("run build-graph");
     assert!(
-        !build.status.success(),
-        "Grafeo must fail closed without a candidate checkpoint"
+        build.status.success(),
+        "非空项目必须能建成 .grafeo 图：{}",
+        String::from_utf8_lossy(&build.stderr)
     );
-    assert!(String::from_utf8_lossy(&build.stderr).contains("GRAPH_COMMIT_UNAVAILABLE"));
-    return;
+    let report: Value = serde_json::from_slice(&build.stdout).expect("build report JSON");
+    let node_count = report["node_count"].as_u64().expect("node_count");
+    assert!(node_count > 0, "非空项目不得建出空图：{report}");
+
+    // 指针已切到一份 manifest 完整的候选，且没有伪造远端同步水位。
+    let pointer = ActivePointer::for_database(&db);
+    let active = reopen_complete_grafeo_candidate(&pointer).expect("active generation");
+    let binding = ProjectBinding::new(project_ref).expect("binding");
+    let store = GrafeoGraphStore::open_with_ownership(&active, &binding).expect("open active");
+    assert_eq!(
+        store.load_diff_refresh_checkpoint().expect("checkpoint"),
+        None,
+        "本地扫描不得写入远端 diff-refresh 水位"
+    );
+    store.close().expect("close active");
+
+    // 换一个进程重开，查到的节点数等于建图报告。
+    let query = Command::new(binary)
+        .args([
+            "--project-ref",
+            project_ref,
+            "--graph-db-path",
+            db.to_str().expect("graph path"),
+            "--gql",
+            "MATCH (n:Node) RETURN count(n) AS total",
+        ])
+        .output()
+        .expect("run gql");
+    assert!(
+        query.status.success(),
+        "{}",
+        String::from_utf8_lossy(&query.stderr)
+    );
+    let result: Value = serde_json::from_slice(&query.stdout).expect("gql JSON");
+    assert_eq!(result["rows"], serde_json::json!([[node_count]]));
+    let _ = fs::remove_dir_all(&output_dir);
 }
 
 #[test]

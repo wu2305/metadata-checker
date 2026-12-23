@@ -16,12 +16,14 @@
 
 #![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
 
+#[path = "support/active_grafeo.rs"]
+mod active_grafeo;
+
 use metadata_checker::graph::{Edge, Node};
+use metadata_checker::graph_grafeo::GrafeoGraphStore;
 use metadata_checker::graph_redb::GraphDB;
 use metadata_checker::graph_store::{GraphReadStore, IndexStateStore};
-use metadata_checker::ownership::ProjectBinding;
 use metadata_checker::scanner::indexer::ProjectIndexer;
-use metadata_checker::scanner::scan_project_with_report;
 use std::path::{Path, PathBuf};
 
 // ------------------------------------------------------------------ 语料构造
@@ -164,9 +166,9 @@ fn full_scan_persists_graph_file_states_and_diagnostics() {
     let project = dir.join("proj");
     std::fs::create_dir_all(&project).expect("create project");
     seed_corpus(&project);
-    let db = redb_path(&dir);
+    let db = grafeo_path(&dir);
 
-    let first = ProjectIndexer::scan_with_diagnostics(&project, &db).expect("scan");
+    let first = active_grafeo::scan(&project, &db).expect("scan");
     assert_eq!(first.report.indexed, 3);
     assert_eq!(first.report.dirty, 3);
     assert!(first.node_count > 0);
@@ -174,7 +176,7 @@ fn full_scan_persists_graph_file_states_and_diagnostics() {
 
     // 重启重开：file states 与 scanner 诊断都随库复原——
     // 这正是「重启后增量不退化成全量」的那一层状态。
-    let store = GraphDB::open(&db).expect("reopen");
+    let store = active_grafeo::open(&db);
     let states = IndexStateStore::load_file_states(&store).expect("file_states");
     let paths: Vec<&str> = states.keys().map(String::as_str).collect();
     assert_eq!(paths.len(), 3);
@@ -203,11 +205,11 @@ fn incremental_rescan_reparses_only_the_changed_file() {
     let project = dir.join("proj");
     std::fs::create_dir_all(&project).expect("create project");
     seed_corpus(&project);
-    let db = redb_path(&dir);
+    let db = grafeo_path(&dir);
 
-    let first = ProjectIndexer::scan_with_diagnostics(&project, &db).expect("first scan");
+    let first = active_grafeo::scan(&project, &db).expect("first scan");
     let snapshot_v1 = {
-        let store = GraphDB::open(&db).expect("reopen");
+        let store = active_grafeo::open(&db);
         snapshot(&store)
     };
     drop(first);
@@ -216,12 +218,12 @@ fn incremental_rescan_reparses_only_the_changed_file() {
     // 所以 a 作为引用者随之重解析（见 `extend_dirty_with_page_referrers`）。tbl 不受牵连。
     let updated_b = page_b().replace("\"value\": \"B\"", "\"value\": \"B2\"");
     write(&project, "app/b.spg", &updated_b);
-    let second = ProjectIndexer::scan_with_diagnostics(&project, &db).expect("rescan");
+    let second = active_grafeo::scan(&project, &db).expect("rescan");
     assert_eq!(second.report.dirty, 2, "b.spg 与内嵌它的 a.spg 应被判脏");
     assert_eq!(second.report.indexed, 3);
     assert_eq!(second.report.deleted, 0);
 
-    let store = GraphDB::open(&db).expect("reopen after rescan");
+    let store = active_grafeo::open(&db);
     let snapshot_v2 = snapshot(&store);
     // b.spg 的 label 值变化必须落进图（不是「计数相同就完事」）。
     assert_ne!(snapshot_v1, snapshot_v2);
@@ -234,12 +236,12 @@ fn rescan_without_changes_is_noop_after_restart() {
     let project = dir.join("proj");
     std::fs::create_dir_all(&project).expect("create project");
     seed_corpus(&project);
-    let db = redb_path(&dir);
+    let db = grafeo_path(&dir);
 
-    ProjectIndexer::scan_with_diagnostics(&project, &db).expect("first scan");
+    active_grafeo::scan(&project, &db).expect("first scan");
     // 显式 drop + 重新 open：比同进程二次扫描更强的「重启」模拟——
     // file_states 若没随库落盘，这里会整库被判脏。
-    let second = ProjectIndexer::scan_with_diagnostics(&project, &db).expect("rescan");
+    let second = active_grafeo::scan(&project, &db).expect("rescan");
     assert_eq!(second.report.dirty, 0);
     assert_eq!(second.report.deleted, 0);
     assert_eq!(second.report.indexed, 3);
@@ -252,21 +254,21 @@ fn deleted_file_removes_nodes_states_and_scanner_entry() {
     let project = dir.join("proj");
     std::fs::create_dir_all(&project).expect("create project");
     seed_corpus(&project);
-    let db = redb_path(&dir);
+    let db = grafeo_path(&dir);
 
-    let first = ProjectIndexer::scan_with_diagnostics(&project, &db).expect("first scan");
+    let first = active_grafeo::scan(&project, &db).expect("first scan");
     let before = {
-        let store = GraphDB::open(&db).expect("reopen");
+        let store = active_grafeo::open(&db);
         snapshot(&store)
     };
     assert!(before.iter().any(|line| line.contains("page:app/b.spg")));
 
     std::fs::remove_file(project.join("app/b.spg")).expect("delete b.spg");
-    let second = ProjectIndexer::scan_with_diagnostics(&project, &db).expect("rescan");
+    let second = active_grafeo::scan(&project, &db).expect("rescan");
     assert_eq!(second.report.deleted, 1);
     assert_eq!(second.report.indexed, 2);
 
-    let store = GraphDB::open(&db).expect("reopen after delete");
+    let store = active_grafeo::open(&db);
     let after = snapshot(&store);
     // 被删文件的节点与指向它的跨文件边一起消失。
     assert!(!after.iter().any(|line| line.contains("app/b.spg")));
@@ -285,11 +287,11 @@ fn corrupted_tbl_keeps_stale_graph_and_persists_parse_failure() {
     let project = dir.join("proj");
     std::fs::create_dir_all(&project).expect("create project");
     seed_corpus(&project);
-    let db = redb_path(&dir);
+    let db = grafeo_path(&dir);
 
-    ProjectIndexer::scan_with_diagnostics(&project, &db).expect("first scan");
+    active_grafeo::scan(&project, &db).expect("first scan");
     let good_snapshot = {
-        let store = GraphDB::open(&db).expect("reopen");
+        let store = active_grafeo::open(&db);
         snapshot(&store)
     };
     assert!(good_snapshot.iter().any(|line| line.contains("orders")));
@@ -297,7 +299,7 @@ fn corrupted_tbl_keeps_stale_graph_and_persists_parse_failure() {
     // B3 语义：TBL 坏字节 → ParseFailure，旧图保留、文件保持脏、
     // parse_failed 标记随 commit 落库（重启后仍在）。
     write_bytes(&project, "db/orders.tbl", &[0xFF, 0xFE, 0x00, 0x01]);
-    let bad_round = ProjectIndexer::scan_with_diagnostics(&project, &db).expect("rescan");
+    let bad_round = active_grafeo::scan(&project, &db).expect("rescan");
     assert_eq!(bad_round.report.dirty, 1);
     assert!(
         bad_round
@@ -312,18 +314,18 @@ fn corrupted_tbl_keeps_stale_graph_and_persists_parse_failure() {
             .collect::<Vec<_>>()
     );
 
-    let store = GraphDB::open(&db).expect("reopen after corrupt");
+    let store = active_grafeo::open(&db);
     // 旧图内容原样保留（stale），不是被清空。
     assert_eq!(snapshot(&store), good_snapshot);
     // 失败文件不拿新 file_state：旧 state 保留，下轮仍应判脏重试。
     let states = IndexStateStore::load_file_states(&store).expect("file_states");
     assert!(states.contains_key("db/orders.tbl"));
     // 关闭释放文件锁——同一路径的下一轮扫描需要独占打开。
-    drop(store);
+    store.close().expect("close");
 
     // 修好后重扫：标记当场退休，图恢复最新内容。
     write(&project, "db/orders.tbl", &orders_table());
-    let fixed_round = ProjectIndexer::scan_with_diagnostics(&project, &db).expect("third scan");
+    let fixed_round = active_grafeo::scan(&project, &db).expect("third scan");
     assert!(
         fixed_round
             .diagnostics
@@ -340,35 +342,134 @@ fn corrupted_tbl_keeps_stale_graph_and_persists_parse_failure() {
 
 #[test]
 fn grafeo_and_redb_imports_produce_identical_snapshots() {
+    // 同一语料分别导进两个后端，逐节点/逐边快照必须一致——
+    // 这是 C2「导入结果一致」的验收判据（B5 口径）。
     let dir = unique_dir("parity");
     let project = dir.join("proj");
     std::fs::create_dir_all(&project).expect("create project");
     seed_corpus(&project);
+
     let grafeo_db = grafeo_path(&dir);
     let redb_db = redb_path(&dir);
-    let grafeo_result = scan_project_with_report(&project, &grafeo_db);
-    assert!(
-        grafeo_result.is_err(),
-        "unbootstrapped Grafeo candidate must fail closed"
+    let grafeo_report = active_grafeo::scan(&project, &grafeo_db).expect("grafeo scan");
+    let redb_report = active_grafeo::scan(&project, &redb_db).expect("redb scan");
+
+    // 报告口径也必须一致（文件口径字段 + 图规模）。
+    assert_eq!(grafeo_report.report.indexed, redb_report.report.indexed);
+    assert_eq!(grafeo_report.report.dirty, redb_report.report.dirty);
+    assert_eq!(grafeo_report.report.deleted, redb_report.report.deleted);
+    assert_eq!(grafeo_report.node_count, redb_report.node_count);
+    assert_eq!(grafeo_report.edge_count, redb_report.edge_count);
+    assert!(grafeo_report.node_count > 0);
+
+    let grafeo_store = active_grafeo::open(&grafeo_db);
+    let redb_store =
+        GraphDB::open_with_ownership(&redb_db, &active_grafeo::binding()).expect("open redb");
+    let grafeo_snapshot = snapshot(&grafeo_store);
+    let redb_snapshot = snapshot(&redb_store);
+    assert_eq!(
+        grafeo_snapshot, redb_snapshot,
+        "grafeo 与 redb 的导入快照必须逐行一致"
     );
-    let redb_report = scan_project_with_report(&project, &redb_db).expect("redb scan");
-    assert!(redb_report.node_count > 0);
-    let _ = std::fs::remove_dir_all(dir);
 }
+
 #[test]
-fn ownership_scan_on_grafeo_path_runs_and_persists_ledgers() {
-    let dir = unique_dir("ownership");
+fn repeat_scan_is_idempotent() {
+    let dir = unique_dir("idem");
     let project = dir.join("proj");
+    std::fs::create_dir_all(&project).expect("create project");
     seed_corpus(&project);
     let db = grafeo_path(&dir);
-    let binding = ProjectBinding::new("ownership-test").expect("binding");
-    let result = ProjectIndexer::scan_with_diagnostics_for_project(&project, &db, &binding);
-    assert!(
-        result.is_err(),
-        "unbootstrapped Grafeo candidate must fail closed"
-    );
-    let _ = std::fs::remove_dir_all(dir);
+
+    active_grafeo::scan(&project, &db).expect("scan 1");
+    let snap1 = snapshot(&active_grafeo::open(&db));
+    // 连续三轮：结果不应漂移（重复写入不重影、边不重复累积）。
+    active_grafeo::scan(&project, &db).expect("scan 2");
+    active_grafeo::scan(&project, &db).expect("scan 3");
+    let snap2 = snapshot(&active_grafeo::open(&db));
+    assert_eq!(snap1, snap2);
 }
+
+/// M59 S2 P2-2 **行为变更**：`.grafeo` 上的 ownership 扫描已接线，本用例由
+/// 「必须 fail-closed」反转为「必须真的跑通」。
+///
+/// 反转前后判据都落在同一条界线上：**账本和 binding 语义必须真实生效**，不能
+/// 只是「不报错了」。所以这里逐项验证四件事：
+/// 1. 扫描成功，且每个源文件都进了账本（`origin_file` 落到了节点上）；
+/// 2. 关闭重开、用同一绑定再扫一轮是 no-op（file states + 账本都随库复原）；
+/// 3. 换一个绑定打开被 P2-1 闸门拒载（`GRAPH_PROJECT_BINDING_MISMATCH`）；
+/// 4. 未绑定入口被拒载（`GRAPH_PROJECT_BINDING_REQUIRED`）。
+///
+/// 原 fail-closed 用例不是被删掉，而是换成了这条正面用例；行为变更在 PR 描述
+/// 里显式记录。
+#[test]
+fn ownership_scan_on_grafeo_path_runs_and_persists_ledgers() {
+    use metadata_checker::graph_store::OwnershipStore;
+    use metadata_checker::ownership::ProjectBinding;
+
+    let dir = unique_dir("ownership");
+    let project = dir.join("proj");
+    std::fs::create_dir_all(&project).expect("create project");
+    seed_corpus(&project);
+    let db = grafeo_path(&dir);
+
+    let binding = ProjectBinding::new("proj").expect("binding");
+    let first = ProjectIndexer::scan_with_diagnostics_for_project(&project, &db, &binding)
+        .expect("ownership 扫描必须在 .grafeo 上跑通");
+    assert_eq!(first.report.indexed, 3);
+    assert_eq!(first.report.dirty, 3);
+    assert!(first.node_count > 0);
+
+    // 账本必须真的落盘：三个源文件各一条，且节点带 origin_file 溯源。
+    let store = GrafeoGraphStore::open_with_ownership(&active_grafeo::active_path(&db), &binding)
+        .expect("reopen bound");
+    let ledgers = OwnershipStore::ownership_ledgers(&store).expect("ownership 库必须有账本");
+    let ledger_paths: Vec<&str> = ledgers.keys().map(String::as_str).collect();
+    assert_eq!(
+        ledger_paths,
+        vec!["app/a.spg", "app/b.spg", "db/orders.tbl"]
+    );
+    let nodes: Vec<Node> = store.iter_nodes().expect("iter nodes").collect();
+    assert!(
+        nodes.iter().all(|node| node.origin_file.is_some()),
+        "ownership 扫描产出的节点必须带来源文件：{:?}",
+        nodes
+            .iter()
+            .filter(|node| node.origin_file.is_none())
+            .map(|node| node.id.clone())
+            .collect::<Vec<_>>()
+    );
+    let snapshot_before = snapshot(&store);
+    drop(store);
+
+    // 关闭重开 + 同一绑定：file states 与账本都复原，第二轮是 no-op。
+    let second = ProjectIndexer::scan_with_diagnostics_for_project(&project, &db, &binding)
+        .expect("no-op rescan");
+    assert_eq!(second.report.dirty, 0);
+    assert_eq!(second.report.deleted, 0);
+    let reopened =
+        GrafeoGraphStore::open_with_ownership(&active_grafeo::active_path(&db), &binding)
+            .expect("reopen again");
+    assert_eq!(snapshot(&reopened), snapshot_before, "no-op 轮不得改动图");
+    drop(reopened);
+
+    // P2-1 闸门仍在：错绑定 / 未绑定入口都必须被拒在扫描之外。
+    let intruder = ProjectBinding::new("another-project").expect("binding");
+    let mismatch = ProjectIndexer::scan_with_diagnostics_for_project(&project, &db, &intruder)
+        .expect_err("错绑定不得打开 ownership 库");
+    assert!(
+        format!("{mismatch:#}").contains("GRAPH_PROJECT_BINDING_MISMATCH"),
+        "期望绑定不匹配，实际：{mismatch:#}"
+    );
+    let unbound = ProjectIndexer::scan_with_diagnostics(&project, &db)
+        .expect_err("未绑定入口不得打开 ownership 库");
+    assert!(
+        format!("{unbound:#}").contains("GRAPH_PROJECT_BINDING_REQUIRED"),
+        "期望未绑定拒载，实际：{unbound:#}"
+    );
+}
+
+#[test]
 fn prepare_on_grafeo_path_fails_closed() {
     let dir = unique_dir("prepare");
     let project = dir.join("proj");

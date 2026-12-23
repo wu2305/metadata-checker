@@ -110,9 +110,9 @@ Release 二进制约 1.6MB，支持跨平台编译（`windows_amd64`、`macos_ar
 ./target/release/metadata-checker --project-dir /path/to/project --query-dataflow flow.tbl
 
 # 12) 只读 GQL 直查（仅 `.grafeo` 图库；M59-3 C4）
-./target/release/metadata-checker --project-dir /path/to/project --build-graph --graph-db-path /tmp/my_project.grafeo
-./target/release/metadata-checker --graph-db-path /tmp/my_project.grafeo --gql "MATCH (a:Node)-[r:Reads]->(b:Node) RETURN a.id, b.id, r.field_path"
-./target/release/metadata-checker --graph-db-path /tmp/my_project.grafeo --human --gql-max-rows 20 --gql "MATCH (n:Node) RETURN n.node_type AS type, count(n) AS total"
+./target/release/metadata-checker --project-dir /path/to/project --project-ref my_project --build-graph --graph-db-path /tmp/my_project.grafeo
+./target/release/metadata-checker --graph-db-path /tmp/my_project.grafeo --project-ref my_project --gql "MATCH (a:Node)-[r:Reads]->(b:Node) RETURN a.id, b.id, r.field_path"
+./target/release/metadata-checker --graph-db-path /tmp/my_project.grafeo --project-ref my_project --human --gql-max-rows 20 --gql "MATCH (n:Node) RETURN n.node_type AS type, count(n) AS total"
 
 ### 长驻 session diff refresh / stdio
 

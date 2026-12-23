@@ -891,7 +891,9 @@ impl ScanBackend {
         let source = pointer
             .resolve_candidate()
             .map_err(|err| anyhow!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {err}"))?
-            .or_else(|| db_path.is_dir().then(|| db_path.to_path_buf()));
+            // 指针机制之前建的库没有 `.active`，`db_path` 自己就是图库：必须拿它当来源，
+            // 否则已绑定的旧库被整库重扫，未绑定的普通库则绕过归属校验被悄悄顶替。
+            .or_else(|| db_path.exists().then(|| db_path.to_path_buf()));
         let name = db_path
             .file_name()
             .and_then(|name| name.to_str())
@@ -1000,11 +1002,9 @@ impl ScanBackend {
                 pointer,
                 candidate_file,
             } => {
-                if commit.checkpoint.is_none() {
-                    return Err(anyhow!(
-                        "GRAPH_COMMIT_UNAVAILABLE: Grafeo candidate checkpoint is missing"
-                    ));
-                }
+                // `commit.checkpoint` 是远端 diff-refresh 的同步水位。本地扫描没有远端
+                // 水位，`None` 就是如实的提交内容：manifest 对它同样取摘要，不作为拒绝
+                // 激活的理由，也不得为了过闸在这里伪造一个水位。
                 let db_path = store.database_path().ok_or_else(|| {
                     anyhow!("GRAPH_COMMIT_UNAVAILABLE: candidate database path is not available")
                 })?;

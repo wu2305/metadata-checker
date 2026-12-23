@@ -18,8 +18,8 @@
 
 use metadata_checker::graph::{EdgeType, NodeType};
 use metadata_checker::graph_store::GraphReadStore;
+use metadata_checker::ownership::ProjectBinding;
 use metadata_checker::runtime::{GraphRuntime, RuntimeMode, RuntimeQueryRequest};
-use metadata_checker::scanner::indexer::ProjectIndexer;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -132,25 +132,50 @@ fn seed_corpus(project: &Path) {
     write_bytes(project, "db/broken.tbl", &[0xFF, 0xFE, 0x00, 0x01]);
 }
 
+/// `.grafeo` 扫描必须带项目绑定；两后端用同一个绑定，节点 id 口径才一致。
+fn binding() -> ProjectBinding {
+    ProjectBinding::new("m59-c3").expect("binding")
+}
+
+fn scan(
+    project: &Path,
+    db: &Path,
+) -> anyhow::Result<metadata_checker::scanner::IndexReportWithDiagnostics> {
+    metadata_checker::scanner::indexer::ProjectIndexer::scan_with_diagnostics_for_project(
+        project,
+        db,
+        &binding(),
+    )
+}
+
 /// 同一语料分别扫描进 redb / grafeo，返回两个已加载的 runtime。
 fn load_pair(dir: &Path, mode: RuntimeMode) -> (GraphRuntime, GraphRuntime) {
     let project = dir.join("proj");
     std::fs::create_dir_all(&project).expect("create project");
     seed_corpus(&project);
     let redb_db = dir.join("graph.graphdb");
-    let grafeo_db = redb_db.clone();
+    let grafeo_db = dir.join("graph.grafeo");
     // scanner 写端结束即释放两后端各自的文件锁，runtime 才能随后打开。
-    let redb_scan = ProjectIndexer::scan_with_diagnostics(&project, &redb_db).expect("redb scan");
+    let redb_scan = scan(&project, &redb_db).expect("redb scan");
     assert!(redb_scan.node_count > 0);
-    let grafeo_scan =
-        ProjectIndexer::scan_with_diagnostics(&project, &grafeo_db).expect("grafeo scan");
+    let grafeo_scan = scan(&project, &grafeo_db).expect("grafeo scan");
     // 项目图口径相等：meta 节点不泄进计数（grafeo 多存了 IndexState 节点）。
     assert_eq!(redb_scan.node_count, grafeo_scan.node_count);
     assert_eq!(redb_scan.edge_count, grafeo_scan.edge_count);
-    let redb = GraphRuntime::load_with_project_dir_and_mode(&redb_db, Some(&project), mode)
-        .expect("redb runtime");
-    let grafeo = GraphRuntime::load_with_project_dir_and_mode(&grafeo_db, Some(&project), mode)
-        .expect("grafeo runtime");
+    let redb = GraphRuntime::load_with_project_dir_and_mode_for_project(
+        &redb_db,
+        Some(&project),
+        mode,
+        &binding(),
+    )
+    .expect("redb runtime");
+    let grafeo = GraphRuntime::load_with_project_dir_and_mode_for_project(
+        &grafeo_db,
+        Some(&project),
+        mode,
+        &binding(),
+    )
+    .expect("grafeo runtime");
     (redb, grafeo)
 }
 
@@ -367,35 +392,77 @@ fn status_counts_and_scanner_diagnostics_match() {
     );
 }
 
-/// `.grafeo` + project_binding：binding 只有 ownership 语义，显式 bail，
-/// 不静默忽略（与扫描入口同口径）。
+/// 绑定闸门在 runtime 入口同样生效：不带绑定或带错绑定都不能打开已绑定的图库。
 #[test]
-fn grafeo_runtime_with_project_binding_fails_closed() {
-    let dir = unique_dir("c3-binding");
+fn grafeo_runtime_requires_the_matching_project_binding() {
+    let dir = unique_dir("binding");
     let project = dir.join("proj");
+    std::fs::create_dir_all(&project).expect("create project");
     seed_corpus(&project);
     let db = dir.join("graph.grafeo");
-    assert!(ProjectIndexer::scan_with_diagnostics(&project, &db).is_err());
-    let _ = std::fs::remove_dir_all(dir);
+    scan(&project, &db).expect("scan");
+
+    let Err(unbound) =
+        GraphRuntime::load_with_project_dir_and_mode(&db, Some(&project), RuntimeMode::OneShot)
+    else {
+        panic!("不带绑定不得打开已绑定的图库");
+    };
+    assert!(
+        format!("{unbound}").contains("GRAPH_PROJECT_BINDING_REQUIRED"),
+        "应为 GRAPH_PROJECT_BINDING_REQUIRED，实际：{unbound}"
+    );
+
+    let intruder = ProjectBinding::new("another-project").expect("binding");
+    let Err(mismatch) = GraphRuntime::load_with_project_dir_and_mode_for_project(
+        &db,
+        Some(&project),
+        RuntimeMode::OneShot,
+        &intruder,
+    ) else {
+        panic!("错绑定不得打开图库");
+    };
+    assert!(
+        format!("{mismatch}").contains("GRAPH_PROJECT_BINDING_MISMATCH"),
+        "应为 GRAPH_PROJECT_BINDING_MISMATCH，实际：{mismatch}"
+    );
 }
+
+/// reload 在 grafeo 上显式失败且旧 runtime 仍可服务：
+/// 独占文件锁下「先开新句柄再换旧图」在物理上不成立，bail 比锁错误可读。
 #[test]
 fn grafeo_runtime_reload_fails_closed_but_keeps_serving() {
-    let dir = unique_dir("c3-reload");
-    let project = dir.join("proj");
-    seed_corpus(&project);
-    let db = dir.join("graph.grafeo");
-    assert!(ProjectIndexer::scan_with_diagnostics(&project, &db).is_err());
-    let _ = std::fs::remove_dir_all(dir);
+    let dir = unique_dir("reload");
+    let (mut _redb, mut grafeo) = load_pair(&dir, RuntimeMode::OneShot);
+    let error = grafeo.reload().expect_err("grafeo reload 应显式失败");
+    assert!(
+        format!("{error}").contains("GRAPH_BACKEND_UNSUPPORTED"),
+        "应为 GRAPH_BACKEND_UNSUPPORTED，实际：{error}"
+    );
+    // 旧 runtime 不受影响，仍能回答查询。
+    let ids = node_ids(&grafeo);
+    assert!(!ids.is_empty());
+    let first = ids.iter().next().expect("has node").clone();
+    let output = metadata_checker::explain::build_explain_output(&grafeo.graph, &first)
+        .expect("explain after failed reload");
+    assert!(output.is_object());
 }
+
+/// diff-refresh 持久化句柄在 grafeo 上显式失败（PersistFn 仍是 redb 具体化签名）。
 #[test]
 fn grafeo_runtime_diff_refresh_persist_fails_closed() {
-    let dir = unique_dir("c3-diff");
-    let project = dir.join("proj");
-    seed_corpus(&project);
-    let db = dir.join("graph.grafeo");
-    assert!(ProjectIndexer::scan_with_diagnostics(&project, &db).is_err());
-    let _ = std::fs::remove_dir_all(dir);
+    let dir = unique_dir("persist");
+    let (_redb, mut grafeo) = load_pair(&dir, RuntimeMode::OneShot);
+    let Err(error) = grafeo.graph.graph_db_mut() else {
+        panic!("grafeo 上拿不到 GraphDB 写句柄");
+    };
+    assert!(
+        format!("{error}").contains("GRAPH_BACKEND_UNSUPPORTED"),
+        "应为 GRAPH_BACKEND_UNSUPPORTED，实际：{error}"
+    );
 }
+
+/// 状态读通道：file_states / checkpoint / scanner entries 都能从 grafeo 的
+/// IndexState 边状态读回（diff-refresh 判脏 + 诊断透出依赖这些读侧出口）。
 #[test]
 fn grafeo_runtime_state_reads_match_redb() {
     let dir = unique_dir("state");

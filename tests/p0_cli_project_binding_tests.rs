@@ -63,3 +63,85 @@ fn grafeo_build_graph_with_project_binding_opens_candidate_ownership_gate() {
     );
     let _ = std::fs::remove_dir_all(project_dir);
 }
+
+/// 空项目走的是「无改动」分支，根本不提交；只有非空项目才会真正写图并切换指针。
+/// 首建、改动后重建各走一遍命令行，并用查询确认读到的是最新一代。
+#[test]
+fn grafeo_build_graph_saves_and_updates_a_non_empty_project() {
+    let project_dir = fixture_dir("non-empty");
+    let project_ref = "p0-cli-non-empty";
+    let page = |label: &str| {
+        serde_json::json!({
+            "version": "4.19.7", "theme": "default", "params": [], "sources": [],
+            "canvas": {"id": "canvas", "type": "canvas", "components": [
+                {"id": label, "type": "text", "value": label}
+            ]}
+        })
+        .to_string()
+    };
+    let build = || {
+        let output = run_build_graph(&project_dir, Some(project_ref));
+        assert!(
+            output.status.success(),
+            "非空项目建图失败：{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("build report JSON")
+    };
+    let components = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_metadata-checker"))
+            .arg("--graph-db-path")
+            .arg(project_dir.join("graph.grafeo"))
+            .args(["--project-ref", project_ref, "--gql"])
+            .arg("MATCH (n:Node) WHERE n.node_type = 'Component' RETURN n.id ORDER BY n.id")
+            .output()
+            .expect("run --gql");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("gql JSON")["rows"]
+            .clone()
+    };
+
+    std::fs::write(project_dir.join("a.spg"), page("first")).expect("write page");
+    let first = build();
+    assert_eq!(first["indexed"], 1);
+    assert_eq!(first["dirty"], 1);
+    assert_eq!(
+        components(),
+        serde_json::json!([["comp:a.spg|canvas"], ["comp:a.spg|first"]])
+    );
+
+    std::fs::write(project_dir.join("a.spg"), page("second")).expect("rewrite page");
+    assert_eq!(build()["dirty"], 1);
+    assert_eq!(
+        components(),
+        serde_json::json!([["comp:a.spg|canvas"], ["comp:a.spg|second"]])
+    );
+    let _ = std::fs::remove_dir_all(project_dir);
+}
+
+/// 图库路径只写文件名（相对当前目录）也要能建成：这时路径的 `parent()` 是空串。
+#[test]
+fn grafeo_build_graph_accepts_a_bare_relative_file_name() {
+    let project_dir = fixture_dir("relative");
+    std::fs::write(
+        project_dir.join("a.spg"),
+        serde_json::json!({
+            "version": "4.19.7", "theme": "default", "params": [], "sources": [],
+            "canvas": {"id": "canvas", "type": "canvas", "components": []}
+        })
+        .to_string(),
+    )
+    .expect("write page");
+    let output = Command::new(env!("CARGO_BIN_EXE_metadata-checker"))
+        .current_dir(&project_dir)
+        .args(["--project-dir", ".", "--project-ref", "p0-cli-relative"])
+        .args(["--graph-db-path", "graph.grafeo", "--build-graph"])
+        .output()
+        .expect("run metadata-checker CLI");
+    assert!(
+        output.status.success(),
+        "相对文件名建图失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(project_dir.join("graph.grafeo.active").is_file(), true);
+    let _ = std::fs::remove_dir_all(project_dir);
+}
