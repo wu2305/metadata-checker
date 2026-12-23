@@ -1,0 +1,226 @@
+{
+  "version": "4.19.3",
+  "theme": "light",
+  "params": [
+    {
+      "id": "param1",
+      "name": "ny",
+      "desc": "年月"
+    }
+  ],
+  "displayFormats": [
+    {
+      "name": "displayFormat1",
+      "format": "#,##0.0"
+    }
+  ],
+  "referenceResources": [
+    "$ANA:/detail.rpt",
+    "../app/portal.app/note.spg"
+  ],
+  "sources": [
+    {
+      "id": "model1",
+      "modelType": "dwtable",
+      "path": "$DATA:/orders.tbl",
+      "filter": {
+        "scope": "self",
+        "matchAll": true,
+        "clauses": [
+          {
+            "exp": "model1.STAT_MONTH=param1"
+          },
+          {
+            "exp": "STORE_ID.CITY!='测试'"
+          }
+        ]
+      },
+      "customFields": [
+        {
+          "name": "毛利",
+          "dbfield": "MARGIN",
+          "exp": "INCOME-COST"
+        }
+      ]
+    },
+    {
+      "id": "model2",
+      "desc": "页面内数据流",
+      "content": {
+        "version": "4.19.0",
+        "properties": {
+          "modelDataType": "DataFlow"
+        },
+        "dimensions": [
+          {
+            "name": "分类",
+            "dbfield": "KIND",
+            "dataType": "C",
+            "length": 32,
+            "isDimension": true
+          }
+        ],
+        "measures": [
+          {
+            "name": "数量",
+            "dbfield": "QTY",
+            "dataType": "N",
+            "length": 18,
+            "decimal": 2
+          }
+        ],
+        "dataFlow": {
+          "nodes": {
+            "default": {
+              "id": "default",
+              "type": "Output",
+              "inputNodes": [
+                "n1"
+              ]
+            },
+            "n1": {
+              "id": "n1",
+              "type": "Table",
+              "moduleTablePath": "$DATA:/orders.tbl"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "canvas": {
+    "id": "canvas",
+    "type": "canvas",
+    "components": [
+      {
+        "id": "combobox1",
+        "type": "combobox",
+        "optionType": "dimensionTable",
+        "dataDefinitions": {
+          "field": [
+            {
+              "id": "compField1",
+              "exp": "model1.STORE_ID",
+              "role": "dimension"
+            }
+          ]
+        },
+        "itemFilter": "CASE WHEN param1='' THEN STORE_NAME!=NULL ELSE CITY='上海' END"
+      },
+      {
+        "id": "panel1",
+        "type": "panel",
+        "components": [
+          {
+            "id": "kpi1",
+            "type": "kpi",
+            "title": {
+              "value": "${param1}收入"
+            },
+            "dataDefinitions": {
+              "measure": [
+                {
+                  "id": "compField1",
+                  "exp": "SUM(model1.income)/10000",
+                  "desc": "收入",
+                  "unit": "万元",
+                  "role": "measure",
+                  "displayFormat": "displayFormat1",
+                  "filters": [
+                    {
+                      "exp": "model1.STORE_ID=combobox1.value"
+                    }
+                  ]
+                }
+              ]
+            },
+            "actions": [
+              {
+                "id": "action1",
+                "actionType": "link",
+                "triggerType": "click",
+                "targetType": "ana",
+                "path": 0,
+                "data": [
+                  {
+                    "name": "ny",
+                    "value": "param1"
+                  },
+                  {
+                    "name": "old",
+                    "value": "combobox1.value"
+                  }
+                ]
+              },
+              {
+                "id": "action2",
+                "actionType": "setParamValue",
+                "triggerType": "dblclick",
+                "params": [
+                  {
+                    "name": "ny",
+                    "value": "=MAX(model1.STAT_MONTH)"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "bar1",
+            "type": "bar",
+            "dataDefinitions": {
+              "x": [
+                {
+                  "id": "compField1",
+                  "exp": "model1.STORE_ID",
+                  "sorts": [
+                    {
+                      "sortBy": "self",
+                      "sortType": "asc"
+                    }
+                  ]
+                }
+              ],
+              "y": [
+                {
+                  "id": "compField2",
+                  "exp": "SUM(CASE WHEN model1.STAT_MONTH='202601' THEN model1.COST ELSE 0 END)"
+                },
+                {
+                  "id": "compField3",
+                  "exp": "SUM(model1.MARGIN)"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "list1",
+        "type": "list",
+        "dataDefinitions": {
+          "columns": [
+            {
+              "id": "compField1",
+              "exp": "model2.QTY"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "id": "action1",
+            "actionType": "link",
+            "triggerType": "click",
+            "targetType": "app",
+            "path": 1
+          }
+        ]
+      },
+      {
+        "id": "iframe1",
+        "type": "iframe",
+        "url": "/ui_project/ana/detail.rpt?ny=${param1}"
+      }
+    ]
+  }
+}

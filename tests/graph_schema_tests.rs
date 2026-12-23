@@ -355,6 +355,17 @@ fn cross_page_project_graph_conforms_to_the_schema() {
     assert_eq!(violations, Vec::<String>::new(), "跨页夹具图应完全符合契约");
 }
 
+#[test]
+fn ui_project_graph_conforms_to_the_schema() {
+    let db = build_graph(&fixtures().join("ui_project"), "ui-project");
+    let violations = conformance_violations(&db);
+    assert_eq!(
+        violations,
+        Vec::<String>::new(),
+        "看板 / 报表 / 门户夹具图应完全符合契约"
+    );
+}
+
 /// 有真实语料时（`METADATA_CHECKER_REAL_PROJECT_DIR`）同样核对：夹具覆盖不到的写入分支
 /// （例如只在真实项目里出现的 meta 键、端点组合）只有真实语料才能暴露。
 /// 没有语料的环境跳过，不算验收通过的证据。

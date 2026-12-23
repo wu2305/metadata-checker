@@ -1,0 +1,40 @@
+{
+  "version": "4.19.0",
+  "properties": {
+    "modelDataType": "PhysicalTable",
+    "dbTableName": "ORDERS"
+  },
+  "dimensions": [
+    {
+      "name": "门店",
+      "dbfield": "STORE_ID",
+      "dataType": "C",
+      "length": 32,
+      "isDimension": true,
+      "dimensionPath": "dim/stores.tbl"
+    },
+    {
+      "name": "月份",
+      "dbfield": "STAT_MONTH",
+      "dataType": "C",
+      "length": 32,
+      "isDimension": true
+    }
+  ],
+  "measures": [
+    {
+      "name": "收入",
+      "dbfield": "INCOME",
+      "dataType": "N",
+      "length": 18,
+      "decimal": 2
+    },
+    {
+      "name": "成本",
+      "dbfield": "COST",
+      "dataType": "N",
+      "length": "18",
+      "decimal": 2
+    }
+  ]
+}

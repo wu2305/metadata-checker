@@ -1,0 +1,28 @@
+{
+  "version": "4.19.3",
+  "sources": [
+    {
+      "id": "model1",
+      "modelType": "dwtable",
+      "path": "$DATA:/gone.tbl"
+    }
+  ],
+  "canvas": {
+    "id": "canvas",
+    "type": "canvas",
+    "components": [
+      {
+        "id": "kpi1",
+        "type": "kpi",
+        "dataDefinitions": {
+          "measure": [
+            {
+              "id": "compField1",
+              "exp": "SUM(model1.X)"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

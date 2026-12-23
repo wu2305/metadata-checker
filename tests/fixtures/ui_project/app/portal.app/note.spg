@@ -1,0 +1,11 @@
+{
+  "version": "4.19.7",
+  "theme": "default",
+  "params": [],
+  "sources": [],
+  "canvas": {
+    "id": "canvas",
+    "type": "canvas",
+    "components": []
+  }
+}

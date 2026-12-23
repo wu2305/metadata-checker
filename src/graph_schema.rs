@@ -237,19 +237,30 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
     },
     NodeTypeSchema {
         node_type: NodeType::Ui,
-        summary: "A report or dashboard source file (.rpt/.dash).",
+        summary: "A dashboard (.dash), a report (.rpt) or a portal (.tpg, .mpg).",
         id_prefixes: &["ui"],
         id_formats: &["ui:<project-relative path>"],
-        path_meaning: "The project-relative report or dashboard path. This row describes the pure parser contract; production scanner discovery is not enabled yet.",
-        meta_keys: &[],
+        path_meaning: "The project-relative file path. Every Ui node has a scanned file behind it.",
+        meta_keys: &[
+            req("kind", Str, "dashboard | report | portal."),
+            opt(
+                "device",
+                Str,
+                "Portals only: desktop (.tpg) or mobile (.mpg). A dashboard or report has no device of its own; it takes the device of the portals that list it (see OpensPage).",
+            ),
+        ],
         meta_open: false,
-        notes: "Parser contract only; no production graph edge is emitted by this stage.",
+        notes: "A dashboard or report is published when a portal lists it: an incoming OpensPage edge whose visibility is not hidden. A page that is only opened from another page is not published. Do not read the device or the published state from the file name.",
     },
     NodeTypeSchema {
         node_type: NodeType::Component,
-        summary: "A component inside a page (including the canvas root and dialogs).",
+        summary: "A component inside a page, dashboard or report (including the canvas root, dialogs and the sheets of a report).",
         id_prefixes: &["comp"],
-        id_formats: &["comp:<page path>|<component id>"],
+        id_formats: &[
+            "comp:<page path>|<component id>",
+            "comp:<dashboard path>|<parent id>.<component id> (panels and map layers, whose ids are only unique inside their parent)",
+            "comp:<dashboard path>|<component id>@<n> (the n-th component with an id that is already used on that dashboard or report)",
+        ],
         path_meaning: "The page path the component lives in.",
         meta_keys: &[
             opt("component_type", Str, "The component's type string."),
@@ -266,7 +277,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             opt(
                 "properties",
                 Object,
-                "Object with the extracted properties (exp, value, visibleCondition, disableCondition, submitField, ...).",
+                "Object with the extracted properties (exp, value, visibleCondition, disableCondition, submitField, ...). On dashboards and reports: title, name, value, tooltip, url, visible, visibleCondition, and the settings of a filter control (scope, autoFilter, impactSource, optionType, dateType).",
             ),
             opt("dataSet", Str, "Bound data set, on data-bound components."),
             opt(
@@ -292,7 +303,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             opt("data_context_source", Str, "Source of that data context."),
         ],
         meta_open: false,
-        notes: "Some components (for example the canvas root, or a dialog that is only the target of a showDialog action) have no meta.",
+        notes: "Some components (for example the canvas root, or a dialog that is only the target of a showDialog action) have no meta. A filter control's scope lists the component ids it is configured for; no edge is written for it. The controls that a filter expression actually refers to are DependsOn edges.",
     },
     NodeTypeSchema {
         node_type: NodeType::Model,
@@ -300,7 +311,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
         id_prefixes: &["model"],
         id_formats: &[
             "model:<name>",
-            "model:<page path>|<local name> (ownership-bound graphs only; see notes)",
+            "model:<page path>|<local name> (on .spg pages in ownership-bound graphs only, see notes; always on dashboards and reports)",
         ],
         path_meaning: "Depends on where the node came from: the .tbl file path for a scanned table; the .spg path for a dataflow embedded in a page; the path as declared by the referring file for a referenced table (for example $DATA:/dir/x.tbl or ../x.tbl, not resolved to a file); '<name>.tbl' for an output table or an unresolved model. A declared or placeholder path is not evidence that the file exists.",
         meta_keys: &[
@@ -318,7 +329,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             opt(
                 "dimensions",
                 Array,
-                "Array of field definitions (name, dbfield, dataType, isDimension, length).",
+                "Array of all field definitions, dimensions first and then measures (name, dbfield, dataType, isDimension, length).",
             ),
             opt(
                 "embeddedIn",
@@ -351,7 +362,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             ),
         ],
         meta_open: false,
-        notes: "In the .grafeo graph that --gql reads, model names are global: a page source called model1 on two pages collapses into one node model:model1, and a page source named like a table is the same node as the table. Ownership-bound graphs (redb with a project binding) instead give page-local models the id model:<page path>|<local name>; ownership scanning is not wired for Grafeo, so GQL does not see that form today.",
+        notes: "A physical table is model:<file name>. A source declared on a .spg page is a page-local model, model:<page path>|<local name>, in every graph scanned with a project binding, which includes every .grafeo scan. In a redb graph scanned without a binding, page source names are global instead: a source called model1 on two pages collapses into one node model:model1. On dashboards and reports a source bound to a table is not a node of its own: expressions point straight at the table and its fields, and the source id is kept on the UiToTable edge. Only a dataflow defined inside the dashboard or report is a page-local model.",
     },
     NodeTypeSchema {
         node_type: NodeType::Field,
@@ -360,7 +371,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
         id_formats: &[
             "field:<model>.<field>",
             "field:<model>.* (stands for all fields of the model; target of loadData-style writes)",
-            "field:<page path>|<model>.<field> (ownership-bound graphs only; see the Model notes)",
+            "field:<page path>|<model>.<field> (field of a page-local model; see the Model notes)",
             "param:<page path>|<param name>",
             "param:<page name>/<param name> (legacy link parameter; not emitted by the current scanner)",
             "user:<namespace>.<name> (the part after $; the namespace is usually user, but =$project.name gives user:project.name)",
@@ -376,7 +387,21 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             opt("name", Str, "Display name of a table field."),
             opt("dataType", Str, "Field data type."),
             opt("dbfield", Str, "Physical column name."),
-            opt("isDimension", Bool, "Whether the field is a dimension."),
+            opt(
+                "isDimension",
+                Bool,
+                "Whether the field is a dimension; false on a measure.",
+            ),
+            opt(
+                "param_id",
+                Str,
+                "On a dashboard or report parameter: the internal id (param1) expressions use for it.",
+            ),
+            opt(
+                "declared",
+                Bool,
+                "On a dashboard or report parameter: whether that page declares it. False means another page passes a parameter the target does not have.",
+            ),
             opt("length", Number, "Declared length; null on some dimensions copied from a page-embedded dataflow.").nullable(),
             opt("description", Str, "Field description."),
             opt("inputField", Str, "Dataflow: upstream input field."),
@@ -449,7 +474,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             opt("labels", Array, "Labels on the field, as authored."),
         ],
         meta_open: true,
-        notes: "For a table field, meta is a copy of the field's dimension definition in the .tbl, plus the source_* keys the scanner adds, so keys other than the ones listed can occur: the platform adds dimension properties over time. field:<model>.* stands for 'all fields of the model'. Most table fields have no meta.",
+        notes: "For a table field, meta is a copy of the field's dimension or measure definition in the .tbl, plus the source_* keys the scanner adds, so keys other than the ones listed can occur: the platform adds dimension properties over time. field:<model>.* stands for 'all fields of the model'. Most table fields have no meta.",
     },
     NodeTypeSchema {
         node_type: NodeType::Action,
@@ -482,7 +507,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
     },
     NodeTypeSchema {
         node_type: NodeType::Condition,
-        summary: "An expression with a semantic role: a component's exp / visibleCondition / disableCondition, an action's condition or conditionExp, or a model filter clause.",
+        summary: "An expression with a semantic role: a component's exp / visibleCondition / disableCondition, an action's condition or conditionExp, or a model filter clause. On dashboards and reports every expression is one: data items, report cells, filters, sorts, style rules, ${...} text macros and custom fields.",
         id_prefixes: &["cond"],
         id_formats: &[
             "cond:<page path>|<component id>#<property>#<n> (component expression; n is the occurrence index)",
@@ -490,25 +515,30 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             "cond:<page path>|<component id>#<action id>#condition (action condition)",
             "cond:<page path>|<source id>#filter#<n>#exp (model filter expression)",
             "cond:<page path>|<source id>#filter#<n>#clause (model filter clause)",
+            "cond:<report path>|<sheet id>#<cell address>#0 (formula of a report cell, for example main#C5#0)",
+            "cond:<dashboard or report path>|<component id>#<property path>#<n> (any other expression on a component, for example kpi1#measure#0, or main#C5.filters#1 on a cell)",
+            "cond:<dashboard or report path>|<component id>#<action id>.<property path>#<n> (expression inside an action)",
+            "cond:<dashboard or report path>|<source id>#customFields.<column>#0 (custom field defined on a source)",
+            "cond:<dashboard or report path>|$page#<property path>#<n> (expression that belongs to no component)",
         ],
         path_meaning: "The page path the condition lives in.",
         meta_keys: &[
             req(
                 "condition_type",
                 Str,
-                "What kind of expression this is (for example FieldExp, VisibleCondition, SourceFilterExp).",
+                "What kind of expression this is: FieldExp, VisibleCondition, SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro.",
             ),
             req(
                 "effect_type",
                 Str,
-                "What the expression controls (for example Compute, Show, Filter).",
+                "What the expression controls (for example Compute, Show, Filter, Sort, Style, Display).",
             ),
             req("subject_type", Str, "Type of the owner."),
             req("raw_expr", Str, "The expression as written."),
             req(
                 "normalized_expr",
                 Str,
-                "The expression after symbol normalisation.",
+                "The expression after symbol normalisation. On dashboards and reports: source ids replaced by table names and column names by field names.",
             ),
             req("json_path", Str, "Location inside the page JSON."),
             req("owner_type", Str, "Type of the owner."),
@@ -516,11 +546,41 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             req(
                 "referenced_symbols",
                 Array,
-                "Array of symbols (model:..., component:..., param:...) the expression references.",
+                "Array of symbols (model:..., component:..., param:...) the expression references. On dashboards and reports also cell:<address or range>, item:<data item id>, option:<column of the option list's table> and user:<property>.",
+            ),
+            opt(
+                "property",
+                Str,
+                "Dashboards and reports: the property path that holds the expression (measure, title.value, C5.filters, ...).",
+            ),
+            opt("item_id", Str, "Id of the data item (compField1, ...) the expression is on."),
+            opt(
+                "role",
+                Str,
+                "Role of the data item as authored: dimension, measure or dimensionOrMeasure.",
+            ),
+            opt("caption", Str, "Caption of the data item or custom field; may hold ${...} macros."),
+            opt(
+                "aggregation",
+                Str,
+                "Aggregation set next to the expression; absent when the expression aggregates itself or the field's default applies.",
+            ),
+            opt("unit", Str, "Unit shown after the value."),
+            opt(
+                "display_format",
+                Str,
+                "Number or date format: the format string when the page defines it, otherwise the platform's format name.",
+            ),
+            opt("cell", Str, "Address of the report cell the expression is on."),
+            opt("row_label", Str, "Nearest static text to the left of the cell."),
+            opt(
+                "column_label",
+                Str,
+                "Static header texts above the cell, top to bottom, joined with ' / '.",
             ),
         ],
         meta_open: false,
-        notes: "Model filter clauses are Condition nodes owned by the model (json_path starts with sources[...].filter); read raw_expr for the filter fields.",
+        notes: "Model filter clauses are Condition nodes owned by the model (json_path starts with sources[...].filter); read raw_expr for the filter fields. On dashboards and reports they are owned by the page, because the table is shared; owner_id is the source id, and the filter applies to every expression that uses that source. Whether an expression is a business metric is not recorded: that differs per customer. Cell addresses and occurrence numbers change when cells or items are inserted, so ids are stable within one graph, not across edits.",
     },
     NodeTypeSchema {
         node_type: NodeType::Script,
@@ -570,6 +630,9 @@ const SPG_READ: &str = "scanner/spg.rs::add_model_read_with_scope";
 const SPG_WRITE: &str = "scanner/spg.rs::add_model_write_with_scope";
 const TBL: &str = "scanner/tbl.rs::process_tbl_file_from_string";
 
+/// 看板、报表、门户写图的总入口。
+const UI: &str = "scanner/ui.rs::process_ui_document";
+
 /// 由组件产生的边共有的来源键。
 const ACTOR_KEYS_COMPONENT: &[MetaKeySchema] = &[
     opt("actor_kind", Str, "component."),
@@ -594,14 +657,28 @@ const NO_META: &[MetaKeySchema] = &[];
 const EDGE_TYPES: &[EdgeTypeSchema] = &[
     EdgeTypeSchema {
         edge_type: EdgeType::UiToTable,
-        summary: "An explicit report/dashboard reference to a model table.",
-        emitted: false,
-        endpoints: &[],
-        field_path: FieldPathUse::Sometimes,
-        field_path_meaning: "An explicit field or originalNode may be carried from the source JSON; the parser does not infer it.",
-        meta_keys: &[],
-        producers: &[],
-        absent_when: "The pure parser contract has not been connected to production scanner discovery or graph persistence yet.",
+        summary: "A dashboard or report has a data source: a table, or a dataflow defined inside the page.",
+        emitted: true,
+        endpoints: &[pair(NodeType::Ui, NodeType::Model)],
+        field_path: FieldPathUse::Always,
+        field_path_meaning: "The table path as written in the source; the source id for a dataflow defined inside the page.",
+        meta_keys: &[
+            req(
+                "source_id",
+                Str,
+                "Source id (model1, ...) that the page's raw expressions use.",
+            ),
+            opt(
+                "table_path",
+                Str,
+                "Project-relative path of the table; absent for a dataflow defined inside the page. Tables with the same file name share one Model node, and this path tells which of them the page uses.",
+            ),
+        ],
+        producers: &[producer(
+            UI,
+            "One edge per entry of sources whose table file was scanned, or that carries its own dataflow.",
+        )],
+        absent_when: "A source whose table file does not exist or cannot be read has no edge; the gap is a SCANNER_UNRESOLVED_REFERENCE occurrence in the IndexState record scanner_entry:<path>. The edge says that the source is declared, not that anything uses it: see Reads.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::Contains,
@@ -609,6 +686,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         emitted: true,
         endpoints: &[
             pair(NodeType::Page, NodeType::Component),
+            pair(NodeType::Ui, NodeType::Component),
             pair(NodeType::Component, NodeType::Component),
             pair(NodeType::Model, NodeType::Field),
         ],
@@ -630,7 +708,11 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             ),
             producer(
                 TBL,
-                "A .tbl: model -> each dimension field; the output table (dbTableName) also contains the same dimension fields.",
+                "A .tbl: model -> each dimension and measure field; the output table (dbTableName) also contains the same fields.",
+            ),
+            producer(
+                UI,
+                "Dashboard or report -> every component (report sheets included), and parent component -> nested component; a dataflow defined inside the page -> each of its fields.",
             ),
         ],
         absent_when: "Complete for what the scanner parsed.",
@@ -643,10 +725,13 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         field_path: FieldPathUse::Never,
         field_path_meaning: "Not set.",
         meta_keys: NO_META,
-        producers: &[producer(
-            SPG,
-            "Actions pass: every action of every component gets component -> action.",
-        )],
+        producers: &[
+            producer(
+                SPG,
+                "Actions pass: every action of every component gets component -> action.",
+            ),
+            producer(UI, "The same for actions on dashboards and reports."),
+        ],
         absent_when: "Complete for what the scanner parsed.",
     },
     EdgeTypeSchema {
@@ -710,8 +795,12 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 SPG,
                 "A bare symbol in a component's value that is not a model, component or parameter, inside an inherited data context: resolved against the context's data set.",
             ),
+            producer(
+                UI,
+                "Dashboards and reports: one edge per component and field, over all expressions of the component (filters, sorts and text included), and through custom fields to the fields they use. The expressions themselves are the Condition nodes that depend on the same field.",
+            ),
         ],
-        absent_when: "A component whose expressions reference no model or field has no Reads edge. A component bound through a data context may only show a Reads edge with a bare_symbol resolution.",
+        absent_when: "A component whose expressions reference no model or field has no Reads edge. A component bound through a data context may only show a Reads edge with a bare_symbol resolution. On dashboards and reports the fields used by a source filter are not on the components: they are on the filter's Condition node.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::Writes,
@@ -801,13 +890,18 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         endpoints: &[
             pair(NodeType::Action, NodeType::Field),
             pair(NodeType::Action, NodeType::Model),
+            pair(NodeType::Action, NodeType::Component),
         ],
         field_path: FieldPathUse::Always,
-        field_path_meaning: "<model>.<field> that is read; just <model> when the expression names the model without a field (a bare ${model1}), which goes with a Model target.",
+        field_path_meaning: "<model>.<field> that is read; just <model> when the expression names the model without a field (a bare ${model1}), which goes with a Model target; the component id for a Component target.",
         meta_keys: &[
             opt("actor_kind", Str, "action."),
             opt("actor_id", Str, "Action id."),
-            opt("operation", Str, "Reads."),
+            opt(
+                "operation",
+                Str,
+                "Reads; ActionReads on a Component target.",
+            ),
             opt("trigger", Str, "Event that fires the action."),
             opt("reason", Str, "Why the edge exists."),
             opt("source_expr", Str, "Expression text."),
@@ -827,6 +921,10 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 SPG,
                 "A setParamValue action's params: expressions in parameter values.",
             ),
+            producer(
+                UI,
+                "Any expression inside an action on a dashboard or report; and exportData, which reads the component or sheet it exports.",
+            ),
         ],
         absent_when: "Only expressions that reference a model or field produce it.",
     },
@@ -834,7 +932,10 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         edge_type: EdgeType::ActionNavigates,
         summary: "A link action opens another page.",
         emitted: true,
-        endpoints: &[pair(NodeType::Action, NodeType::Page)],
+        endpoints: &[
+            pair(NodeType::Action, NodeType::Page),
+            pair(NodeType::Action, NodeType::Ui),
+        ],
         field_path: FieldPathUse::Always,
         field_path_meaning: "Project-relative path of the target page.",
         meta_keys: &[
@@ -845,21 +946,34 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             opt("reason", Str, "Why the edge exists."),
             opt("target_model", Str, "Target page name."),
         ],
-        producers: &[producer(
-            SPG,
-            "A link action with targetType app whose path is an index into referenceResources that resolves to a .spg page path: the target Page node is upserted, then Action -> Page.",
-        )],
-        absent_when: "A link whose target cannot be resolved to a page path (index out of range, an absolute path, a URI, an unknown $-prefix, a target that is not .spg) produces no edge and no Page node; the gap is recorded as a SCANNER_UNRESOLVED_REFERENCE occurrence in the IndexState record scanner_entry:<page path> (a link with no path at all is recorded too, as a missing index). A link whose path resolves but whose file is not among the scanned files is treated the same way: no edge, no Page node, no param node under the missing target, and the occurrence's detail names the resolved path. Absence is not proof there is no navigation. The query-time diagnostic UNRESOLVED_PAGE_NAVIGATION only fires for a target node that is missing from the graph, which this scanner never leaves, so it does not cover any of these cases; use the scanner_entry record.",
+        producers: &[
+            producer(
+                SPG,
+                "A link action with targetType app whose path is an index into referenceResources that resolves to a .spg page path: the target Page node is upserted, then Action -> Page.",
+            ),
+            producer(
+                UI,
+                "A link action on a dashboard or report whose path resolves to a scanned page, dashboard, report or portal.",
+            ),
+        ],
+        absent_when: "A link from a .spg page to a dashboard or report produces no edge yet; it is recorded like the cases below. A link whose target cannot be resolved to a page path (index out of range, an absolute path, a URI, an unknown $-prefix, a target that is not .spg) produces no edge and no Page node; the gap is recorded as a SCANNER_UNRESOLVED_REFERENCE occurrence in the IndexState record scanner_entry:<page path> (a link with no path at all is recorded too, as a missing index). A link whose path resolves but whose file is not among the scanned files is treated the same way: no edge, no Page node, no param node under the missing target, and the occurrence's detail names the resolved path. Absence is not proof there is no navigation. The query-time diagnostic UNRESOLVED_PAGE_NAVIGATION only fires for a target node that is missing from the graph, which this scanner never leaves, so it does not cover any of these cases; use the scanner_entry record.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::PassesParam,
         summary: "A link action passes a value into a parameter of the target page.",
         emitted: true,
-        endpoints: &[pair(NodeType::Action, NodeType::Field)],
+        endpoints: &[
+            pair(NodeType::Action, NodeType::Field),
+            pair(NodeType::Component, NodeType::Field),
+        ],
         field_path: FieldPathUse::Always,
         field_path_meaning: "The value expression being passed (for example =model1.fieldA), not a model.field path.",
         meta_keys: &[
-            opt("actor_kind", Str, "action."),
+            opt(
+                "actor_kind",
+                Str,
+                "action | component (an embedding component).",
+            ),
             opt("actor_id", Str, "Action id."),
             opt("operation", Str, "PassesParam."),
             opt("trigger", Str, "Event that fires the action."),
@@ -867,10 +981,16 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             opt("target_field", Str, "Parameter name."),
             opt("source_expr", Str, "Value expression."),
         ],
-        producers: &[producer(
-            SPG,
-            "A link(app) action with a resolved target page: one Action -> param:<page path>|<param> edge per data entry. The endpoint shares identity with reads and assignments of that parameter on the target page.",
-        )],
+        producers: &[
+            producer(
+                SPG,
+                "A link(app) action with a resolved target page: one Action -> param:<page path>|<param> edge per data entry. The endpoint shares identity with reads and assignments of that parameter on the target page.",
+            ),
+            producer(
+                UI,
+                "The same for a link action on a dashboard or report, and for the query string of an iframe that embeds a scanned page.",
+            ),
+        ],
         absent_when: "Only link actions that carry parameters and whose target resolves produce it.",
     },
     EdgeTypeSchema {
@@ -889,10 +1009,16 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             opt("target_field", Str, "Parameter name."),
             opt("source_expr", Str, "Value expression."),
         ],
-        producers: &[producer(
-            SPG,
-            "A setParamValue action: one Action -> param:<page path>|<param> edge per entry of the action's params.",
-        )],
+        producers: &[
+            producer(
+                SPG,
+                "A setParamValue action: one Action -> param:<page path>|<param> edge per entry of the action's params.",
+            ),
+            producer(
+                UI,
+                "The same on dashboards and reports, for parameters the page declares.",
+            ),
+        ],
         absent_when: "Only setParamValue actions produce it.",
     },
     EdgeTypeSchema {
@@ -932,6 +1058,10 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 "closeDialog: points at the component the action sits on (the dialog being closed).",
             ),
             producer(SPG, "switchPanel: the action's panel book."),
+            producer(
+                UI,
+                "Dashboards and reports: switchPanel (the panel book), setComponentProperty (the component) and filter (each component in its scope).",
+            ),
         ],
         absent_when: "Only UI-control action types produce it. A showComponent / hideComponent whose target id is not a component of the page produces no edge (the scanner does not create the target, and the store drops an edge to a missing node), and nothing in the graph marks the gap.",
     },
@@ -1001,14 +1131,23 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         edge_type: EdgeType::EmbedsPage,
         summary: "A component embeds another page (composition, not a user navigation).",
         emitted: true,
-        endpoints: &[pair(NodeType::Component, NodeType::Page)],
+        endpoints: &[
+            pair(NodeType::Component, NodeType::Page),
+            pair(NodeType::Component, NodeType::Ui),
+        ],
         field_path: FieldPathUse::Always,
         field_path_meaning: "Project-relative path of the embedded page.",
         meta_keys: NO_META,
-        producers: &[producer(
-            SPG,
-            "An embedsuperpage component whose resPath is an index into referenceResources that resolves to a .spg page path: the target Page node is upserted, then Component -> Page.",
-        )],
+        producers: &[
+            producer(
+                SPG,
+                "An embedsuperpage component whose resPath is an index into referenceResources that resolves to a .spg page path: the target Page node is upserted, then Component -> Page.",
+            ),
+            producer(
+                UI,
+                "An iframe on a dashboard or report whose url is the path of a scanned page, dashboard or report.",
+            ),
+        ],
         absent_when: "An embed whose target cannot be resolved (or has no resPath) produces no edge; the gap is recorded as a SCANNER_UNRESOLVED_REFERENCE occurrence in the IndexState record scanner_entry:<page path>. One whose path resolves but whose file is not among the scanned files is treated the same way: no edge and no Page node, and the occurrence's detail names the resolved path.",
     },
     EdgeTypeSchema {
@@ -1020,11 +1159,13 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             pair(NodeType::Component, NodeType::Field),
             pair(NodeType::Condition, NodeType::Action),
             pair(NodeType::Condition, NodeType::Component),
+            pair(NodeType::Condition, NodeType::Condition),
             pair(NodeType::Condition, NodeType::Field),
             pair(NodeType::Condition, NodeType::Model),
+            pair(NodeType::Condition, NodeType::Ui),
         ],
         field_path: FieldPathUse::Always,
-        field_path_meaning: "For operation = DependsOn: the referenced symbol (for example comp:input2.value, param:param1, $user.id). For operation = Conditions: the json_path of the condition.",
+        field_path_meaning: "For operation = DependsOn: the referenced symbol (for example comp:input2.value, param:param1, $user.id; model:model1.INCOME on a dashboard expression, as written there). For operation = Conditions: the json_path of the condition.",
         meta_keys: &[
             opt("actor_kind", Str, "component | condition."),
             opt("actor_id", Str, "Component id or condition id."),
@@ -1086,6 +1227,14 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 SPG,
                 "A model source filter: Condition -> the model's implicit field totalRowCount__, operation DependsOn.",
             ),
+            producer(
+                UI,
+                "Every expression on a dashboard or report: Condition -> its owner (component, action, or the page for source filters and custom fields), operation Conditions; and Condition -> every field, model, component, parameter and user property it names, operation DependsOn. Condition -> Condition is a report cell that uses another cell, or an expression that uses a custom field or a data item of the same component.",
+            ),
+            producer(
+                UI,
+                "One Component -> Component, Component -> parameter or user property edge per pair, over all expressions of the component.",
+            ),
         ],
         absent_when: "Only symbols the expression parser recognises (component, param, user, system, model field) produce edges; other text is not tracked.",
     },
@@ -1105,6 +1254,10 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             producer(
                 SPG,
                 "A dataflow embedded in a page: each node's moduleTablePath. A dwtable page source: local model -> the physical table it is bound to.",
+            ),
+            producer(
+                UI,
+                "A dataflow defined inside a dashboard or report: each node's moduleTablePath whose table file was scanned.",
             ),
         ],
         absent_when: "Model-level only; field-level lineage is not stored (see FieldAlias and the --explain verb).",
@@ -1159,14 +1312,46 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
     },
     EdgeTypeSchema {
         edge_type: EdgeType::OpensPage,
-        summary: "Declared in the enum, never written by the scanner. Page navigation is stored as ActionNavigates.",
-        emitted: false,
-        endpoints: &[],
-        field_path: FieldPathUse::Never,
-        field_path_meaning: "Not applicable.",
-        meta_keys: NO_META,
-        producers: &[],
-        absent_when: "Always absent; do not query it.",
+        summary: "A portal lists a page in its menu. This is what publishes a page, and the portal's type decides the device. Navigation from inside a page is ActionNavigates.",
+        emitted: true,
+        endpoints: &[
+            pair(NodeType::Ui, NodeType::Ui),
+            pair(NodeType::Ui, NodeType::Page),
+        ],
+        field_path: FieldPathUse::Always,
+        field_path_meaning: "Project-relative path of the listed page.",
+        meta_keys: &[
+            req(
+                "device",
+                Str,
+                "desktop when the portal is a .tpg, mobile when it is a .mpg. The page's own file name says nothing about the device.",
+            ),
+            req(
+                "menu_path",
+                Array,
+                "Menu captions from the top of the portal down to the page.",
+            ),
+            req(
+                "visibility",
+                Str,
+                "visible, hidden (the entry or a menu above it is switched off) or conditional.",
+            ),
+            opt(
+                "visible_conditions",
+                Array,
+                "When conditional: the expressions that must all hold, outermost menu first.",
+            ),
+            opt(
+                "via_folder",
+                Str,
+                "Folder path, when the portal mounts a whole folder rather than this page.",
+            ),
+        ],
+        producers: &[producer(
+            UI,
+            "Every resPath in the portal's resourceRoot tree that is a scanned page; a folder gives one edge per scanned page in it. A page listed twice has two edges.",
+        )],
+        absent_when: "A menu entry whose file was not scanned, or is not a page (.html, .fapp, ...), has no edge; it is a SCANNER_UNRESOLVED_REFERENCE occurrence in scanner_entry:<portal path>. In a mounted folder, only scanned page types are listed.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::SetsParam,
@@ -1258,6 +1443,14 @@ const INTERPRETATION_RULES: &[InterpretationRule] = &[
         rule: "Filters configured on a model are Condition nodes owned by that model (DependsOn edge with meta.operation = Conditions, json_path starting with sources[...].filter). Read their raw_expr for the filter fields and values.",
     },
     InterpretationRule {
+        id: "portals-publish-and-decide-the-device",
+        rule: "Only a portal publishes a page: look for an incoming OpensPage edge with meta.visibility other than hidden. meta.device on that edge says desktop or mobile; a page listed by both kinds of portal is on both. File names and suffixes such as _H5 say nothing about either.",
+    },
+    InterpretationRule {
+        id: "expressions-are-not-metrics",
+        rule: "A dashboard or report expression is a fact about that page: what it computes, from which fields, under which filters. The graph does not say which expressions are business metrics or whether two expressions mean the same metric. For the full calculation, combine the expression's own Condition node, the ComponentFilter and HavingFilter conditions next to it, the SourceFilterExp conditions of its source, and the filter controls that reach it.",
+    },
+    InterpretationRule {
         id: "scripts-are-listed-not-read",
         rule: "Script nodes and their ExecutesScript / LinksScript edges say that a script exists and who points at it. Nothing in the scan says what a script reads, writes or changes: a script without further edges is not known to be harmless, and a page whose script action is bound may still have its components changed at run time.",
     },
@@ -1283,6 +1476,18 @@ const EXAMPLES: &[QueryExample] = &[
     QueryExample {
         title: "Which tables does each dataflow read from",
         gql: "MATCH (m:Node)-[r:DataflowInput]->(t:Node) RETURN m.id, t.id, r.field_path",
+    },
+    QueryExample {
+        title: "Which dashboards and reports use a table (replace the id)",
+        gql: "MATCH (u:Node)-[r:UiToTable]->(m:Node) WHERE m.id = 'model:orders' RETURN u.id, r.field_path",
+    },
+    QueryExample {
+        title: "Which expressions use a field, and where (replace the id)",
+        gql: "MATCH (c:Node)-[:DependsOn]->(f:Node) WHERE c.node_type = 'Condition' AND f.id = 'field:orders.amount' RETURN c.id, c.meta",
+    },
+    QueryExample {
+        title: "Which pages do portals publish, and on which device",
+        gql: "MATCH (p:Node)-[r:OpensPage]->(t:Node) RETURN p.id, t.id, r.meta",
     },
     QueryExample {
         title: "Which filters are configured on models",

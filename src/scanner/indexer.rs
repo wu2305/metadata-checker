@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use twox_hash::XxHash64;
 
-use super::{PageCatalog, process_spg_file_in_catalog, process_tbl_file_from_string};
+use super::{
+    PageCatalog, process_spg_file_in_catalog, process_tbl_file_from_string, process_ui_document,
+};
 use crate::graph::{EdgeType, FileState, GraphDB, Node, NodeType};
 use crate::graph_store::{
     GraphReadStore, GraphStoreError, GraphStoreResult, GraphWriteStore, IndexCommit, IndexReport,
@@ -18,6 +20,7 @@ use crate::ownership::{
 use crate::parsed_content::ParsedContent;
 use crate::source_id::{ProjectRef, SourceId};
 use crate::storage_provider::{DocumentProvider, LocalStorageProvider};
+use crate::ui_sources::{UiDocument, UiKind, UiProject};
 use serde_json::Value;
 
 /// 发现的文件数量（阶段内部使用，不暴露字段级细节）
@@ -45,7 +48,12 @@ pub struct IndexPlan {
 /// - 3：路径解析正确但目标文件不存在的页面引用也不建边、不造 Page 节点，改记
 ///   `SCANNER_UNRESOLVED_REFERENCE`；升级后的第一次扫描顺带清掉旧版本留下的无文件 Page。
 /// - 4：link 传参使用目标页的完整路径作为参数作用域；清理旧的页面名参数占位。
-const SCANNER_SEMANTICS_VERSION: u32 = 5;
+/// - 5：只被自身过滤引用的 dwtable 来源也有模型节点，过滤条件不再丢归属边。
+/// - 6：表与内嵌数据流的度量（`measures`）也是字段；看板、报表、门户入图。
+const SCANNER_SEMANTICS_VERSION: u32 = 6;
+
+/// 纳入扫描的文件扩展名（区分大小写）。
+const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
 
 /// 文件内容指纹：`s<扫描语义版本>-<内容 xxhash>`，见 [`SCANNER_SEMANTICS_VERSION`]。
 fn content_fingerprint(content_bytes: &[u8]) -> String {
@@ -77,6 +85,8 @@ pub struct ParsedGraphUpdate {
 pub enum ParsedGraphContent {
     Spg(Value),
     Tbl(String),
+    /// 看板、报表或门户。名称在解析时就要对照被引用的表与页面，所以保存的是解析结果。
+    Ui(Box<UiDocument>),
 }
 
 /// 将单文件解析结果转换为可撤销的来源账本。
@@ -105,6 +115,9 @@ fn ledger_from_parsed_content(
         }
         ParsedGraphContent::Tbl(text) => {
             process_tbl_file_from_string(&mut temporary, logical_path, text)?;
+        }
+        ParsedGraphContent::Ui(document) => {
+            process_ui_document(&mut temporary, document)?;
         }
     }
     let mut ledger = FileContributionLedger::new(logical_path, "");
@@ -457,6 +470,9 @@ fn per_file_scan_diagnostic_entry(
             counts
         }
         ParsedGraphContent::Tbl(_) => crate::scanner::spg::ScanDiagnostics::default(),
+        ParsedGraphContent::Ui(document) => {
+            crate::scanner::spg::ScanDiagnostics::for_ui_document(document)
+        }
     };
     let bytes =
         serde_json::to_vec(&FileScanDiagnostics::from_scan(&counts)).with_context(|| {
@@ -631,6 +647,53 @@ fn extend_dirty_with_page_referrers(
     plan.dirty.extend(extra);
 }
 
+/// 本轮有任何文件变化时，把**未改动**的看板、报表、门户全部补进待解析列表。
+///
+/// 它们的图内容取决于被引用的文件：表的列名对应关系、目标页面在不在、文件夹里有哪些页面。
+/// 被引用文件重写时，指向它的边也会随旧节点一起删掉。逐个反查引用者要另存一份依赖清单，
+/// 而这类文件数量少、解析快，整批重做更简单，也不会漏。
+fn extend_dirty_with_ui_documents(plan: &mut IndexPlan, files: &[PathBuf], project_dir: &Path) {
+    if plan.dirty.is_empty() && plan.deleted.is_empty() {
+        return;
+    }
+    let already_dirty: HashSet<&str> = plan.dirty.iter().map(|(rel, _, _)| rel.as_str()).collect();
+    let extra: Vec<DirtyFile> = files
+        .iter()
+        .map(|path| (logical_path_of(path, project_dir), path))
+        .filter(|(rel, _)| {
+            UiKind::from_path(rel).is_some() && !already_dirty.contains(rel.as_str())
+        })
+        .map(|(rel, path)| (rel, path.clone(), None))
+        .collect();
+    plan.dirty.extend(extra);
+}
+
+/// 解析看板、报表、门户时对照的项目：本次发现的全部文件，以及读取它们的方式。
+fn ui_project<'a>(
+    dirty_files: &[DirtyFile],
+    project_dir: &'a Path,
+    provider: &'a dyn DocumentProvider,
+) -> Result<Option<UiProject<'a>>> {
+    if !dirty_files
+        .iter()
+        .any(|(rel, _, _)| UiKind::from_path(rel).is_some())
+    {
+        return Ok(None);
+    }
+    let files = ProjectIndexer::discover_files(project_dir)?;
+    let root = project_dir
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve {}", project_dir.display()))?;
+    let root_name = root
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string());
+    Ok(Some(UiProject::new(
+        files.iter().map(|path| logical_path_of(path, project_dir)),
+        root_name,
+        move |path| Ok(provider.read_bytes(&project_dir.join(path))?),
+    )))
+}
+
 /// 节点上是否还挂着任何边（传出/传入都算）。
 fn node_has_edges(store: &dyn IndexScanStore, node_id: &str) -> Result<bool> {
     let neighbors = store
@@ -717,7 +780,9 @@ fn outgoing_link_param_targets(
     removed: &[String],
 ) -> Result<Vec<String>> {
     let mut params = std::collections::BTreeSet::new();
-    for id in removed.iter().filter(|id| id.starts_with("action:")) {
+    // 内嵌页面的组件（看板里的 iframe）同样传参
+    let passes_params = |id: &&String| id.starts_with("action:") || id.starts_with("comp:");
+    for id in removed.iter().filter(passes_params) {
         if let Some(neighbors) = store.get_node_edges(id)? {
             for view in neighbors.outgoing {
                 if view.edge.edge_type == EdgeType::PassesParam {
@@ -1113,7 +1178,7 @@ impl ScanBackend {
 pub struct ProjectIndexer;
 
 impl ProjectIndexer {
-    /// 阶段 1：递归发现项目目录下所有 .spg 和 .tbl 文件
+    /// 阶段 1：递归发现项目目录下全部纳入扫描的文件（[`SCANNED_EXTENSIONS`]）
     ///
     /// 仅做本地路径发现，不读取文件内容。
     pub fn discover_files(project_dir: &Path) -> Result<Vec<PathBuf>> {
@@ -1135,8 +1200,7 @@ impl ProjectIndexer {
                 Self::collect_files(base, &path, files)?;
             } else if path
                 .extension()
-                .map(|e| e == "spg" || e == "tbl")
-                .unwrap_or(false)
+                .is_some_and(|found| SCANNED_EXTENSIONS.iter().any(|known| found == *known))
             {
                 files.push(path);
             }
@@ -1219,6 +1283,7 @@ impl ProjectIndexer {
     ) -> Result<(Vec<ParsedGraphUpdate>, Vec<ParseFailure>)> {
         let mut updates = Vec::with_capacity(dirty_files.len());
         let mut failures: Vec<ParseFailure> = Vec::new();
+        let ui_project = ui_project(dirty_files, project_dir, provider)?;
 
         for (rel, path, staged_bytes) in dirty_files {
             let content_bytes = if let Some(bytes) = staged_bytes {
@@ -1280,6 +1345,20 @@ impl ProjectIndexer {
                     continue;
                 }
                 ParsedGraphContent::Tbl(text)
+            } else if let Some(project) = &ui_project
+                && UiKind::from_path(rel).is_some()
+            {
+                // 与 TBL 同样处理：读不出来的文件保留旧图、保持脏，并记诊断
+                match crate::ui_sources::parse(project, rel, &content_bytes) {
+                    Ok(document) => ParsedGraphContent::Ui(Box::new(document)),
+                    Err(err) => {
+                        failures.push(ParseFailure {
+                            logical_path: rel.clone(),
+                            reason: format!("{err:#}"),
+                        });
+                        continue;
+                    }
+                }
             } else {
                 continue;
             };
@@ -1405,6 +1484,7 @@ impl ProjectIndexer {
                 ParsedGraphContent::Tbl(content) => {
                     process_tbl_file_from_string(graph, &update.logical_path, content)?
                 }
+                ParsedGraphContent::Ui(document) => process_ui_document(graph, document)?,
             };
             touched_nodes.insert(update.logical_path.clone(), node_ids);
         }
@@ -1447,6 +1527,7 @@ impl ProjectIndexer {
                 ParsedGraphContent::Tbl(content) => {
                     process_tbl_file_from_string(&mut sink, &update.logical_path, content)
                 }
+                ParsedGraphContent::Ui(document) => process_ui_document(&mut sink, document),
             };
             let Err(error) = result else { continue };
             match error
@@ -1662,6 +1743,7 @@ impl ProjectIndexer {
             project_dir,
             &discovered,
         );
+        extend_dirty_with_ui_documents(&mut plan, &files, project_dir);
         // 旧语义版本留下的无文件 Page 占位：升级后的第一次扫描一并清掉。
         // ownership 路径由账本整体重建，不会留占位。
         let legacy_ghost_stubs = if ownership_enabled {
@@ -1995,6 +2077,7 @@ impl ProjectIndexer {
             project_dir,
             &discovered,
         );
+        extend_dirty_with_ui_documents(&mut plan, &files, project_dir);
         // 与 scan 同一套：旧语义版本留下的无文件占位随升级后的第一轮清掉。
         let legacy_ghost_stubs = if ownership_enabled {
             Vec::new()

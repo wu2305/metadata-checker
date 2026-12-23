@@ -1,8 +1,13 @@
 # Dashboard（`.dash`）/ Report（`.rpt`）格式支持设计
 
-> 状态：**draft，未排期**。对应 [milestones/INDEX.md](../milestones/INDEX.md) 的「待排期 | Dashboard / Report 格式支持」一行。
+> 状态：**已被替代**（见下）。原状态 draft。对应 [milestones/INDEX.md](../milestones/INDEX.md) 的「待排期 | Dashboard / Report 格式支持」一行。
 > 原始记录日期：2026-07-05（brainstorming 阶段产出，从未开始实现）。
 > 归档日期：2026-09-08。
+>
+> **2026-12-23：已由另一套设计交付，本文只作历史记录。** 看板、报表与门户（`.tpg` / `.mpg`）
+> 现在随项目扫描进入图谱，节点类型统一为 `Ui`（`meta.kind` 区分），页面里的每条表达式都是
+> `Condition` 节点，工作表是组件，报表单元格以地址标在表达式上。现行契约见
+> [graph-schema.md](../reference/graph-schema.md)，实现见 `src/ui_sources/` 与 `src/scanner/ui.rs`。
 
 ## 本文来历与修订说明
 
