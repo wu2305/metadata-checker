@@ -45,7 +45,7 @@ pub struct IndexPlan {
 /// - 3：路径解析正确但目标文件不存在的页面引用也不建边、不造 Page 节点，改记
 ///   `SCANNER_UNRESOLVED_REFERENCE`；升级后的第一次扫描顺带清掉旧版本留下的无文件 Page。
 /// - 4：link 传参使用目标页的完整路径作为参数作用域；清理旧的页面名参数占位。
-const SCANNER_SEMANTICS_VERSION: u32 = 4;
+const SCANNER_SEMANTICS_VERSION: u32 = 5;
 
 /// 文件内容指纹：`s<扫描语义版本>-<内容 xxhash>`，见 [`SCANNER_SEMANTICS_VERSION`]。
 fn content_fingerprint(content_bytes: &[u8]) -> String {
