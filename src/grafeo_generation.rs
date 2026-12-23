@@ -139,7 +139,7 @@ impl ActivePointer {
                 ));
             }
         }
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = containing_dir(&self.path);
         let candidate = parent.join(&pointer.candidate_file);
         if !candidate.is_file()
             || candidate.extension().and_then(|ext| ext.to_str()) != Some("grafeo")
@@ -172,7 +172,7 @@ impl ActivePointer {
         fault: Option<PointerWriteFault>,
     ) -> Result<(), GenerationError> {
         validate_pointer(next)?;
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = containing_dir(&self.path);
         fs::create_dir_all(parent)?;
         let file_name = self
             .path
@@ -234,6 +234,14 @@ fn validate_pointer(pointer: &ActiveGeneration) -> Result<(), GenerationError> {
     Ok(())
 }
 
+/// 文件所在目录。只有文件名的相对路径（如 `graph.grafeo`）的 `parent()` 是空串而不是
+/// `None`，空串能拼路径却打不开目录，所以同样归到当前目录。
+fn containing_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 fn sync_parent(parent: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -290,7 +298,8 @@ pub fn stable_digest<T: Serialize>(value: &T) -> Result<String, GenerationError>
 }
 
 #[cfg(feature = "grafeo-store")]
-fn manifest_path(candidate: &Path) -> PathBuf {
+/// 候选图库旁边的 manifest 文件。
+pub(crate) fn manifest_path(candidate: &Path) -> PathBuf {
     candidate.with_extension("manifest.json")
 }
 
@@ -299,7 +308,7 @@ fn write_manifest_atomic(
     path: &Path,
     manifest: &GrafeoCommitManifest,
 ) -> Result<(), GenerationError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = containing_dir(path);
     fs::create_dir_all(parent)?;
     let bytes = serde_json::to_vec_pretty(manifest).map_err(|err| {
         GenerationError::InvalidPointer(format!(
@@ -490,7 +499,7 @@ where
             "GRAPH_COMMIT_REFRESH_REQUIRED: unsafe Grafeo candidate path".to_string(),
         ));
     }
-    let parent = pointer.path().parent().unwrap_or_else(|| Path::new("."));
+    let parent = containing_dir(pointer.path());
     let candidate = parent.join(relative);
     if candidate.exists() {
         return Err(GenerationError::InvalidPointer(

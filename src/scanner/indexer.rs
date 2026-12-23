@@ -876,8 +876,51 @@ enum ScanBackend {
     GrafeoCandidate {
         store: crate::graph_grafeo::GrafeoGraphStore,
         pointer: crate::grafeo_generation::ActivePointer,
-        candidate_file: String,
+        // 必须排在 `store` 之后：字段按声明顺序析构，先关库、再决定是否删文件。
+        candidate: CandidateFile,
     },
+}
+
+/// 本轮扫描独占的候选图库文件；没有成为生效的一代就随扫描结束删除。
+///
+/// 每轮扫描都先整份复制当前图库，无改动或中途失败的扫描若不清理，每跑一次就留下
+/// 一份完整副本。
+#[cfg(feature = "grafeo-store")]
+struct CandidateFile {
+    path: PathBuf,
+    name: String,
+    keep: bool,
+}
+
+#[cfg(feature = "grafeo-store")]
+impl CandidateFile {
+    /// 切换生效指针。报错时指针可能已经指向本候选（改名成功、目录同步失败），
+    /// 只有读回确认没有指向它才允许删除。
+    fn activate(
+        &mut self,
+        pointer: &crate::grafeo_generation::ActivePointer,
+        next: &crate::grafeo_generation::ActiveGeneration,
+    ) -> Result<(), crate::grafeo_generation::GenerationError> {
+        self.keep = true;
+        let result = pointer.activate(next);
+        if result.is_err() {
+            if let Ok(current) = pointer.read() {
+                self.keep = current.is_some_and(|active| active.candidate_file == self.name);
+            }
+        }
+        result
+    }
+}
+
+#[cfg(feature = "grafeo-store")]
+impl Drop for CandidateFile {
+    fn drop(&mut self) {
+        if !self.keep {
+            // 析构里无法上抛错误；删不掉只会多留一份没有指针引用的文件，不影响读取。
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(crate::grafeo_generation::manifest_path(&self.path));
+        }
+    }
 }
 
 impl ScanBackend {
@@ -891,7 +934,9 @@ impl ScanBackend {
         let source = pointer
             .resolve_candidate()
             .map_err(|err| anyhow!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {err}"))?
-            .or_else(|| db_path.is_dir().then(|| db_path.to_path_buf()));
+            // 指针机制之前建的库没有 `.active`，`db_path` 自己就是图库：必须拿它当来源，
+            // 否则已绑定的旧库被整库重扫，未绑定的普通库则绕过归属校验被悄悄顶替。
+            .or_else(|| db_path.exists().then(|| db_path.to_path_buf()));
         let name = db_path
             .file_name()
             .and_then(|name| name.to_str())
@@ -908,6 +953,11 @@ impl ScanBackend {
                 "GRAPH_COMMIT_UNAVAILABLE: Grafeo candidate path already exists"
             ));
         }
+        let candidate = CandidateFile {
+            path: candidate_path.clone(),
+            name: candidate_file,
+            keep: false,
+        };
         if let Some(source) = source {
             copy_grafeo_database(&source, &candidate_path)?;
         }
@@ -930,7 +980,7 @@ impl ScanBackend {
         Ok(Self::GrafeoCandidate {
             store,
             pointer,
-            candidate_file,
+            candidate,
         })
     }
 
@@ -998,13 +1048,11 @@ impl ScanBackend {
             Self::GrafeoCandidate {
                 store,
                 pointer,
-                candidate_file,
+                candidate,
             } => {
-                if commit.checkpoint.is_none() {
-                    return Err(anyhow!(
-                        "GRAPH_COMMIT_UNAVAILABLE: Grafeo candidate checkpoint is missing"
-                    ));
-                }
+                // `commit.checkpoint` 是远端 diff-refresh 的同步水位。本地扫描没有远端
+                // 水位，`None` 就是如实的提交内容：manifest 对它同样取摘要，不作为拒绝
+                // 激活的理由，也不得为了过闸在这里伪造一个水位。
                 let db_path = store.database_path().ok_or_else(|| {
                     anyhow!("GRAPH_COMMIT_UNAVAILABLE: candidate database path is not available")
                 })?;
@@ -1043,10 +1091,10 @@ impl ScanBackend {
                 let next = crate::grafeo_generation::ActiveGeneration::new(
                     manifest.generation,
                     manifest.commit_seq,
-                    candidate_file.clone(),
+                    candidate.name.clone(),
                     manifest_digest,
                 );
-                pointer.activate(&next).map_err(|err| {
+                candidate.activate(pointer, &next).map_err(|err| {
                     anyhow!(
                         "activate candidate={} pointer={}: {err}",
                         db_path.display(),
