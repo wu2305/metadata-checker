@@ -141,8 +141,7 @@ fn a_mistyped_path_is_an_error_and_creates_nothing() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// 写者没有正常关闭时，已提交的内容可能还只在 WAL 里。引擎的只读打开会忽略 WAL
-/// 且不报错，所以这种库必须先回放。
+/// 写者没有正常关闭时，已提交的内容可能还只在 WAL 里，只读打开也必须看得到。
 #[test]
 fn committed_content_left_in_the_write_ahead_log_is_not_lost() {
     let dir = temp_dir("wal");

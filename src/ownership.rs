@@ -4,12 +4,12 @@
 //! Node/Edge 的展示 metadata。图的派生与持久化由 scanner/indexer 和 store
 //! 在后续 M59-2 包中消费。
 
-use crate::graph::{Edge, Node};
-use crate::graph_store::{GraphStore, edge_dedup_key};
+use crate::graph::{Edge, EdgeSet, Node};
+use crate::graph_store::GraphStore;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 /// 项目绑定准备格式版本，不代表来源账本已实现。
 ///
@@ -230,13 +230,14 @@ pub fn rebuild_graph_from_ledgers(
     ledgers: &BTreeMap<String, FileContributionLedger>,
 ) -> Result<Vec<OwnershipConflict>> {
     let nodes = desired_nodes(ledgers);
-    let edges = desired_edges(ledgers);
+    let mut edges = desired_edges(ledgers);
     if !graph.replace_graph(&nodes, &edges)? {
         let current_ids: Vec<String> = graph.iter_nodes()?.map(|node| node.id).collect();
         graph.remove_nodes_by_ids(&current_ids)?;
         for node in nodes {
             graph.upsert_node(node.into_owned())?;
         }
+        sort_edges(&mut edges);
         for edge in edges {
             graph.add_edge(edge.clone())?;
         }
@@ -294,17 +295,20 @@ fn desired_nodes(ledgers: &BTreeMap<String, FileContributionLedger>) -> Vec<Cow<
         .collect()
 }
 
-/// 全部边事实，去重后按内容排序。
+/// 全部边事实，去重，顺序未定；写入前用 [`sort_edges`] 排好要写的那部分。
 fn desired_edges(ledgers: &BTreeMap<String, FileContributionLedger>) -> Vec<&Edge> {
-    let mut seen = HashSet::new();
-    let mut edges: Vec<&Edge> = ledgers
+    ledgers
         .values()
         .flat_map(|ledger| &ledger.edges)
         .map(|contribution| &contribution.edge)
-        .filter(|edge| seen.insert(edge_dedup_key(edge)))
-        .collect();
+        .collect::<EdgeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// 按内容排序，使同一批边每次写入的先后一致。
+pub(crate) fn sort_edges(edges: &mut [&Edge]) {
     edges.sort_by_cached_key(|edge| sort_text(edge));
-    edges
 }
 
 /// 排序用的完整内容文本。

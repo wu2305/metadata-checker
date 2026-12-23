@@ -10,7 +10,7 @@ mod active_grafeo;
 
 use active_grafeo::{active_path, binding, open, scan};
 use metadata_checker::graph::{Edge, EdgeType, Node, NodeType};
-use metadata_checker::graph_grafeo::GrafeoGraphStore;
+use metadata_checker::graph_grafeo::{GrafeoGraphStore, GrafeoQueryReader};
 use metadata_checker::graph_store::{GraphReadStore, GraphWriteStore};
 use metadata_checker::ownership::FileContributionLedger;
 use serde_json::{Value, json};
@@ -385,4 +385,42 @@ fn replacing_a_graph_leaves_exactly_the_given_content() {
         assert_eq!(fields, wanted);
         assert_eq!(store.edge_count().expect("count"), edges.len());
     }
+}
+
+/// 引擎 0.5.43 写出的图库：查询直接可用且不改文件，下一次有变化的构建把它换成新格式。
+#[test]
+fn a_graph_written_by_the_previous_engine_is_read_and_then_converted() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let old_bytes = std::fs::read(fixtures.join("grafeo_0_5_43_cross_page_project.grafeo"))
+        .expect("read old graph");
+    let project = Project::new("old-engine");
+    for shipped in [PAGE, "app/b.spg", TABLE] {
+        project.remove(shipped);
+    }
+    for name in ["reader_page", "update_writer_page", "writer_page"] {
+        let rel = format!("app/{name}.spg");
+        let text = std::fs::read_to_string(fixtures.join("cross_page_project").join(&rel))
+            .expect("read page");
+        project.write(&rel, &text);
+    }
+    let db = project.db("x.grafeo");
+    std::fs::write(&db, &old_bytes).expect("place old graph");
+
+    let count = GrafeoQueryReader::open_active(&db, Some(&binding()))
+        .expect("open old graph")
+        .query_gql_read_only("MATCH (n:Node) RETURN count(n)", 10)
+        .expect("query old graph")
+        .to_json();
+    assert_eq!(count["rows"], json!([[24]]));
+    assert_eq!(std::fs::read(&db).expect("read back"), old_bytes);
+
+    project.write("app/a.spg", &page("A"));
+    project.assert_same_as_clean_build(&db, "converted");
+    assert_eq!(std::fs::read(&db).expect("read back"), old_bytes);
+    let leftovers: Vec<_> = std::fs::read_dir(project.dir.join("db"))
+        .expect("list databases")
+        .map(|entry| entry.expect("entry").file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".pre-0.6"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }

@@ -1,4 +1,7 @@
 use metadata_checker::cli;
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use metadata_checker::dependency::DependencyGraph;
 use metadata_checker::explain;
 use metadata_checker::graph::GraphDB;

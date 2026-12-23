@@ -3,7 +3,7 @@ FROM node:22-bookworm
 ENV RUSTUP_HOME=/usr/local/rustup
 ENV CARGO_HOME=/usr/local/cargo
 ENV PATH=/usr/local/cargo/bin:${PATH}
-ENV RUST_TOOLCHAIN=1.95.0
+ENV RUST_TOOLCHAIN=1.100.0
 ENV CARGO_LLVM_COV_VERSION=0.8.7
 
 RUN apt-get update \
