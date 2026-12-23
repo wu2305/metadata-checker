@@ -300,7 +300,7 @@ fn bindings_that_cannot_be_read_are_reported_instead_of_guessed() {
         ),
     ] {
         let project = Project::new(
-            case,
+            &format!("binding-{case}"),
             &[
                 (PAGE, &runs("pay")),
                 (APP_SCRIPT, app),
@@ -364,7 +364,7 @@ fn web_api_calls_without_a_certain_target_are_reported() {
         ),
         ("empty", "", "has no url"),
     ] {
-        let project = Project::new(case, &[(PAGE, &requests(url)), (API, "")]);
+        let project = Project::new(&format!("url-{case}"), &[(PAGE, &requests(url)), (API, "")]);
         let graph = project.build();
         graph.assert_calls(&[]);
         graph.assert_only_unresolved(&action(PAGE), reason);
