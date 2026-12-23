@@ -150,7 +150,10 @@ impl std::fmt::Display for ReferenceUnresolved {
                 write!(f, "reference escapes the project root: {reference}")
             }
             Self::NotAPage { target } => {
-                write!(f, "reference target is not a .spg page: {target}")
+                write!(
+                    f,
+                    "reference target is not a page type this link can open: {target}"
+                )
             }
             Self::TargetMissing { target } => {
                 write!(f, "reference target page does not exist: {target}")
@@ -163,7 +166,7 @@ impl std::fmt::Display for ReferenceUnresolved {
 ///
 /// 只认「父段恰为 `app` 且本段以 `.app` 结尾」，这样无论扫描根是 `projects/xiaoshouyi`
 /// 还是更上一层都能定位到当前应用。
-fn locate_app_dir(segments: &[&str]) -> Option<usize> {
+pub(crate) fn locate_app_dir(segments: &[&str]) -> Option<usize> {
     (1..segments.len())
         .find(|&index| segments[index - 1] == "app" && segments[index].ends_with(".app"))
 }
@@ -173,7 +176,7 @@ fn locate_app_dir(segments: &[&str]) -> Option<usize> {
 /// 在某个 `app/<name>.app` 之下时，根就是 `app` 之前的段；否则找第一个 `ana` / `data` 目录段
 /// （它们是根的同级目录，不是文件）。都找不到就无从推断，调用方按 `NoAppRoot` 处理，
 /// 不去猜一个根——猜错会造出磁盘上不存在的页面路径。
-fn locate_project_root<'a>(
+pub(crate) fn locate_project_root<'a>(
     segments: &'a [&'a str],
     app_dir: Option<usize>,
 ) -> Option<&'a [&'a str]> {
@@ -289,7 +292,7 @@ fn has_drive_prefix(reference: &str) -> bool {
 }
 
 /// URI scheme（`https:`、`file:`、`mailto:` 等，至少两个字符，与单字符盘符区分）。
-fn has_uri_scheme(reference: &str) -> bool {
+pub(crate) fn has_uri_scheme(reference: &str) -> bool {
     let Some(colon) = reference.find(':') else {
         return false;
     };
@@ -302,7 +305,7 @@ fn has_uri_scheme(reference: &str) -> bool {
 }
 
 /// 拆出 `$XXX:` 前缀；`$` 开头但没有冒号的不算前缀。
-fn split_dollar_prefix(reference: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_dollar_prefix(reference: &str) -> Option<(&str, &str)> {
     if !reference.starts_with('$') {
         return None;
     }
@@ -311,7 +314,7 @@ fn split_dollar_prefix(reference: &str) -> Option<(&str, &str)> {
 }
 
 /// 项目根（`app/` 之前的段）下的同级目录；根为空时就是目录名本身。
-fn join_root_sibling(root_segments: &[&str], name: &str) -> String {
+pub(crate) fn join_root_sibling(root_segments: &[&str], name: &str) -> String {
     if root_segments.is_empty() {
         name.to_string()
     } else {

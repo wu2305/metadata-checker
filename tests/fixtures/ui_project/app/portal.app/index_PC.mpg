@@ -1,0 +1,14 @@
+{
+  "version": "4.17.0",
+  "resourceRoot": {
+    "isFolder": true,
+    "children": [
+      {
+        "id": "s",
+        "type": "dash",
+        "caption": "销售",
+        "resPath": "$ANA:/sales.dash"
+      }
+    ]
+  }
+}

@@ -1,0 +1,241 @@
+//! 解析看板 / 报表 / 门户时需要的项目上下文：文件清单、路径引用、模型表字段、页面参数。
+//!
+//! 这些文件引用字段时写的是物理列名（`dbfield`），图里的字段身份却是业务名，两者的对应
+//! 关系只在被引用的 `.tbl` 里；所以解析必须能读到别的文件。
+
+use super::{ModelTarget, PageKind};
+use crate::scanner::{
+    ReferenceUnresolved, has_uri_scheme, join_root_sibling, locate_app_dir, locate_project_root,
+    split_dollar_prefix,
+};
+use anyhow::{Context, Result};
+use serde_json::Value;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+/// 一个数据模型：它的身份，以及从物理列名到业务名的对应。
+#[derive(Debug, Clone)]
+pub struct ModelFields {
+    pub target: Arc<ModelTarget>,
+    /// 小写 `dbfield` 到字段业务名。
+    names: HashMap<String, String>,
+    /// 小写 `dbfield` 到维表引用，写法相对模型所在的文件。
+    dimension_tables: HashMap<String, String>,
+}
+
+impl ModelFields {
+    /// 由模型定义（`.tbl` 内容或内嵌数据流的 `content`）建立对应关系。
+    pub fn new(target: ModelTarget, definition: Value) -> Self {
+        let fields = crate::tbl_single::with_all_fields(definition);
+        let mut names = HashMap::new();
+        let mut dimension_tables = HashMap::new();
+        for field in items(&fields, "dimensions") {
+            let Some(name) = field.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let column = field.get("dbfield").and_then(Value::as_str).unwrap_or(name);
+            names.insert(column.to_lowercase(), name.to_string());
+            if let Some(reference) = field.get("dimensionPath").and_then(Value::as_str)
+                && !reference.is_empty()
+            {
+                dimension_tables.insert(column.to_lowercase(), reference.to_string());
+            }
+        }
+        Self {
+            target: Arc::new(target),
+            names,
+            dimension_tables,
+        }
+    }
+
+    /// 物理列名对应的业务名；大小写不敏感。
+    pub fn field_name(&self, column: &str) -> Option<&str> {
+        self.names.get(&column.to_lowercase()).map(String::as_str)
+    }
+
+    /// 列关联的维表引用；多数列没有维表。
+    pub fn dimension_table(&self, column: &str) -> Option<&str> {
+        self.dimension_tables
+            .get(&column.to_lowercase())
+            .map(String::as_str)
+    }
+}
+
+/// 读取项目内文件的函数，参数是逻辑路径。
+type ReadFile<'a> = Box<dyn Fn(&str) -> Result<Vec<u8>> + 'a>;
+
+/// 一次扫描共用的项目上下文；读过的表和参数只读一次。
+pub struct UiProject<'a> {
+    /// 本次发现的文件（正斜杠逻辑路径，有序）。
+    files: BTreeSet<String>,
+    /// 扫描根目录名；绝对引用 `/<项目名>/...` 靠它认出本项目。
+    root_name: Option<String>,
+    read: ReadFile<'a>,
+    tables: RefCell<HashMap<String, Arc<ModelFields>>>,
+    params: RefCell<HashMap<String, Arc<HashSet<String>>>>,
+}
+
+impl<'a> UiProject<'a> {
+    pub fn new(
+        files: impl IntoIterator<Item = String>,
+        root_name: Option<String>,
+        read: impl Fn(&str) -> Result<Vec<u8>> + 'a,
+    ) -> Self {
+        Self {
+            files: files
+                .into_iter()
+                .map(|path| path.replace('\\', "/"))
+                .collect(),
+            root_name,
+            read: Box::new(read),
+            tables: RefCell::default(),
+            params: RefCell::default(),
+        }
+    }
+
+    /// 把引用解析成本次扫描发现的文件。
+    ///
+    /// 目标不在清单里一律是错误：图里不留没有文件的节点。
+    pub fn resolve_file(&self, from: &str, reference: &str) -> Result<String, ReferenceUnresolved> {
+        let target = self.resolve_path(from, reference)?;
+        if self.files.contains(&target) {
+            Ok(target)
+        } else {
+            Err(ReferenceUnresolved::TargetMissing { target })
+        }
+    }
+
+    /// 解析成页面（`.spg`、看板、报表或门户）。
+    pub fn resolve_page(
+        &self,
+        from: &str,
+        reference: &str,
+    ) -> Result<(PageKind, String), ReferenceUnresolved> {
+        let target = self.resolve_path(from, reference)?;
+        self.page_at(target)
+    }
+
+    pub(super) fn page_at(
+        &self,
+        target: String,
+    ) -> Result<(PageKind, String), ReferenceUnresolved> {
+        let Some(kind) = PageKind::from_path(&target) else {
+            return Err(ReferenceUnresolved::NotAPage { target });
+        };
+        if self.files.contains(&target) {
+            Ok((kind, target))
+        } else {
+            Err(ReferenceUnresolved::TargetMissing { target })
+        }
+    }
+
+    /// 文件夹（含各级子文件夹）下的全部文件，按路径排序。
+    pub fn files_under(&self, folder: &str) -> impl Iterator<Item = &str> {
+        let prefix = format!("{folder}/");
+        self.files
+            .range(prefix.clone()..)
+            .map(String::as_str)
+            .take_while(move |path| path.starts_with(&prefix))
+    }
+
+    /// 展开引用写法，得到扫描根下的路径，不检查目标是否存在。
+    ///
+    /// 写法有四种：`$前缀:/x`、绝对路径 `/<项目名>/x`、相对当前文件的路径、裸文件名。
+    /// 前缀对应的目录取自 BI 服务端的定义；没有特别规定的前缀就是同名（小写）目录。
+    pub fn resolve_path(&self, from: &str, reference: &str) -> Result<String, ReferenceUnresolved> {
+        let reference = reference.trim();
+        let segments: Vec<&str> = from.split('/').filter(|part| !part.is_empty()).collect();
+        let app_dir = locate_app_dir(&segments);
+        // 认不出 `app` / `ana` / `data` 时以扫描根为项目根；猜错也只会落到不存在的文件上
+        let root = locate_project_root(&segments, app_dir).unwrap_or_default();
+        let joined = if let Some((prefix, rest)) = split_dollar_prefix(reference) {
+            let rest = rest.trim_start_matches('/');
+            if has_uri_scheme(rest) {
+                return Err(ReferenceUnresolved::Uri {
+                    reference: reference.to_string(),
+                });
+            }
+            let base = match prefix.to_ascii_lowercase().as_str() {
+                "$tapp:" => match app_dir {
+                    Some(index) => segments[..=index].join("/"),
+                    None => return Err(ReferenceUnresolved::NoAppRoot { prefix: "$TAPP:" }),
+                },
+                "$data:" => join_root_sibling(root, "data/tables"),
+                "$userdata:" => join_root_sibling(root, "data/users"),
+                "$projectimg:" => join_root_sibling(root, "settings/attachments/library"),
+                "$innerimg:" => join_root_sibling(root, "settings/attachments/private"),
+                other => join_root_sibling(root, other.trim_matches(['$', ':'])),
+            };
+            format!("{base}/{rest}")
+        } else if has_uri_scheme(reference) {
+            return Err(ReferenceUnresolved::Uri {
+                reference: reference.to_string(),
+            });
+        } else if let Some(absolute) = reference.strip_prefix('/') {
+            self.resolve_absolute(root, absolute).ok_or_else(|| {
+                ReferenceUnresolved::AbsolutePath {
+                    reference: reference.to_string(),
+                }
+            })?
+        } else {
+            let folder = &segments[..segments.len().saturating_sub(1)];
+            join_root_sibling(folder, reference)
+        };
+        crate::graph_identity::normalize_project_path(&joined).map_err(|_| {
+            ReferenceUnresolved::EscapesRoot {
+                reference: reference.to_string(),
+            }
+        })
+    }
+
+    /// 绝对路径的第一段是项目名。扫描根就是项目目录时，只有本项目可达；扫描根更高时，
+    /// 并列的其他项目也在清单里。
+    fn resolve_absolute(&self, root: &[&str], absolute: &str) -> Option<String> {
+        let (project, rest) = absolute.split_once('/')?;
+        match root.split_last() {
+            None => (self.root_name.as_deref() == Some(project)).then(|| rest.to_string()),
+            Some((_, parents)) => Some(join_root_sibling(parents, absolute)),
+        }
+    }
+
+    /// 物理表的字段对应关系。`path` 必须来自 [`Self::resolve_file`]。
+    pub fn table(&self, path: &str) -> Result<Arc<ModelFields>> {
+        if let Some(table) = self.tables.borrow().get(path) {
+            return Ok(table.clone());
+        }
+        let target = ModelTarget::physical(path)?;
+        let table = Arc::new(ModelFields::new(target, self.read_json(path)?));
+        self.tables
+            .borrow_mut()
+            .insert(path.to_string(), table.clone());
+        Ok(table)
+    }
+
+    /// 目标页面声明的参数名。`.spg` 的参数由它自己的扫描负责，这里不读。
+    pub fn declared_params(&self, path: &str) -> Result<Arc<HashSet<String>>> {
+        if let Some(params) = self.params.borrow().get(path) {
+            return Ok(params.clone());
+        }
+        let content = self.read_json(path)?;
+        let names = Arc::new(super::page::param_names(&content).collect::<HashSet<_>>());
+        self.params
+            .borrow_mut()
+            .insert(path.to_string(), names.clone());
+        Ok(names)
+    }
+
+    fn read_json(&self, path: &str) -> Result<Value> {
+        let bytes = (self.read)(path).with_context(|| format!("failed to read {path}"))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("failed to parse {path}"))
+    }
+}
+
+/// 数组字段的迭代器；字段缺失等同空数组。
+pub(super) fn items<'v>(value: &'v Value, key: &str) -> impl Iterator<Item = &'v Value> + use<'v> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}

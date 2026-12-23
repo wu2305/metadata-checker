@@ -112,6 +112,15 @@ const OWNERSHIP_MARKER_KEYS: [&str; 4] = [
 /// meta key 前缀：来源账本（`origin_file:{来源文件路径}`）
 const PREFIX_OWNERSHIP_LEDGER: &str = "origin_file:";
 
+/// 本项目共用的库配置。
+///
+/// 去掉单属性 16 MiB 的默认上限：来源账本按文件存成一条记录，大小随文件增长。
+/// 真实项目里一张 1.4 MB 的报表（一万多处取数表达式）就有 23 MB 的账本，
+/// 默认上限会让整个项目建不出图。写入方只有扫描器自己，不需要靠上限防外部输入。
+fn store_config(config: Config) -> Config {
+    config.without_max_property_size()
+}
+
 fn file_state_key(path: &str) -> String {
     format!("{PREFIX_FILE_STATE}{path}")
 }
@@ -529,7 +538,7 @@ impl std::fmt::Debug for GrafeoGraphStore {
 impl GrafeoGraphStore {
     /// 建一个纯内存库（测试与 browser 侧的等价后端）
     pub fn in_memory() -> GraphStoreResult<Self> {
-        let db = GrafeoDB::with_config(Config::in_memory()).map_err(|err| {
+        let db = GrafeoDB::with_config(store_config(Config::in_memory())).map_err(|err| {
             GraphStoreError::OpenFailed {
                 path: "<memory>".to_string(),
                 reason: err.to_string(),
@@ -564,7 +573,7 @@ impl GrafeoGraphStore {
     /// （`open_with_ownership`）以及测试用的 raw 入口直接用它——闸门的语义是
     /// 「未绑定入口不许碰绑定库」，不是「谁也不许碰」。
     fn open_persistent_unchecked(path: &Path) -> GraphStoreResult<Self> {
-        let db = GrafeoDB::with_config(Config::persistent(path)).map_err(|err| {
+        let db = GrafeoDB::with_config(store_config(Config::persistent(path))).map_err(|err| {
             GraphStoreError::OpenFailed {
                 path: path.display().to_string(),
                 reason: err.to_string(),

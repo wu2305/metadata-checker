@@ -1,0 +1,30 @@
+{
+  "version": "4.19.0",
+  "properties": {
+    "modelDataType": "PhysicalTable",
+    "dbTableName": "STORES"
+  },
+  "dimensions": [
+    {
+      "name": "门店编号",
+      "dbfield": "STORE_ID",
+      "dataType": "C",
+      "length": 32,
+      "isDimension": true
+    },
+    {
+      "name": "门店名称",
+      "dbfield": "STORE_NAME",
+      "dataType": "C",
+      "length": 32,
+      "isDimension": true
+    },
+    {
+      "name": "城市",
+      "dbfield": "CITY",
+      "dataType": "C",
+      "length": 32,
+      "isDimension": true
+    }
+  ]
+}

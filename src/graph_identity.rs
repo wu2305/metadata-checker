@@ -257,7 +257,7 @@ pub fn parse_node_id(id: &str) -> Option<ParsedNodeId> {
 /// 否则返回问题的稳定描述（合规路径不分配）。
 ///
 /// 与上面的构造 / 解析函数同一份约定（竖线分隔作用域、各段非空），再按 kind 补上各自要求的
-/// 段数：`page` / `user` / `system` 无竖线；`comp` / `cond` 恰好 `<页面>|<局部名>` 两段；
+/// 段数：`page` / `ui` / `user` / `system` 无竖线；`comp` / `cond` 恰好 `<页面>|<局部名>` 两段；
 /// `action` 恰好 `<页面>|<组件>|<动作>` 三段；`model` / `field` / `param` 是全局名（一段）或页面
 /// 局部名（两段）。`cond` 的局部名再按 `#` 切分，同样不得有空段。任何一段为空——例如
 /// SPG 里缺 id 的组件或动作拼出的 `comp:page.spg|`——都不合规：空段会让多个缺 id 的元素塌成同一个节点。
@@ -270,7 +270,9 @@ pub fn id_shape_problem(id: &str) -> Option<&'static str> {
     }
     let pipes = rest.bytes().filter(|byte| *byte == b'|').count();
     match kind {
-        "page" | "user" | "system" | "script" if pipes != 0 => Some("该类型的 id 不应含 `|`"),
+        "page" | "ui" | "user" | "system" | "script" if pipes != 0 => {
+            Some("该类型的 id 不应含 `|`")
+        }
         "comp" if pipes != 1 => Some("应为 `<页面>|<组件 id>` 两段"),
         "action" if pipes != 2 => Some("应为 `<页面>|<组件 id>|<动作 id>` 三段"),
         "cond" if pipes != 1 => Some("应为 `<页面>|<条件局部名>` 两段"),
@@ -301,15 +303,30 @@ pub fn id_shape_problem(id: &str) -> Option<&'static str> {
         // `script:<项目相对路径>`：归一化的相对路径，且是脚本源文件（`<名>.action.ts` 或
         // `custom.ts`），编译副本 `<名>.action` 不是节点；否则按路径做的链接匹配不上
         "script" => script_path_problem(rest),
+        "ui" => ui_path_problem(rest),
         "page" | "user" | "system" | "comp" | "action" | "model" | "param" => None,
         _ => Some("未知的 kind 前缀"),
     }
 }
 
-fn script_path_problem(path: &str) -> Option<&'static str> {
+/// 路径类 id 要求归一化的相对路径，否则同一文件会有多个 id。
+fn normalized_path_problem(path: &str) -> Option<&'static str> {
     match normalize_project_path(path) {
-        Ok(normalized) if normalized == path => {}
-        _ => return Some("应为归一化的项目相对路径（不含 `..`、`.`、空段、前导 `/`）"),
+        Ok(normalized) if normalized == path => None,
+        _ => Some("应为归一化的项目相对路径（不含 `..`、`.`、空段、前导 `/`）"),
+    }
+}
+
+fn ui_path_problem(path: &str) -> Option<&'static str> {
+    if crate::ui_sources::UiKind::from_path(path).is_none() {
+        return Some("应为 `.dash`、`.rpt`、`.tpg` 或 `.mpg` 文件的路径");
+    }
+    normalized_path_problem(path)
+}
+
+fn script_path_problem(path: &str) -> Option<&'static str> {
+    if let Some(problem) = normalized_path_problem(path) {
+        return Some(problem);
     }
     let name = path.rsplit('/').next().unwrap_or(path);
     let is_source =

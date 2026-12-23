@@ -6,9 +6,11 @@ use std::path::Path;
 
 /// 项目目录扫描模块
 ///
-/// 递归扫描项目目录下的所有 .spg 和 .tbl 文件：
+/// 递归扫描项目目录下的元数据文件：
 /// - .spg：解析组件、表达式、动作，构建 Page/Component/Model/Field 节点
 /// - .tbl：解析 App 类型（可写）和 DataFlow 类型（只读加工流程）
+/// - .dash / .rpt：看板与报表的组件、表达式及其用到的表和字段
+/// - .tpg / .mpg：PC 门户与移动门户列出的页面
 ///
 /// 支持增量更新：对比文件 mtime/size/hash，只重新处理变更文件。
 /// Scan a project directory and build/update the graph database.
@@ -95,7 +97,7 @@ pub struct IndexReportWithDiagnostics {
 pub mod indexer;
 mod spg;
 mod tbl;
-/// 递归收集目录下所有 .spg 和 .tbl 文件
+mod ui;
 mod utils;
 
 pub use spg::{
@@ -106,7 +108,11 @@ pub use spg::{
 #[cfg(any(test, feature = "cli-local"))]
 pub use spg::{scan_raw_diagnostics, scan_raw_occurrences};
 pub use tbl::{process_tbl_file_from_string, process_tbl_file_with_schema};
+pub use ui::process_ui_document;
 pub use utils::{
     PageCatalog, ReferenceUnresolved, add_edge_with_meta, add_identified_node, add_node,
     resolve_reference_path, resolve_reference_path_in, resolve_reference_target,
+};
+pub(crate) use utils::{
+    has_uri_scheme, join_root_sibling, locate_app_dir, locate_project_root, split_dollar_prefix,
 };

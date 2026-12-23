@@ -42,7 +42,8 @@ pub fn process_tbl_file_with_schema(
     // 遮蔽入参：下面的函数体原样使用 `graph`，写入全部经过守卫
     let graph: &mut dyn GraphWriteStore = &mut guard;
     let mut node_ids = std::collections::HashSet::new();
-    let value = parse_table_metadata(rel_path, content)?;
+    // 度量并入 `dimensions`：下文凡是读 `dimensions` 的地方拿到的都是全部字段
+    let value = crate::tbl_single::with_all_fields(parse_table_metadata(rel_path, content)?);
 
     // Use file stem as model identifier
     let model_name = Path::new(rel_path)
