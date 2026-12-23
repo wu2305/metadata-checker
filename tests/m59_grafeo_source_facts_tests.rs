@@ -116,6 +116,18 @@ fn expected_nodes(updated: bool) -> Vec<NodeFact> {
             b_component.into(),
         ),
         (
+            "field:orders.ORDER_NO".into(),
+            "Field".into(),
+            "db/orders.tbl".into(),
+            "ORDER_NO".into(),
+        ),
+        (
+            "field:orders.TAX_AMOUNT".into(),
+            "Field".into(),
+            "db/orders.tbl".into(),
+            "TAX_AMOUNT".into(),
+        ),
+        (
             "field:orders.含税金额".into(),
             "Field".into(),
             "db/orders.tbl".into(),
@@ -205,6 +217,18 @@ fn expected_edges() -> Vec<EdgeFact> {
             "comp:app/b.spg|label_b".into(),
             "Contains".into(),
             None,
+        ),
+        (
+            "field:orders.ORDER_NO".into(),
+            "field:orders.订单号".into(),
+            "FieldAlias".into(),
+            Some("orders.ORDER_NO".into()),
+        ),
+        (
+            "field:orders.TAX_AMOUNT".into(),
+            "field:orders.含税金额".into(),
+            "FieldAlias".into(),
+            Some("orders.TAX_AMOUNT".into()),
         ),
         (
             "model:orders".into(),

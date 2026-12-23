@@ -53,7 +53,14 @@ pub struct RawAction {
     pub action_type: String,
     #[serde(rename = "triggerType", default)]
     pub trigger_type: String,
+    /// 设计者给动作起的名称。
     #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<serde_json::Value>,
+    #[serde(rename = "waitStatus", default)]
+    pub wait_status: Option<String>,
+    #[serde(rename = "submitRange", default)]
     pub submit_range: Option<String>,
     #[serde(rename = "submitComponent", default)]
     pub submit_component: Vec<String>,

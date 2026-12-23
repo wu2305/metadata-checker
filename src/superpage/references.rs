@@ -12,7 +12,7 @@
 //!
 //! 对不上任何声明的名称不猜测，放进 [`PageReferences::unresolved`]，由扫描诊断如实报告。
 
-use super::{NON_COMPONENT_CONTAINER_KEYS, SuperPageMetadata};
+use super::{ActionEnabled, NON_COMPONENT_CONTAINER_KEYS, SuperPageMetadata};
 use crate::ui_sources::expression;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -203,6 +203,10 @@ impl<'v> Collector<'v> {
     fn object(&mut self, object: &'v Map<String, Value>, key: &str, path: &str, outer: &Scope<'v>) {
         let mut scope = outer.clone();
         let text = |name: &str| object.get(name).and_then(Value::as_str);
+        if key == "actions" && ActionEnabled::of_action(object.get("enabled")) == ActionEnabled::Off
+        {
+            return;
+        }
         if key == "actions"
             && let (Some(owner), Some(action)) = (&outer.owner, text("id"))
         {

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use twox_hash::XxHash64;
 
+use super::spg::PageIdentityMode;
 use super::{
     PageCatalog, process_script_file, process_script_links, process_spg_file_in_catalog,
     process_tbl_file_from_string, process_ui_document,
@@ -56,7 +57,9 @@ pub struct IndexPlan {
 ///   裸字段名、组件名不再被当成模型。
 /// - 8：绑定项目的扫描读取脚本文件，动作、数据流、脚本导入连到它们调用的脚本。
 /// - 9：`custom.ts` 在 `CustomJS` 之外直接导出的 `CustomActions` 也绑定页面函数。
-const SCANNER_SEMANTICS_VERSION: u32 = 9;
+/// - 10：停用的动作不再有读写、跳转等边；同一页面里重复的组件 id 各有节点（`id@2`）；
+///   动作记录顺序与名称；数据库列名连到列定义；提交动作只写提交范围里的输入。
+const SCANNER_SEMANTICS_VERSION: u32 = 10;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
@@ -487,6 +490,11 @@ fn per_file_scan_diagnostic_entry(
                 value,
                 &update.logical_path,
                 Some(catalog),
+                // 与 `resolve_script_links` 一样，只有绑定项目的扫描才有脚本调用
+                match script_links {
+                    Some(_) => PageIdentityMode::OwnershipPageLocal,
+                    None => PageIdentityMode::LegacyGlobal,
+                },
                 &mut counts,
             )?;
             counts
@@ -731,7 +739,7 @@ fn resolve_script_links(
             let path = &update.logical_path;
             let links = match &update.content {
                 ParsedGraphContent::Spg(value) => {
-                    let page = crate::superpage::parse_superpage_from_value(value.clone())
+                    let page = crate::superpage::parse_superpage_with_unique_ids(value.clone())
                         .with_context(|| format!("Failed to parse {path} for script calls"))?;
                     project.page_links(path, &page)?
                 }

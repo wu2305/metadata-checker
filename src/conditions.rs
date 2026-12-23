@@ -1,4 +1,4 @@
-use crate::superpage::{ExprDiagnostic, parse_expression_ast};
+use crate::superpage::{ActionEnabled, ExprDiagnostic, parse_expression_ast};
 use crate::superpage::{RefType, SuperPageMetadata};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -285,6 +285,9 @@ fn collect_action_conditions(
             .cloned()
             .unwrap_or_else(|| format!("canvas.components[id='{}']", comp_id));
         for (action_idx, action) in comp.actions.iter().enumerate() {
+            if action.enabled == ActionEnabled::Off {
+                continue;
+            }
             let action_id = action.id.as_str();
             let action_base_path = format!("{}.actions[{}]", comp_base_path, action_idx);
 

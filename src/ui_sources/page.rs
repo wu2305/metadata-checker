@@ -15,6 +15,7 @@ use super::{
 use crate::graph_identity::{NodeIdKind, page_local_node_id};
 use crate::scanner::ReferenceUnresolved;
 use crate::scripts::ScriptCall;
+use crate::superpage::ActionEnabled;
 use anyhow::{Context, Result};
 use grid::Grid;
 use serde_json::{Map, Value};
@@ -683,15 +684,24 @@ impl Parser<'_, '_> {
             }
             let path = format!("{json_path}.actions[{index}]");
             let action_type = text(action, "actionType").unwrap_or_default();
-            let owner = Owner::Action(component.to_string(), id.clone());
-            self.collect(&Site::new(owner, ""), action, &path);
+            let enabled = ActionEnabled::of_action(action.get("enabled"));
+            // 停用的动作不会执行，只记录它存在
+            let is_off = enabled == ActionEnabled::Off;
+            if !is_off {
+                let owner = Owner::Action(component.to_string(), id.clone());
+                self.collect(&Site::new(owner, ""), action, &path);
+            }
             self.document.actions.push(UiAction {
                 component: component.to_string(),
                 id: id.clone(),
                 action_type: action_type.to_string(),
+                title: text(action, "name").map(str::to_string),
+                enabled,
+                order: index + 1,
                 trigger: text(action, "triggerType").unwrap_or_default().to_string(),
                 condition: text(action, "conditionExp").map(str::to_string),
                 wait_prev: text(action, "waitPrev").map(str::to_string),
+                wait_status: text(action, "waitStatus").map(str::to_string),
                 effects: Vec::new(),
                 assignments: Vec::new(),
                 script_call: ScriptCall::of_action(
@@ -701,6 +711,9 @@ impl Parser<'_, '_> {
                     items(action, "params").filter_map(|param| text(param, "name")),
                 ),
             });
+            if is_off {
+                continue;
+            }
             let effects = self.action_effects(action, action_type, &path);
             let assignments = match action_type {
                 "setParamValue" => self.assignments(action, &path),

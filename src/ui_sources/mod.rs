@@ -16,6 +16,7 @@ pub use project::{ModelFields, UiProject};
 
 use crate::graph_identity::{self, NodeIdKind, page_local_node_id};
 use crate::scripts::ScriptCall;
+use crate::superpage::ActionEnabled;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -237,9 +238,15 @@ pub struct UiAction {
     pub component: String,
     pub id: String,
     pub action_type: String,
+    /// 设计者给动作起的名称。
+    pub title: Option<String>,
+    pub enabled: ActionEnabled,
+    /// 在组件动作列表里的位置，从 1 开始。
+    pub order: usize,
     pub trigger: String,
     pub condition: Option<String>,
     pub wait_prev: Option<String>,
+    pub wait_status: Option<String>,
     /// 动作作用的组件与作用方式。
     pub effects: Vec<(ActionEffect, String)>,
     /// 动作赋值的参数名与所赋的值（源文件写法）。

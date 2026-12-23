@@ -69,6 +69,10 @@ pub struct ResolvedRef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpgAction {
     pub id: String,
+    /// 设计者给动作起的名称；多数动作没有。
+    pub name: Option<String>,
+    pub enabled: ActionEnabled,
+    pub wait_status: Option<String>,
     pub action_type: String,
     pub trigger_type: String,
     pub submit_range: Option<String>,
@@ -89,6 +93,43 @@ pub struct SpgAction {
     pub panel: Option<String>,
     pub dialog: Option<String>,
     pub script_call: Option<crate::scripts::ScriptCall>,
+}
+
+/// 动作的启用设置（源文件的 `enabled`，没写时为启用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionEnabled {
+    Always,
+    /// 只有这种设置下，平台才使用动作的 `conditionExp`、`waitPrev` 与 `waitStatus`。
+    Conditional,
+    /// 平台触发时直接跳过，既不执行也不参与等待。
+    Off,
+}
+
+impl ActionEnabled {
+    pub fn of_action(enabled: Option<&serde_json::Value>) -> Self {
+        match enabled {
+            Some(serde_json::Value::Bool(false)) => Self::Off,
+            Some(serde_json::Value::String(text)) if text == "false" => Self::Off,
+            Some(serde_json::Value::String(text)) if text == "condition" => Self::Conditional,
+            _ => Self::Always,
+        }
+    }
+
+    /// 图里记录的取值，与源文件的写法一致。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "true",
+            Self::Conditional => "condition",
+            Self::Off => "false",
+        }
+    }
+}
+
+/// 链接动作的目标是否写成 `referenceResources` 的下标。
+///
+/// `url` 类链接打开的是输入的网址，残留的 `path` 不起作用。
+pub(crate) fn links_to_resource(action_type: &str, target_type: &str) -> bool {
+    action_type == "link" && matches!(target_type, "app" | "ana")
 }
 
 /// 组件上的表达式及其解析出的引用列表

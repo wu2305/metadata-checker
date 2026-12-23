@@ -36,13 +36,13 @@ A dashboard (.dash), a report (.rpt) or a portal (.tpg, .mpg).
 - meta keys:
   - `kind` (string, always present): dashboard | report | portal.
   - `device` (string): Portals only: desktop (.tpg) or mobile (.mpg). A dashboard or report has no device of its own; it takes the device of the portals that list it (see OpensPage).
-- notes: A dashboard or report is published when a portal lists it: an incoming OpensPage edge whose visibility is not hidden. A page that is only opened from another page is not published. Do not read the device or the published state from the file name.
+- notes: Portals list dashboards, reports and pages through OpensPage edges. See the rule portals-list-pages-and-decide-the-device for what a missing one means. Do not read the device from the file name.
 
 ### Component
 
 A component inside a page, dashboard or report (including the canvas root, dialogs and the sheets of a report).
 
-- id: comp:<page path>|<component id> | comp:<dashboard path>|<parent id>.<component id> (panels and map layers, whose ids are only unique inside their parent) | comp:<dashboard path>|<component id>@<n> (the n-th component with an id that is already used on that dashboard or report)
+- id: comp:<page path>|<component id> | comp:<dashboard path>|<parent id>.<component id> (panels and map layers, whose ids are only unique inside their parent) | comp:<page path>|<component id>@<n> (another component with an id that is already used on that page; see notes)
 - path: The page path the component lives in.
 - meta keys:
   - `component_type` (string): The component's type string.
@@ -55,7 +55,7 @@ A component inside a page, dashboard or report (including the canvas root, dialo
   - `data_context_dataSet` (string): Data set of that data context.
   - `data_context_json_path` (string): JSON path of that data context.
   - `data_context_source` (string): Source of that data context.
-- notes: Some components (for example the canvas root, or a dialog that is only the target of a showDialog action) have no meta. A filter control's scope lists the component ids it is configured for; no edge is written for it. The controls that a filter expression actually refers to are DependsOn edges.
+- notes: Copying a panel or list column keeps the ids inside it, so one page can hold several components with the same id. One of them keeps the plain id, the others are <id>@2, <id>@3, ... in page order; parent_id and json_path tell them apart. An expression or action that names the id is linked to the one with the plain id, which is a choice the page itself does not make explicit. Some components (for example the canvas root, or a dialog that is only the target of a showDialog action) have no meta. A filter control's scope lists the component ids it is configured for; no edge is written for it. The controls that a filter expression actually refers to are DependsOn edges.
 
 ### Model
 
@@ -87,7 +87,7 @@ A table field, or a non-table symbol: a page parameter, a user property or a sys
 - path: The path of the model the field belongs to (the .tbl path for field:, or the .spg path for a field of a dataflow embedded in a page), the page path for param:, and 'system' for user: and system:.
 - meta keys (open: other keys can occur):
   - `kind` (string): param | user_property | system_var on non-table symbols; implicit on the model's totalRowCount__ field.
-  - `name` (string): Display name of a table field.
+  - `name` (string): Display name of a table field, usually Chinese. Also set on the node named by the database column.
   - `dataType` (string): Field data type.
   - `dbfield` (string): Physical column name.
   - `isDimension` (bool): Whether the field is a dimension; false on a measure.
@@ -127,7 +127,7 @@ A table field, or a non-table symbol: a page parameter, a user property or a sys
   - `fieldStorageInfo` (object): Storage details of the field, as authored.
   - `modifiedInfo` (object): Modification details of the field, as authored.
   - `labels` (array): Labels on the field, as authored.
-- notes: For a table field, meta is a copy of the field's dimension or measure definition in the .tbl, plus the source_* keys the scanner adds, so keys other than the ones listed can occur: the platform adds dimension properties over time. field:<model>.* stands for 'all fields of the model'. Most table fields have no meta.
+- notes: For a table field, meta is a copy of the field's dimension or measure definition in the .tbl, plus the source_* keys the scanner adds, so keys other than the ones listed can occur: the platform adds dimension properties over time. field:<model>.* stands for 'all fields of the model'. A table column with a display name different from its database name has two nodes: field:<model>.<display name> holds the definition, and field:<model>.<dbfield> is the one .spg pages use, with only name and dbfield in meta. A FieldAlias edge goes from the second to the first. Dashboards and reports use the display name.
 
 ### Action
 
@@ -138,9 +138,13 @@ An action configured on a component (click handler and similar).
 - meta keys:
   - `triggerType` (string, always present): Event that fires the action, for example click; may be an empty string.
   - `condition` (any or null, always present): Raw condition value as authored, or null (null on every action seen so far).
-  - `conditionExp` (string or null, always present): Condition expression, or null.
-  - `waitPrev` (string or null, always present): Which earlier action this one waits for: 'nowait' or a '<component>.<action>' reference; null when not set.
-- notes: The action's own type (submitData, link, ...) is not stored in meta; it shows in the edges the action has (see each Action* edge type) and in the node name (<actionType>:<action id>).
+  - `conditionExp` (string or null, always present): Condition expression, or null. The platform evaluates it only when enabled is "condition".
+  - `enabled` (string, always present): "true" (always runs), "condition" (runs when conditionExp holds) or "false" (switched off, never runs).
+  - `order` (number, always present): Position in the component's action list, from 1. See the rule actions-run-in-order.
+  - `title` (string): Name the author gave the action, often what the step is for. Absent on most actions.
+  - `waitStatus` (string): Result of the earlier action this one waits for: success, fail or end (either). Absent means success.
+  - `waitPrev` (string or null, always present): Which earlier action this one waits for: 'nowait' or a '<component>.<action>' reference; null means the one before it.
+- notes: The action's own type (submitData, link, ...) is not stored in meta; it shows in the edges the action has (see each Action* edge type) and in the node name (<actionType>:<action id>). A switched-off action (enabled "false") has only its incoming Triggers edge: what it would write, open or call is left out, because it never happens.
 
 ### Condition
 
@@ -315,7 +319,7 @@ An action writes to a model (submitData, insertData, updateData, deleteData, ...
   - `source_field` (string): The property holding the reference.
   - `json_path` (string): Where in the page JSON the reference is.
 - produced by:
-  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: submitData: for each component in the submit range that has a submitField, one edge per model.field.
+  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: submitData: one edge per model.field written by an input (submitField) in the submit range. The range is the whole page, the named components with everything inside them, the inputs of one data set, or, when not set, the dialog around the button and otherwise the page.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: updateData / insertData / deleteData: one edge per configured field value of the action's data set.
   - `scanner/spg/references.rs::link_references`: copyDataTo / importData: one edge per mapped field of the target data set. insertData / updateData / deleteData without field values, and any other target data set: one model-level edge.
 - when absent: Action types that write nothing have no such edge.
@@ -340,7 +344,7 @@ An action reads a model or field (as a query input, a link parameter value or a 
   - `target_component` (string): Component id, on a Component target.
 - produced by:
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: An expression-valued field of an insertData / updateData / deleteData action that references model.field.
-  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A link(app) action's data entries: expressions in parameter values.
+  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A link action's data entries: expressions in parameter values.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A setParamValue action's params: expressions in parameter values.
   - `scanner/ui.rs::process_ui_document`: Any expression inside an action on a dashboard or report; and exportData, which reads the component or sheet it exports.
   - `scanner/spg/references.rs::link_references`: Every other place in an action that names a page source, a component, a parameter, a user property or a system variable, for all action types: the target is that field, model, component or symbol.
@@ -379,7 +383,7 @@ A link action passes a value into a parameter of the target page.
   - `target_field` (string): Parameter name.
   - `source_expr` (string): Value expression.
 - produced by:
-  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A link(app) action with a resolved target page: one Action -> param:<page path>|<param> edge per data entry. The endpoint shares identity with reads and assignments of that parameter on the target page.
+  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A link action with a resolved target page: one Action -> param:<page path>|<param> edge per data entry. The endpoint shares identity with reads and assignments of that parameter on the target page.
   - `scanner/ui.rs::process_ui_document`: The same for a link action on a dashboard or report, and for the query string of an iframe that embeds a scanned page.
 - when absent: Only link actions that carry parameters and whose target resolves produce it.
 
@@ -548,19 +552,20 @@ A table declares its output table (dbTableName). May point at the same model.
 
 ### FieldAlias
 
-Local model field to physical table field alias (field:model1.name -> field:table1.name).
+Two names of the same column: from a page's local model to the physical table (field:model1.order_no -> field:orders.order_no), and from the database column name to the display name that holds the definition (field:orders.order_no -> field:orders.订单号).
 
 - endpoints: Field -> Field
-- field_path: always set (<local model>.<field> on the alias side.)
+- field_path: always set (<model>.<field> on the from side.)
 - meta: none
 - produced by:
   - `scanner/spg.rs::add_model_read_with_scope`: A read through a local model whose source maps to a physical table: local field -> physical field, written next to the read edge.
   - `scanner/spg.rs::add_model_write_with_scope`: The same for writes, validations and loads through a local model.
-- when absent: Only fields whose local model maps to a resolvable physical table get an alias edge. This is the only stored field-to-field relation; multi-hop field lineage is computed at query time, not stored.
+  - `scanner/utils.rs::add_column_aliases`: A column of a .tbl, or of a dataflow embedded in a page, whose dbfield differs from its name: database column name -> display name.
+- when absent: Local fields get an edge only when their model maps to a resolvable physical table. A column gets none when both names are equal, when its dbfield is also the display name of another column, or when several columns share the dbfield. This is the only stored field-to-field relation; multi-hop field lineage is computed at query time, not stored.
 
 ### OpensPage
 
-A portal lists a page in its menu. This is what publishes a page, and the portal's type decides the device. Navigation from inside a page is ActionNavigates.
+A portal lists a page in its menu. The portal's type decides the device. Navigation from inside a page is ActionNavigates.
 
 - endpoints: Ui -> Ui; Ui -> Page
 - field_path: always set (Project-relative path of the listed page.)
@@ -622,8 +627,9 @@ A webAPI action, a dataflow Script node or a script import points at a backend s
 - **field-write-is-not-always-a-write**: FieldWrite edges are written next to Writes, ActionWrites, ActionValidates and ActionLoadsData. Read meta.operation before calling one a write: ActionValidates is a validation, ActionLoadsData (target field:<model>.*) is a load or reset.
 - **field-nodes-include-symbols**: Field nodes include page parameters (param:), user properties (user:) and system variables (system:), not only table fields (field:). The id prefix tells them apart and is authoritative; Newly scanned parameter nodes have meta.kind = param; the node alone does not prove a parameter declaration.
 - **field-path-varies**: r.field_path does not mean the same thing on every edge type: usually <model>.<field>, but an expression on PassesParam / ActionSetsParam, a page path on ActionNavigates / EmbedsPage, a table path on DataflowInput / DataflowOutput. See each edge type's field_path_meaning.
+- **actions-run-in-order**: When an event fires, the component's actions with that triggerType run in meta.order, each after the previous one succeeded. Only an action with enabled "condition" can change this, through waitPrev and waitStatus. Actions with enabled "false" are skipped and take no part in the order. Read order, enabled, conditionExp, waitPrev, waitStatus and title together before describing the steps of a button.
 - **model-filters-are-conditions**: Filters configured on a model are Condition nodes owned by that model (DependsOn edge with meta.operation = Conditions, json_path starting with sources[...].filter). Read their raw_expr for the filter fields and values.
-- **portals-publish-and-decide-the-device**: Only a portal publishes a page: look for an incoming OpensPage edge with meta.visibility other than hidden. meta.device on that edge says desktop or mobile; a page listed by both kinds of portal is on both. File names and suffixes such as _H5 say nothing about either.
+- **portals-list-pages-and-decide-the-device**: An incoming OpensPage edge with meta.visibility other than hidden means a portal menu lists the page; meta.device on that edge says desktop or mobile, and a page listed by both kinds of portal is on both. File names and suffixes such as _H5 say nothing about the device. A page without such an edge is not unpublished or unused: business systems built from .spg pages leave many pages out of the portal on purpose and open them from another page (ActionNavigates, EmbedsPage) or by a direct link. Treating 'listed by a portal' as 'published' is a convention of some projects, for example a search over dashboards; do not assume it.
 - **expressions-are-not-metrics**: A dashboard or report expression is a fact about that page: what it computes, from which fields, under which filters. The graph does not say which expressions are business metrics or whether two expressions mean the same metric. For the full calculation, combine the expression's own Condition node, the ComponentFilter and HavingFilter conditions next to it, the SourceFilterExp conditions of its source, and the filter controls that reach it.
 - **scripts-are-listed-not-read**: Script nodes and their ExecutesScript / LinksScript edges say that a script exists and who points at it. Nothing in the scan says what a script reads, writes or changes: a script without further edges is not known to be harmless, and a page whose script action is bound may still have its components changed at run time.
 
@@ -637,6 +643,12 @@ A webAPI action, a dataflow Script node or a script import points at a backend s
   `MATCH (a:Node)-[r:FieldWrite]->(f:Node) WHERE r.meta CONTAINS '"operation":"ActionWrites"' RETURN a.id, f.id`
 - Which page does each link action open:
   `MATCH (a:Node)-[r:ActionNavigates]->(p:Node) RETURN a.id, p.id`
+- What does a button do: its actions, then what each one touches (replace the id; sort the rows by order in meta):
+  `MATCH (c:Node)-[:Triggers]->(a:Node)-[r]->(t:Node) WHERE c.id = 'comp:app/order.spg|button1' RETURN a.name, a.meta, type(r), t.id, r.field_path`
+- Which actions are switched off:
+  `MATCH (c:Node)-[:Triggers]->(a:Node) WHERE a.meta CONTAINS '"enabled":"false"' RETURN c.id, a.id, a.meta`
+- What is a database column called, and how is it defined (replace the id):
+  `MATCH (u:Node)-[:FieldAlias]->(d:Node) WHERE u.id = 'field:orders.order_no' RETURN d.name, d.meta`
 - Which script function does each page action call:
   `MATCH (a:Node)-[r:LinksScript|ExecutesScript]->(s:Node) WHERE a.node_type = 'Action' RETURN a.id, s.path, r.field_path`
 - Which tables does each dataflow read from:
@@ -645,7 +657,7 @@ A webAPI action, a dataflow Script node or a script import points at a backend s
   `MATCH (u:Node)-[r:UiToTable]->(m:Node) WHERE m.id = 'model:orders' RETURN u.id, r.field_path`
 - Which expressions use a field, and where (replace the id):
   `MATCH (c:Node)-[:DependsOn]->(f:Node) WHERE c.node_type = 'Condition' AND f.id = 'field:orders.amount' RETURN c.id, c.meta`
-- Which pages do portals publish, and on which device:
+- Which pages do portals list, and on which device:
   `MATCH (p:Node)-[r:OpensPage]->(t:Node) RETURN p.id, t.id, r.meta`
 - Which filters are configured on models:
   `MATCH (c:Node) WHERE c.node_type = 'Condition' AND c.id CONTAINS '#filter#' RETURN c.id, c.meta`

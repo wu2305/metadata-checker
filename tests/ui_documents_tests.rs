@@ -488,3 +488,50 @@ fn components_and_actions_trace_back_to_their_dashboard() {
         assert_eq!(page.map(|page| page.id).as_deref(), Some(SALES), "{id}");
     }
 }
+
+/// 目的：看板里停用的动作同样只留下节点；动作的顺序和名称也记录下来。
+#[test]
+fn a_switched_off_dashboard_action_has_no_effects() {
+    fn change_action(node: &mut Value, id: &str, change: &dyn Fn(&mut Value)) {
+        match node {
+            Value::Array(items) => items
+                .iter_mut()
+                .for_each(|item| change_action(item, id, change)),
+            Value::Object(object) => {
+                if object.contains_key("actionType") && object.get("id") == Some(&json!(id)) {
+                    return change(node);
+                }
+                object
+                    .values_mut()
+                    .for_each(|value| change_action(value, id, change));
+            }
+            _ => {}
+        }
+    }
+    for backend in BACKENDS {
+        let workspace = Workspace::new("switched-off", backend);
+        let effects = |graph: &Graph| {
+            let action = "action:ana/sales.dash|kpi1|action2";
+            graph
+                .edges
+                .iter()
+                .filter(|edge| edge.from == action)
+                .count()
+        };
+        assert!(effects(&workspace.scan()) > 0, "{backend}");
+        workspace.edit("ana/sales.dash", |document| {
+            change_action(document, "action2", &|action| {
+                action["enabled"] = json!("false");
+                action["name"] = json!("设置月份");
+            });
+        });
+        let graph = workspace.scan();
+        assert_eq!(effects(&graph), 0, "{backend}");
+        let meta = graph.meta("action:ana/sales.dash|kpi1|action2");
+        assert_eq!(meta["enabled"], json!("false"));
+        assert_eq!(meta["title"], json!("设置月份"));
+        assert_eq!(meta["order"], json!(2));
+        let first = graph.meta("action:ana/sales.dash|kpi1|action1");
+        assert_eq!(first["enabled"], json!("true"));
+    }
+}
