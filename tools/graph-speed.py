@@ -139,8 +139,10 @@ def run_round(binary, probe_binary, project, page, keyword, record, facts):
             elapsed, _, report = build(binary, project, db)
         finally:
             page.write_bytes(original)
-        if report["dirty"] != 1:
-            fail("the one-page build found %d changed files, expected 1" % report["dirty"])
+        if not report["dirty"]:
+            fail("the one-page build did not notice the change")
+        # 引用这一页的页面也要重读，所以会多于 1
+        facts["files read again after a one-page change"] = report["dirty"]
         record("one-page build", elapsed)
 
         probe = Probe(probe_binary, db)

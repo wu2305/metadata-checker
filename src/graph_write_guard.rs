@@ -20,10 +20,10 @@
 //! 两处都找不到时底层存储本来就会因端点缺失而丢弃这条边（既有契约），没有东西落盘，
 //! 因此只核对不依赖端点的项（边类型已登记、`meta` 键）。
 
-use crate::graph::{Edge, Node, NodeType};
+use crate::graph::{Edge, EdgeType, Node, NodeType};
 use crate::graph_schema::{self, GraphSchema};
 use crate::graph_store::{GraphStoreError, GraphStoreResult, GraphWriteStore};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 带契约校验的写入包装。
 ///
@@ -35,6 +35,8 @@ pub struct SchemaGuard<'a> {
     source_file: &'a str,
     /// 本次处理内 upsert 过的节点类型（边端点解析的快速路径）。
     node_types: HashMap<String, NodeType>,
+    /// 本次处理内写过的边，见 [`Self::has_edge`]。
+    edges: HashSet<(String, String, EdgeType)>,
 }
 
 impl<'a> SchemaGuard<'a> {
@@ -55,7 +57,14 @@ impl<'a> SchemaGuard<'a> {
             schema,
             source_file,
             node_types: HashMap::new(),
+            edges: HashSet::new(),
         }
+    }
+
+    /// 本次处理内是否已写过这条边，不论它的 `field_path` 与 `meta`。
+    pub fn has_edge(&self, from: &str, to: &str, edge_type: &EdgeType) -> bool {
+        self.edges
+            .contains(&(from.to_string(), to.to_string(), edge_type.clone()))
     }
 
     /// 节点类型：先看本次处理写过的，再问底层存储，并把答案记进缓存。
@@ -111,6 +120,8 @@ impl GraphWriteStore for SchemaGuard<'_> {
             from_type.as_ref(),
             to_type.as_ref(),
         ))?;
+        self.edges
+            .insert((edge.from.clone(), edge.to.clone(), edge.edge_type.clone()));
         self.inner.add_edge(edge)
     }
 

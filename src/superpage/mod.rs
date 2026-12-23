@@ -679,6 +679,7 @@ fn json_scalar_to_string(value: &serde_json::Value) -> Option<String> {
 // ============================================================
 
 mod expr_ast;
+pub mod references;
 pub use expr_ast::ExprDiagnostic;
 pub use expr_ast::ExprParseResult;
 pub use expr_ast::parse_expression_ast;

@@ -7,7 +7,12 @@
     "related_pages_count": 1,
     "upstream_count": 0
   },
-  "diagnostics": [],
+  "diagnostics": [
+    {
+      "code": "SCANNER_UNRESOLVED_REFERENCE",
+      "severity": "Warning"
+    }
+  ],
   "evidence": [
     {
       "claim": "Context closure around comp:app/actions_test.spg|button1 with depth 1",

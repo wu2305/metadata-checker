@@ -3,7 +3,12 @@
     "inputs_count": 1,
     "outputs_count": 1
   },
-  "diagnostics": [],
+  "diagnostics": [
+    {
+      "code": "SCANNER_UNRESOLVED_REFERENCE",
+      "severity": "Warning"
+    }
+  ],
   "evidence": [
     {
       "claim": "DataFlow model:dataflow_output has 1 inputs",
