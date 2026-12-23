@@ -102,6 +102,13 @@ const KEY_OWNERSHIP_SCHEMA_VERSION: &str = "ownership_schema_version";
 const KEY_OWNERSHIP_LEDGER_VERSION: &str = "ownership_ledger_version";
 const KEY_PROJECT_BINDING_SCHEMA_VERSION: &str = "project_binding_schema_version";
 const KEY_PROJECT_BINDING: &str = "project_binding";
+/// 4 个归属标记的固定读取与校验顺序
+const OWNERSHIP_MARKER_KEYS: [&str; 4] = [
+    KEY_OWNERSHIP_SCHEMA_VERSION,
+    KEY_OWNERSHIP_LEDGER_VERSION,
+    KEY_PROJECT_BINDING_SCHEMA_VERSION,
+    KEY_PROJECT_BINDING,
+];
 /// meta key 前缀：来源账本（`origin_file:{来源文件路径}`）
 const PREFIX_OWNERSHIP_LEDGER: &str = "origin_file:";
 
@@ -131,13 +138,7 @@ fn ownership_ledger_key(origin_file: &str) -> String {
 /// 抽成函数而不是散在匹配分支里：写入侧（`sync_ownership_records` 的删除阶段）
 /// 和读取侧（`load_state_record`）必须认同同一组 key，两处各抄一份清单迟早分叉。
 fn is_ownership_marker_key(key: &str) -> bool {
-    matches!(
-        key,
-        KEY_OWNERSHIP_SCHEMA_VERSION
-            | KEY_OWNERSHIP_LEDGER_VERSION
-            | KEY_PROJECT_BINDING_SCHEMA_VERSION
-            | KEY_PROJECT_BINDING
-    )
+    OWNERSHIP_MARKER_KEYS.contains(&key)
 }
 
 /// 构造一条 ownership 拒载错误。
@@ -177,6 +178,155 @@ const GQL_READ_LEAD_KEYWORDS: &[&str] = &["MATCH", "OPTIONAL", "UNWIND", "FOR", 
 
 /// 单条 GQL 查询的字节上限。查询文本来自 LLM，过长的输入没有合法用途。
 const GQL_MAX_QUERY_BYTES: usize = 16 * 1024;
+
+/// 严格校验 4 个 marker（顺序同 [`OWNERSHIP_MARKER_KEYS`]）与给定绑定是否匹配。
+///
+/// 判定顺序刻意与 redb `validate_ownership_markers` 一致：先版本、再绑定、
+/// 最后完整性。先报版本是因为「版本不认识」比「绑定不对」更靠上游——版本
+/// 都不认识时谈绑定没有意义。
+fn check_ownership_markers(
+    [ownership, ledger_version, binding_schema, project]: [Option<String>; 4],
+    binding: &ProjectBinding,
+) -> GraphStoreResult<()> {
+    // 1) ownership schema 版本。缺失或不是当前值一律 STALE：旧实验库的
+    //    `ownership_schema_version=1` 没有可证明的账本，不得认作当前格式。
+    ensure_marker(
+        ownership.as_deref() == Some(OWNERSHIP_SCHEMA_VERSION.to_string().as_str()),
+        "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership schema marker is missing or incompatible",
+    )?;
+    // 2) 账本载荷版本。marker 存在但账本版本缺失/不符，说明 marker 与账本
+    //    不是同一版代码写的，账本内容不可解析。
+    ensure_marker(
+        ledger_version.as_deref() == Some(OWNERSHIP_LEDGER_VERSION.to_string().as_str()),
+        "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership ledger version marker is missing or incompatible",
+    )?;
+    // 3) 绑定 schema 版本。它是「绑定记录本身可解释」的前提。
+    ensure_marker(
+        binding_schema.as_deref() == Some(PROJECT_BINDING_SCHEMA_VERSION.to_string().as_str()),
+        "GRAPH_OWNERSHIP_SCHEMA_STALE: project binding schema marker is missing or incompatible",
+    )?;
+    // 4) 绑定值。缺 marker 报 REQUIRED（用绑定入口打开没有绑定的库），
+    //    绑定值不同报 MISMATCH（跨项目打开别人构建的库）。
+    let project = project.ok_or_else(|| {
+        ownership_stale("GRAPH_PROJECT_BINDING_REQUIRED: use a project-bound entry point")
+    })?;
+    ensure_marker(
+        project == binding.as_str(),
+        "GRAPH_PROJECT_BINDING_MISMATCH: open with the original project binding",
+    )?;
+    Ok(())
+}
+
+/// 有任何 marker 就说明库声明过项目归属，未绑定入口一律拒载。
+fn reject_unbound_markers(markers: &[Option<String>; 4]) -> GraphStoreResult<()> {
+    if markers.iter().any(Option::is_some) {
+        return Err(ownership_stale(
+            "GRAPH_PROJECT_BINDING_REQUIRED: this graph declares project ownership; open it with its project binding (open_with_ownership / open_read_only_with_ownership)",
+        ));
+    }
+    Ok(())
+}
+
+/// 在只读会话里执行一条 GQL；两道只读闸的说明见 `GrafeoGraphStore::query_gql_read_only`。
+fn run_gql_read_only(db: &GrafeoDB, query: &str, max_rows: usize) -> Result<GqlRows, GqlError> {
+    check_gql_read_only_shape(query)?;
+    let session = db.session_with_role(Role::ReadOnly);
+    let result = session
+        .execute(query)
+        .map_err(|err| classify_gql_error(&err))?;
+    let total_rows = result.row_count();
+    let rows = result
+        .rows()
+        .iter()
+        .take(max_rows)
+        .map(|row| row.iter().map(gql_value_to_json).collect())
+        .collect();
+    Ok(GqlRows {
+        columns: result.columns.clone(),
+        rows,
+        total_rows,
+        truncated: total_rows > max_rows,
+    })
+}
+
+/// 只为执行 GQL 打开的图库。
+///
+/// `GrafeoGraphStore` 打开时要还原查找表并解析全部来源账本，关闭时要把整库重写一遍；
+/// 账本占真实图库的大半，而 GQL 两样都用不到。这里以文件级只读打开：不解析账本，
+/// 关闭不写盘，多个查询进程可以同时读，路径写错时报错而不是新建一个空库。
+pub struct GrafeoQueryReader {
+    db: GrafeoDB,
+}
+
+impl GrafeoQueryReader {
+    /// 打开 `db_path` 当前生效的一代；归属校验与 `GrafeoGraphStore` 的打开入口同口径。
+    pub fn open_active(db_path: &Path, binding: Option<&ProjectBinding>) -> GraphStoreResult<Self> {
+        let path = crate::grafeo_generation::ActivePointer::for_database(db_path)
+            .resolve_candidate()
+            .map_err(|err| GraphStoreError::OpenFailed {
+                path: db_path.display().to_string(),
+                reason: err.to_string(),
+            })?
+            .unwrap_or_else(|| db_path.to_path_buf());
+
+        // 引擎的只读打开不回放 WAL，也不提示有 WAL：写者异常退出时，已提交但还没并入
+        // 主文件的内容会悄悄缺失。只有这种库才走读写打开，由引擎回放。
+        if wal_path(&path).exists() {
+            let store = match binding {
+                Some(binding) => GrafeoGraphStore::open_with_ownership(&path, binding)?,
+                None => GrafeoGraphStore::open(&path)?,
+            };
+            return Ok(Self { db: store.db });
+        }
+
+        let db = GrafeoDB::open_read_only(&path).map_err(|err| GraphStoreError::OpenFailed {
+            path: path.display().to_string(),
+            reason: err.to_string(),
+        })?;
+        db.create_property_index(PROP_ID);
+        let reader = Self { db };
+        let markers = reader.ownership_markers()?;
+        match binding {
+            Some(binding) => check_ownership_markers(markers, binding)?,
+            None => reject_unbound_markers(&markers)?,
+        }
+        Ok(reader)
+    }
+
+    /// 与 `GrafeoGraphStore::query_gql_read_only` 相同的只读边界。
+    pub fn query_gql_read_only(&self, query: &str, max_rows: usize) -> Result<GqlRows, GqlError> {
+        run_gql_read_only(&self.db, query, max_rows)
+    }
+
+    fn ownership_markers(&self) -> GraphStoreResult<[Option<String>; 4]> {
+        let mut markers = [None, None, None, None];
+        for (marker, key) in markers.iter_mut().zip(OWNERSHIP_MARKER_KEYS) {
+            let query = format!(
+                "MATCH (s:{LABEL_INDEX_STATE}) WHERE s.{PROP_STATE_KEY} = '{key}' RETURN s.{PROP_STATE_VALUE}"
+            );
+            let result =
+                self.db
+                    .session()
+                    .execute(&query)
+                    .map_err(|err| GraphStoreError::Corrupted {
+                        reason: format!("读取归属标记 {key} 失败：{err}"),
+                    })?;
+            *marker = result
+                .rows()
+                .first()
+                .and_then(|row| row.first())
+                .and_then(|value| value.as_str().map(str::to_string));
+        }
+        Ok(markers)
+    }
+}
+
+/// 引擎放在单文件库旁边的 WAL 目录；正常关闭时由引擎删除。
+fn wal_path(db_path: &Path) -> PathBuf {
+    let mut path = db_path.as_os_str().to_owned();
+    path.push(".wal");
+    PathBuf::from(path)
+}
 
 /// 引擎之外的第二道闸：拦截「不改图、但越出图本身」的语句形态。
 ///
@@ -569,12 +719,7 @@ impl GrafeoGraphStore {
     /// 就能读。这是 spec `2026-09-21-project-binding-gate-design.md` 第 3 条
     /// 「未绑定 open / readonly / scanner 不能访问绑定库」的落地位置。
     fn reject_unbound_open_of_owned_database(&self) -> GraphStoreResult<()> {
-        if self.disk_ownership_markers().iter().any(Option::is_some) {
-            return Err(ownership_stale(
-                "GRAPH_PROJECT_BINDING_REQUIRED: this graph declares project ownership; open it with its project binding (open_with_ownership / open_read_only_with_ownership)",
-            ));
-        }
-        Ok(())
+        reject_unbound_markers(&self.disk_ownership_markers())
     }
 
     // ------------------------------------------------------------------
@@ -688,12 +833,7 @@ impl GrafeoGraphStore {
             let node = self.db.session().get_node(node_id)?;
             read_text(|prop| node.get_property(prop).cloned(), PROP_STATE_VALUE)
         };
-        [
-            read(KEY_OWNERSHIP_SCHEMA_VERSION),
-            read(KEY_OWNERSHIP_LEDGER_VERSION),
-            read(KEY_PROJECT_BINDING_SCHEMA_VERSION),
-            read(KEY_PROJECT_BINDING),
-        ]
+        OWNERSHIP_MARKER_KEYS.map(read)
     }
 
     /// 库里是否已有任何持久化内容（节点、边、侧状态、账本都算）。
@@ -764,40 +904,8 @@ impl GrafeoGraphStore {
     }
 
     /// 严格校验磁盘上的 marker 与本句柄的绑定是否匹配。
-    ///
-    /// 判定顺序刻意与 redb `validate_ownership_markers` 一致：先版本、再绑定、
-    /// 最后完整性。先报版本是因为「版本不认识」比「绑定不对」更靠上游——版本
-    /// 都不认识时谈绑定没有意义。
     fn validate_ownership_markers(&self, binding: &ProjectBinding) -> GraphStoreResult<()> {
-        let [ownership, ledger_version, binding_schema, project] = self.disk_ownership_markers();
-
-        // 1) ownership schema 版本。缺失或不是当前值一律 STALE：旧实验库的
-        //    `ownership_schema_version=1` 没有可证明的账本，不得认作当前格式。
-        ensure_marker(
-            ownership.as_deref() == Some(OWNERSHIP_SCHEMA_VERSION.to_string().as_str()),
-            "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership schema marker is missing or incompatible",
-        )?;
-        // 2) 账本载荷版本。marker 存在但账本版本缺失/不符，说明 marker 与账本
-        //    不是同一版代码写的，账本内容不可解析。
-        ensure_marker(
-            ledger_version.as_deref() == Some(OWNERSHIP_LEDGER_VERSION.to_string().as_str()),
-            "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership ledger version marker is missing or incompatible",
-        )?;
-        // 3) 绑定 schema 版本。它是「绑定记录本身可解释」的前提。
-        ensure_marker(
-            binding_schema.as_deref() == Some(PROJECT_BINDING_SCHEMA_VERSION.to_string().as_str()),
-            "GRAPH_OWNERSHIP_SCHEMA_STALE: project binding schema marker is missing or incompatible",
-        )?;
-        // 4) 绑定值。缺 marker 报 REQUIRED（用绑定入口打开没有绑定的库），
-        //    绑定值不同报 MISMATCH（跨项目打开别人构建的库）。
-        let project = project.ok_or_else(|| {
-            ownership_stale("GRAPH_PROJECT_BINDING_REQUIRED: use a project-bound entry point")
-        })?;
-        ensure_marker(
-            project == binding.as_str(),
-            "GRAPH_PROJECT_BINDING_MISMATCH: open with the original project binding",
-        )?;
-        Ok(())
+        check_ownership_markers(self.disk_ownership_markers(), binding)
     }
 
     /// upsert 一条账本记录（`origin_file:` 前缀 + 来源文件路径）
@@ -931,24 +1039,7 @@ impl GrafeoGraphStore {
     ///
     /// 查询超时沿用引擎默认（30 秒），超时报 `GQL_QUERY_TIMEOUT`。
     pub fn query_gql_read_only(&self, query: &str, max_rows: usize) -> Result<GqlRows, GqlError> {
-        check_gql_read_only_shape(query)?;
-        let session = self.db.session_with_role(Role::ReadOnly);
-        let result = session
-            .execute(query)
-            .map_err(|err| classify_gql_error(&err))?;
-        let total_rows = result.row_count();
-        let rows = result
-            .rows()
-            .iter()
-            .take(max_rows)
-            .map(|row| row.iter().map(gql_value_to_json).collect())
-            .collect();
-        Ok(GqlRows {
-            columns: result.columns.clone(),
-            rows,
-            total_rows,
-            truncated: total_rows > max_rows,
-        })
+        run_gql_read_only(&self.db, query, max_rows)
     }
 
     /// 建索引并包装成 store。`id` 属性索引是直写路径的前提：
