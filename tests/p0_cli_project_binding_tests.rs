@@ -109,6 +109,37 @@ fn grafeo_build_graph_saves_and_updates_a_non_empty_project() {
         serde_json::json!([["comp:a.spg|canvas"], ["comp:a.spg|first"]])
     );
 
+    // 无改动的重建不得留下多余的图库副本。
+    let files = || {
+        let mut names: Vec<_> = std::fs::read_dir(&project_dir)
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let after_first = files();
+    assert_eq!(build()["dirty"], 0);
+    assert_eq!(files(), after_first);
+
+    // 失败的重建同样不留副本，已生效的图照常可查。
+    std::fs::write(
+        project_dir.join("bad.tbl"),
+        r#"{"properties":{"dbTableName":"t"},"dimensions":[{"name":"","dbfield":"x"}]}"#,
+    )
+    .expect("write invalid table");
+    assert!(
+        !run_build_graph(&project_dir, Some(project_ref))
+            .status
+            .success()
+    );
+    std::fs::remove_file(project_dir.join("bad.tbl")).expect("remove invalid table");
+    assert_eq!(files(), after_first);
+    assert_eq!(
+        components(),
+        serde_json::json!([["comp:a.spg|canvas"], ["comp:a.spg|first"]])
+    );
+
     std::fs::write(project_dir.join("a.spg"), page("second")).expect("rewrite page");
     assert_eq!(build()["dirty"], 1);
     assert_eq!(

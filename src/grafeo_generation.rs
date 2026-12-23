@@ -298,7 +298,8 @@ pub fn stable_digest<T: Serialize>(value: &T) -> Result<String, GenerationError>
 }
 
 #[cfg(feature = "grafeo-store")]
-fn manifest_path(candidate: &Path) -> PathBuf {
+/// 候选图库旁边的 manifest 文件。
+pub(crate) fn manifest_path(candidate: &Path) -> PathBuf {
     candidate.with_extension("manifest.json")
 }
 
