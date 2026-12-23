@@ -2167,6 +2167,67 @@ pub fn process_spg_file_in_catalog(
         }
     }
 
+    // 先注册 dwtable 来源；条件可能是该局部模型在页面上的唯一引用。
+    for source in &meta.sources {
+        if source.model_type.as_deref() != Some("dwtable") {
+            continue;
+        }
+        let Some(ref path) = source.path else {
+            continue;
+        };
+
+        // Extract physical table name from path like "$DATA:/主数据/fact_qwSidebar.tbl"
+        let physical_table = std::path::Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path);
+        // 局部实体与物理实体分别构造身份：二者同名时也不得塌成一个节点，
+        // 否则边会退化成自环（source id == 物理表名 的典型场景）。
+        let model_id = scope.model_id(&source.id)?;
+        let physical_model_id = scope.physical_model_id(physical_table)?;
+        scope.add_node(
+            graph,
+            &model_id,
+            NodeType::Model,
+            path.clone(),
+            source.id.clone(),
+            Some(serde_json::json!({
+                "modelType": "dwtable",
+                "sourcePath": path,
+            })),
+        )?;
+        if !node_ids.contains(&model_id) {
+            node_ids.insert(model_id.clone());
+        }
+        // 写入端会保留已有 DataFlow/App modelType，避免物理表占位覆盖真实模型。
+        scope.add_node(
+            graph,
+            &physical_model_id,
+            NodeType::Model,
+            path.clone(),
+            physical_table.to_string(),
+            Some(serde_json::json!({"modelType": "PhysicalTable", "sourcePath": path})),
+        )?;
+        // 同名时局部与物理仍是两个节点，边是有向的两个方向、不是自环
+        add_edge_with_meta(
+            graph,
+            &model_id,
+            &physical_model_id,
+            EdgeType::DataflowInput,
+            Some(path.clone()),
+            None,
+        )?;
+        // 建立反向边，使 BFS 能从物理表回溯到局部模型
+        add_edge_with_meta(
+            graph,
+            &physical_model_id,
+            &model_id,
+            EdgeType::DataflowOutput,
+            Some(path.clone()),
+            None,
+        )?;
+    }
+
     // 写入 condition 节点和依赖边
     let conditions = crate::conditions::scan_conditions(&meta, Some(rel_path));
     for cond in &conditions {
@@ -2370,67 +2431,6 @@ pub fn process_spg_file_in_catalog(
                 Some(trc_edge_meta),
             )?;
         }
-    }
-
-    // Process dwtable sources: establish DataflowInput from local model to physical table
-    for source in &meta.sources {
-        if source.model_type.as_deref() != Some("dwtable") {
-            continue;
-        }
-        let Some(ref path) = source.path else {
-            continue;
-        };
-
-        // Extract physical table name from path like "$DATA:/主数据/fact_qwSidebar.tbl"
-        let physical_table = std::path::Path::new(path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(path);
-        // 局部实体与物理实体分别构造身份：二者同名时也不得塌成一个节点，
-        // 否则边会退化成自环（source id == 物理表名 的典型场景）。
-        let model_id = scope.model_id(&source.id)?;
-        let physical_model_id = scope.physical_model_id(physical_table)?;
-        scope.add_node(
-            graph,
-            &model_id,
-            NodeType::Model,
-            path.clone(),
-            source.id.clone(),
-            Some(serde_json::json!({
-                "modelType": "dwtable",
-                "sourcePath": path,
-            })),
-        )?;
-        if !node_ids.contains(&model_id) {
-            node_ids.insert(model_id.clone());
-        }
-        // 写入端会保留已有 DataFlow/App modelType，避免物理表占位覆盖真实模型。
-        scope.add_node(
-            graph,
-            &physical_model_id,
-            NodeType::Model,
-            path.clone(),
-            physical_table.to_string(),
-            Some(serde_json::json!({"modelType": "PhysicalTable", "sourcePath": path})),
-        )?;
-        // 同名时局部与物理仍是两个节点，边是有向的两个方向、不是自环
-        add_edge_with_meta(
-            graph,
-            &model_id,
-            &physical_model_id,
-            EdgeType::DataflowInput,
-            Some(path.clone()),
-            None,
-        )?;
-        // 建立反向边，使 BFS 能从物理表回溯到局部模型
-        add_edge_with_meta(
-            graph,
-            &physical_model_id,
-            &model_id,
-            EdgeType::DataflowOutput,
-            Some(path.clone()),
-            None,
-        )?;
     }
 
     // FileState.node_ids 落库口径要求跨后端字节一致：HashSet 枚举序依赖

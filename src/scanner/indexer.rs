@@ -48,8 +48,9 @@ pub struct IndexPlan {
 /// - 3：路径解析正确但目标文件不存在的页面引用也不建边、不造 Page 节点，改记
 ///   `SCANNER_UNRESOLVED_REFERENCE`；升级后的第一次扫描顺带清掉旧版本留下的无文件 Page。
 /// - 4：link 传参使用目标页的完整路径作为参数作用域；清理旧的页面名参数占位。
-/// - 5：表与内嵌数据流的度量（`measures`）也是字段；看板、报表、门户入图。
-const SCANNER_SEMANTICS_VERSION: u32 = 5;
+/// - 5：只被自身过滤引用的 dwtable 来源也有模型节点，过滤条件不再丢归属边。
+/// - 6：表与内嵌数据流的度量（`measures`）也是字段；看板、报表、门户入图。
+const SCANNER_SEMANTICS_VERSION: u32 = 6;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];

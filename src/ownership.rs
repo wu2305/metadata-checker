@@ -154,7 +154,12 @@ impl OwnershipLedgerSnapshot {
             self.project_binding == binding.as_str(),
             "GRAPH_PROJECT_BINDING_MISMATCH: ownership ledger belongs to another project"
         );
-        for (path, ledger) in &self.files {
+        Self::validate_files(&self.files)
+    }
+
+    /// 校验已绑定项目的内存账本，无需把内容复制到持久化快照。
+    pub(crate) fn validate_files(files: &BTreeMap<String, FileContributionLedger>) -> Result<()> {
+        for (path, ledger) in files {
             anyhow::ensure!(
                 path == &ledger.origin_file,
                 "GRAPH_OWNERSHIP_SCHEMA_STALE: ledger key does not match origin_file"
