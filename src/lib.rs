@@ -16,6 +16,8 @@ pub mod diff_refresh;
 pub mod explain;
 #[cfg(feature = "cli-local")]
 pub mod grafeo_generation;
+#[cfg(feature = "grafeo-store")]
+mod grafeo_ledger;
 pub mod graph;
 #[cfg(feature = "grafeo-store")]
 pub mod graph_grafeo;

@@ -270,6 +270,9 @@ pub struct GrafeoCommitManifest {
     pub checkpoint_digest: String,
     pub ownership_ledger_digest: Option<String>,
     pub diagnostics_digest: Option<String>,
+    /// 本代由哪些源文件、哪些内容建成（见 [`source_files_digest`]）；旧 manifest 没有这一项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_files_digest: Option<String>,
 }
 
 #[cfg(feature = "grafeo-store")]
@@ -295,6 +298,16 @@ pub fn stable_digest<T: Serialize>(value: &T) -> Result<String, GenerationError>
         ))
     })?;
     Ok(stable_digest_bytes(&bytes))
+}
+
+/// 源文件清单的摘要：逻辑路径与内容指纹，与枚举顺序无关。
+///
+/// 只看 manifest 就能判断「自上次构建以来没有文件变过」，不必为此打开图库。
+#[cfg(feature = "grafeo-store")]
+pub(crate) fn source_files_digest<'a>(
+    files: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<String, GenerationError> {
+    stable_digest(&files.collect::<std::collections::BTreeMap<_, _>>())
 }
 
 #[cfg(feature = "grafeo-store")]
@@ -407,6 +420,12 @@ fn commit_manifest(
         checkpoint_digest: stable_digest(&commit.checkpoint)?,
         ownership_ledger_digest,
         diagnostics_digest,
+        source_files_digest: Some(source_files_digest(
+            commit
+                .file_states
+                .iter()
+                .map(|(path, state)| (path.as_str(), state.file_hash.as_str())),
+        )?),
     })
 }
 
@@ -443,6 +462,14 @@ fn validate_manifest(
 pub fn reopen_complete_grafeo_candidate(
     pointer: &ActivePointer,
 ) -> Result<PathBuf, GenerationError> {
+    active_candidate_with_manifest(pointer).map(|(candidate, _)| candidate)
+}
+
+/// 当前生效的一代及其 manifest；两者对不上或内容不全时报错。
+#[cfg(feature = "grafeo-store")]
+pub(crate) fn active_candidate_with_manifest(
+    pointer: &ActivePointer,
+) -> Result<(PathBuf, GrafeoCommitManifest), GenerationError> {
     let candidate = pointer.resolve_candidate()?.ok_or_else(|| {
         GenerationError::InvalidPointer(
             "GRAPH_COMMIT_UNAVAILABLE: no active Grafeo generation".to_string(),
@@ -464,7 +491,7 @@ pub fn reopen_complete_grafeo_candidate(
         ))
     })?;
     validate_manifest(&active, &manifest)?;
-    Ok(candidate)
+    Ok((candidate, manifest))
 }
 
 /// Build a real Grafeo candidate, persist scanner entries/FileState/checkpoint into it,

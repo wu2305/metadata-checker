@@ -8,7 +8,8 @@ use crate::graph::{Edge, Node};
 use crate::graph_store::{GraphStore, edge_dedup_key};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 项目绑定准备格式版本，不代表来源账本已实现。
 ///
@@ -218,95 +219,97 @@ pub fn ledger_definition_conflicts(
 
 /// 将各来源贡献确定性地派生为当前图。
 ///
-/// 先收集定义、引用和完整事实，再一次性 upsert/add，避免扫描顺序决定
+/// 先收集定义、引用和完整事实，再一次性交给图库，避免扫描顺序决定
 /// 共享目标的最终 metadata；定义消失但引用仍在时，保留 PhysicalTable 占位。
 /// 同一 id 出现多个 Definition 时按确定性规则择一，但必须通过返回值报告冲突。
+///
+/// 支持 [`replace_graph`](crate::graph_store::GraphWriteStore::replace_graph) 的后端只写
+/// 变化的部分；其余后端清空后重写。
 pub fn rebuild_graph_from_ledgers(
     graph: &mut dyn GraphStore,
     ledgers: &BTreeMap<String, FileContributionLedger>,
 ) -> Result<Vec<OwnershipConflict>> {
-    let mut entities: HashMap<String, Vec<&EntityContribution>> = HashMap::new();
-    let mut edges: HashMap<crate::graph_store::EdgeFactKey, &EdgeContribution> = HashMap::new();
+    let nodes = desired_nodes(ledgers);
+    let edges = desired_edges(ledgers);
+    if !graph.replace_graph(&nodes, &edges)? {
+        let current_ids: Vec<String> = graph.iter_nodes()?.map(|node| node.id).collect();
+        graph.remove_nodes_by_ids(&current_ids)?;
+        for node in nodes {
+            graph.upsert_node(node.into_owned())?;
+        }
+        for edge in edges {
+            graph.add_edge(edge.clone())?;
+        }
+    }
+    Ok(ledger_definition_conflicts(ledgers))
+}
+
+/// 每个节点 id 在图里的最终内容，按 id 排序。
+fn desired_nodes(ledgers: &BTreeMap<String, FileContributionLedger>) -> Vec<Cow<'_, Node>> {
+    let mut entities: BTreeMap<&str, Vec<&EntityContribution>> = BTreeMap::new();
     for ledger in ledgers.values() {
         for contribution in &ledger.entities {
             entities
-                .entry(contribution.node.id.clone())
+                .entry(contribution.node.id.as_str())
                 .or_default()
                 .push(contribution);
         }
-        for contribution in &ledger.edges {
-            edges
-                .entry(edge_dedup_key(&contribution.edge))
-                .or_insert(contribution);
-        }
     }
-
-    let current_ids: Vec<String> = graph.iter_nodes()?.map(|node| node.id).collect();
-    graph.remove_nodes_by_ids(&current_ids)?;
-
-    let mut desired_nodes: Vec<Node> = entities
-        .into_iter()
-        .map(|(_, contributions)| {
-            let mut definitions: Vec<&EntityContribution> = contributions
+    entities
+        .into_values()
+        .filter_map(|contributions| {
+            let definition = contributions
                 .iter()
-                .copied()
                 .filter(|contribution| contribution.kind == ContributionKind::Definition)
-                .collect();
-            definitions.sort_by(|left, right| {
-                left.origin_file.cmp(&right.origin_file).then(
-                    serde_json::to_string(&left.node)
-                        .unwrap_or_default()
-                        .cmp(&serde_json::to_string(&right.node).unwrap_or_default()),
-                )
-            });
-            let node = definitions
-                .first()
-                .map(|contribution| contribution.node.clone())
-                .or_else(|| {
-                    contributions
-                        .iter()
-                        .find(|contribution| contribution.kind == ContributionKind::Reference)
-                        .map(|contribution| contribution.node.clone())
-                })
-                .expect("entity contribution must contain a node");
-            let has_definition = !definitions.is_empty();
-            if has_definition {
-                return node;
+                .min_by(|left, right| {
+                    left.origin_file
+                        .cmp(&right.origin_file)
+                        .then_with(|| sort_text(&left.node).cmp(&sort_text(&right.node)))
+                });
+            if let Some(definition) = definition {
+                return Some(Cow::Borrowed(&definition.node));
             }
-            if node.node_type == crate::graph::NodeType::Model {
-                let mut placeholder = node;
-                if let Some(meta) = placeholder
-                    .meta
-                    .as_mut()
-                    .and_then(|value| value.as_object_mut())
-                {
+            let node = &contributions
+                .iter()
+                .find(|contribution| contribution.kind == ContributionKind::Reference)?
+                .node;
+            if node.node_type != crate::graph::NodeType::Model {
+                return Some(Cow::Borrowed(node));
+            }
+            let mut placeholder = node.clone();
+            match placeholder
+                .meta
+                .as_mut()
+                .and_then(|value| value.as_object_mut())
+            {
+                Some(meta) => {
                     meta.insert("modelType".to_string(), serde_json::json!("PhysicalTable"));
-                } else {
+                }
+                None => {
                     placeholder.meta = Some(serde_json::json!({"modelType": "PhysicalTable"}));
                 }
-                return placeholder;
             }
-            node
+            Some(Cow::Owned(placeholder))
         })
-        .collect();
-    desired_nodes.sort_by(|left, right| left.id.cmp(&right.id));
-    for node in desired_nodes {
-        graph.upsert_node(node)?;
-    }
+        .collect()
+}
 
-    let mut desired_edges: Vec<Edge> = edges
-        .into_values()
-        .map(|contribution| contribution.edge.clone())
+/// 全部边事实，去重后按内容排序。
+fn desired_edges(ledgers: &BTreeMap<String, FileContributionLedger>) -> Vec<&Edge> {
+    let mut seen = HashSet::new();
+    let mut edges: Vec<&Edge> = ledgers
+        .values()
+        .flat_map(|ledger| &ledger.edges)
+        .map(|contribution| &contribution.edge)
+        .filter(|edge| seen.insert(edge_dedup_key(edge)))
         .collect();
-    desired_edges.sort_by(|left, right| {
-        serde_json::to_string(left)
-            .unwrap_or_default()
-            .cmp(&serde_json::to_string(right).unwrap_or_default())
-    });
-    for edge in desired_edges {
-        graph.add_edge(edge)?;
-    }
-    Ok(ledger_definition_conflicts(ledgers))
+    edges.sort_by_cached_key(|edge| sort_text(edge));
+    edges
+}
+
+/// 排序用的完整内容文本。
+fn sort_text<T: Serialize>(value: &T) -> String {
+    serde_json::to_string(value).expect("节点和边只含字符串键的 JSON，序列化不会失败")
 }
 
 #[cfg(test)]

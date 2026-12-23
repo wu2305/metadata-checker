@@ -242,13 +242,13 @@ fn ledger_from_parsed_content(
 /// 借用，直接编译不过；而把账本拆成独立参数又会让「重建用的图」和「回写到的
 /// 句柄」有分叉的可能。用一次借用，中间态最小。
 ///
-/// 账本重建**永远是全量**语义：`rebuild_graph_from_ledgers` 先清空整张图，
-/// 再由全部账本重新派生。因此本路径必须保证「清空后的图里没有账本之外的
-/// 事实」——`scan_store_body` 的 ownership 分支据此跳过 legacy 幽灵占位清理
+/// 账本重建**永远是全量**语义：`rebuild_graph_from_ledgers` 由全部账本重新派生
+/// 整张图，不在其中的内容一律删掉（Grafeo 只写差异，结果相同）。因此图里不会有账本之外的
+/// 事实——`scan_store_body` 的 ownership 分支据此跳过 legacy 幽灵占位清理
 /// 与孤儿参数清理（见那里的注释）。
 ///
 /// 无事务边界（grafeo）：`edge + storage` 特性集下没有 `begin_transaction`，
-/// 清图与重建之间崩溃会留下「图空/半新」而账本未动。
+/// 写图途中崩溃会留下半新的图而账本未动；候选文件不会生效，正在使用的图库不受影响。
 ///
 /// 这里**没有**自动收敛保证，边界要写清楚：`file_states` 是在重建之后才随
 /// `persist_index` 落盘的。若清图/重建中途失败、或 `persist_index` 失败，
@@ -1680,6 +1680,13 @@ impl ProjectIndexer {
                 // `open_with_ownership` 会校验绑定，走未绑定 `open` 会被自己的
                 // 拒载闸挡下。这条组合在 grafeo 上显式拒绝：允许它会写出一个
                 // 「4 个 marker 齐备却不带账本」的库，打开方式与库语义直接错配。
+                if let (Some(binding), true) = (project_binding, ownership_enabled) {
+                    if let Some(report) =
+                        Self::unchanged_grafeo_report(project_dir, db_path, binding)?
+                    {
+                        return Ok(report);
+                    }
+                }
                 return Self::scan_store_body(
                     ScanBackend::open_grafeo_candidate(
                         db_path,
@@ -1980,41 +1987,131 @@ impl ProjectIndexer {
             });
         }
 
-        let mut diagnostics = Self::merge_scanner_diagnostic_entries(
-            &backend
-                .store()
-                .load_scanner_diagnostic_entries()
-                .map_err(|err| anyhow!("{err}"))?,
-        )?;
         // no-op 轮也要如实报告当前账本状态中仍然存在的来源冲突。
         // 冲突是**持久状态**（随账本落库），不会因为这一轮没有文件变化而消失；
         // 只报「本轮重建产出的冲突」会让重启后的第一轮 no-op 扫描把冲突丢掉。
         // M59 S2 P2-2：`ownership_ledgers()` 在两个后端上同名同义，这里只读借用
         // 一次——`ledger_definition_conflicts` 只算不写，整表 `cloned()` 是纯浪费。
-        if ownership_enabled {
-            let store = backend.store();
+        let store = backend.store();
+        let conflicts = if ownership_enabled {
             let ledgers = store.ownership_ledgers().ok_or_else(|| {
                 anyhow!(
                     "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership 扫描要求句柄持有来源账本，但当前后端未启用 ownership"
                 )
             })?;
-            diagnostics.extend(ownership_conflict_diagnostics(
-                &crate::ownership::ledger_definition_conflicts(ledgers),
-            ));
-        }
+            crate::ownership::ledger_definition_conflicts(ledgers)
+        } else {
+            Vec::new()
+        };
+        Self::unchanged_report(
+            plan.discovered_count,
+            &store
+                .load_scanner_diagnostic_entries()
+                .map_err(|err| anyhow!("{err}"))?,
+            &conflicts,
+            (
+                store.node_count().map_err(|e| anyhow!("{e}"))?,
+                store.edge_count().map_err(|e| anyhow!("{e}"))?,
+            ),
+        )
+    }
+
+    /// 没有文件变化时的报告。诊断来自已落库的记录，不会随无变更构建消失（M58.3 F2）。
+    fn unchanged_report(
+        discovered_count: usize,
+        scanner_entries: &[(String, Vec<u8>)],
+        conflicts: &[crate::ownership::OwnershipConflict],
+        (node_count, edge_count): (usize, usize),
+    ) -> Result<crate::scanner::IndexReportWithDiagnostics> {
+        let mut diagnostics = Self::merge_scanner_diagnostic_entries(scanner_entries)?;
+        diagnostics.extend(ownership_conflict_diagnostics(conflicts));
         Ok(crate::scanner::IndexReportWithDiagnostics {
             report: IndexReport {
-                indexed: plan.discovered_count,
-                unchanged: plan.discovered_count - plan.dirty.len(),
-                dirty: plan.dirty.len(),
-                deleted: plan.deleted.len(),
+                indexed: discovered_count,
+                unchanged: discovered_count,
+                dirty: 0,
+                deleted: 0,
             },
-            // M58.3 PR1 refix（F2）：no-op 路径从库里 load 合并，
-            // 持久化的 scanner 诊断不再随无变更构建消失。
             diagnostics,
-            node_count: backend.store().node_count().map_err(|e| anyhow!("{e}"))?,
-            edge_count: backend.store().edge_count().map_err(|e| anyhow!("{e}"))?,
+            node_count,
+            edge_count,
         })
+    }
+
+    /// 自上次构建以来没有文件变过时，只读打开图库直接给出报告；否则返回 `None`。
+    ///
+    /// 完整流程要先复制图库、还原全部账本，丢弃时引擎还会把副本整个重写一遍。
+    ///
+    /// 这里任何一步读不出来都返回 `None` 而不报错：完整流程会再读同样的文件，由它给出
+    /// 正式的错误，两条路径不各报一套。
+    #[cfg(feature = "grafeo-store")]
+    fn unchanged_grafeo_report(
+        project_dir: &Path,
+        db_path: &Path,
+        project_binding: &ProjectBinding,
+    ) -> Result<Option<crate::scanner::IndexReportWithDiagnostics>> {
+        use crate::grafeo_generation::{
+            ActivePointer, active_candidate_with_manifest, source_files_digest,
+        };
+
+        let pointer = ActivePointer::for_database(db_path);
+        let Ok((candidate, manifest)) = active_candidate_with_manifest(&pointer) else {
+            return Ok(None);
+        };
+        // 有 WAL 说明上次写入没有正常关闭，内容要由读写打开来回放。
+        if manifest.source_files_digest.is_none()
+            || crate::graph_grafeo::wal_path(&candidate).exists()
+        {
+            return Ok(None);
+        }
+
+        let mut current = HashMap::new();
+        for path in Self::discover_files(project_dir)? {
+            let content = LocalStorageProvider.read_bytes(&path)?;
+            current.insert(
+                logical_path_of(&path, project_dir),
+                content_fingerprint(&content),
+            );
+        }
+        let digest = source_files_digest(
+            current
+                .iter()
+                .map(|(path, hash)| (path.as_str(), hash.as_str())),
+        )
+        .map_err(|err| anyhow!("{err}"))?;
+        if manifest.source_files_digest != Some(digest) {
+            return Ok(None);
+        }
+
+        let Ok(Some(state)) =
+            crate::graph_grafeo::GrafeoQueryReader::open_active(db_path, Some(project_binding))
+                .and_then(|reader| reader.build_state())
+        else {
+            return Ok(None);
+        };
+        // 摘要只是快速筛选，是否真的没有变化以库里的记录为准。
+        let same_files = state.file_states.len() == current.len()
+            && state
+                .file_states
+                .iter()
+                .all(|(path, saved)| current.get(path) == Some(&saved.file_hash));
+        let discovered: HashSet<String> = current.into_keys().collect();
+        let stale_diagnostics = stale_scanner_diagnostic_paths(
+            &state.scanner_entries,
+            &discovered,
+            &state.file_states,
+            &[],
+        );
+        if !same_files || !stale_diagnostics.is_empty() {
+            return Ok(None);
+        }
+        Self::unchanged_report(
+            discovered.len(),
+            &state.scanner_entries,
+            &state.conflicts,
+            (state.node_count, state.edge_count),
+        )
+        .map(Some)
     }
 
     /// M54：候选准备入口 — 打开候选 GraphDB、完成 diff/parse/apply、

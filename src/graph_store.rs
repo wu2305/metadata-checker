@@ -5,6 +5,7 @@
 
 use crate::graph::{Edge, FileState, Node};
 use crate::ownership::FileContributionLedger;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -311,6 +312,18 @@ pub trait GraphWriteStore {
     /// 增量扫描时边可以指向别的文件早已写入的节点，只看本次写过的节点不够。
     /// 只读取类型，不构造整个 `Node`（Grafeo 侧要解析 meta 文本，这里不需要）。
     fn node_type_of(&self, node_id: &str) -> GraphStoreResult<Option<crate::graph::NodeType>>;
+
+    /// 把整张图换成给定的节点和边，只写与现状不同的部分。
+    ///
+    /// 与「清空后逐条写入」结果相同：不在清单里的节点和边会被删掉，节点的 meta 直接覆盖、
+    /// 不与旧值合并。返回 `false` 表示后端没有实现、一个字都没写，由调用方清空重写。
+    fn replace_graph(
+        &mut self,
+        _nodes: &[Cow<'_, Node>],
+        _edges: &[&Edge],
+    ) -> GraphStoreResult<bool> {
+        Ok(false)
+    }
 }
 
 /// 来源账本（ownership）提交能力。
