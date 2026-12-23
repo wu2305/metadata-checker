@@ -8,8 +8,8 @@
 //! 交给 `build_query_model_output`，后者 `get_node` 精确查表。
 //!
 //! 新页面局部身份启用后：
-//! - 裸 `model:orders` 在只有页面局部模型时 ⇒ 精确查表落空（missing）；
-//! - 图中同时存在物理 `model:orders` 与局部 `model:app/a.spg|orders` 时 ⇒
+//! - 裸 `model:data/tables/orders.tbl` 在只有页面局部模型时 ⇒ 精确查表落空（missing）；
+//! - 图中同时存在物理 `model:data/tables/orders.tbl` 与局部 `model:app/a.spg|orders` 时 ⇒
 //!   精确查表**静默命中物理模型**，跨页/跨形态同名的事实被吞掉且不报歧义。
 //!
 //! 本文件钉住生产入口（`GraphRuntime::query` 的 `QueryModel` 命令）的独立预期，
@@ -237,9 +237,9 @@ fn bare_target_with_single_page_local_model_resolves() {
         &[
             (
                 "app/a.spg",
-                page_with_dwtable("ordersView", "tables/orders.tbl"),
+                page_with_dwtable("ordersView", "$DATA:/orders.tbl"),
             ),
-            ("tables/orders.tbl", table_json(&["order_id"])),
+            ("data/tables/orders.tbl", table_json(&["order_id"])),
         ],
     );
     let mut runtime = open_runtime(&db_path);
@@ -279,13 +279,13 @@ fn bare_target_with_same_local_name_on_two_pages_is_ambiguous() {
         &[
             (
                 "app/a.spg",
-                page_with_dwtable("ordersView", "tables/orders.tbl"),
+                page_with_dwtable("ordersView", "$DATA:/orders.tbl"),
             ),
             (
                 "app/b.spg",
-                page_with_dwtable("ordersView", "tables/orders.tbl"),
+                page_with_dwtable("ordersView", "$DATA:/orders.tbl"),
             ),
-            ("tables/orders.tbl", table_json(&["order_id"])),
+            ("data/tables/orders.tbl", table_json(&["order_id"])),
         ],
     );
     let mut runtime = open_runtime(&db_path);
@@ -331,13 +331,13 @@ fn scoped_target_hits_exactly_without_ambiguity() {
         &[
             (
                 "app/a.spg",
-                page_with_dwtable("orders", "tables/orders.tbl"),
+                page_with_dwtable("orders", "$DATA:/orders.tbl"),
             ),
             (
                 "app/b.spg",
-                page_with_dwtable("orders", "tables/orders.tbl"),
+                page_with_dwtable("orders", "$DATA:/orders.tbl"),
             ),
-            ("tables/orders.tbl", table_json(&["order_id"])),
+            ("data/tables/orders.tbl", table_json(&["order_id"])),
         ],
     );
     let mut runtime = open_runtime(&db_path);
@@ -364,7 +364,7 @@ fn scoped_target_hits_exactly_without_ambiguity() {
     );
 }
 
-/// 局部与物理同名：图里同时有 Physical `model:orders` 与页面局部
+/// 局部与物理同名：图里同时有 Physical `model:data/tables/orders.tbl` 与页面局部
 /// `model:app/a.spg|orders`。裸 target 必须报歧义，不得静默命中物理模型。
 #[test]
 fn bare_target_matching_both_local_and_physical_is_ambiguous() {
@@ -373,9 +373,9 @@ fn bare_target_matching_both_local_and_physical_is_ambiguous() {
         &[
             (
                 "app/a.spg",
-                page_with_dwtable("orders", "tables/orders.tbl"),
+                page_with_dwtable("orders", "$DATA:/orders.tbl"),
             ),
-            ("tables/orders.tbl", table_json(&["order_id"])),
+            ("data/tables/orders.tbl", table_json(&["order_id"])),
         ],
     );
     let mut runtime = open_runtime(&db_path);
@@ -383,7 +383,10 @@ fn bare_target_matching_both_local_and_physical_is_ambiguous() {
     let locals = model_ids(&runtime, ModelKind::PageLocal);
 
     assert!(
-        physical.iter().any(|id| id == "model:orders") && !locals.is_empty(),
+        physical
+            .iter()
+            .any(|id| id == "model:data/tables/orders.tbl")
+            && !locals.is_empty(),
         "前置失败：需要同名的物理模型与页面局部模型同时存在（physical={physical:?}, local={locals:?}）"
     );
 
@@ -405,7 +408,7 @@ fn field_and_model_kinds_do_not_cross_match() {
         "kind-isolation",
         &[
             ("app/a.spg", page_with_dataflow("ordersView", &["order_id"])),
-            ("tables/orders.tbl", table_json(&["order_id"])),
+            ("data/tables/orders.tbl", table_json(&["order_id"])),
         ],
     );
     let mut runtime = open_runtime(&db_path);
@@ -478,7 +481,7 @@ fn explain_condition_supplement_resolves_bare_legacy_target() {
         "explain-condition",
         &[
             ("app/a.spg", page_with_dataflow("ordersView", &["order_id"])),
-            ("tables/orders.tbl", table_json(&["order_id"])),
+            ("data/tables/orders.tbl", table_json(&["order_id"])),
         ],
     );
     let mut runtime = open_runtime(&db_path);
@@ -505,9 +508,9 @@ fn context_supplement_resolves_bare_legacy_target() {
         &[
             (
                 "app/a.spg",
-                page_with_dwtable("ordersView", "tables/orders.tbl"),
+                page_with_dwtable("ordersView", "$DATA:/orders.tbl"),
             ),
-            ("tables/orders.tbl", table_json(&["order_id"])),
+            ("data/tables/orders.tbl", table_json(&["order_id"])),
         ],
     );
     let mut runtime = open_runtime(&db_path);
@@ -534,7 +537,7 @@ fn explain_condition_supplement_reports_ambiguity() {
         &[
             ("app/a.spg", page_with_dataflow("ordersView", &["order_id"])),
             ("app/b.spg", page_with_dataflow("ordersView", &["order_id"])),
-            ("tables/orders.tbl", table_json(&["order_id"])),
+            ("data/tables/orders.tbl", table_json(&["order_id"])),
         ],
     );
     let mut runtime = open_runtime(&db_path);
@@ -562,9 +565,9 @@ fn target_not_found_suggests_find_command_matching_target_kind() {
         &[
             (
                 "app/a.spg",
-                page_with_dwtable("ordersView", "tables/orders.tbl"),
+                page_with_dwtable("ordersView", "$DATA:/orders.tbl"),
             ),
-            ("tables/orders.tbl", table_json(&["order_id"])),
+            ("data/tables/orders.tbl", table_json(&["order_id"])),
         ],
     );
     let mut runtime = open_runtime(&db_path);
@@ -692,9 +695,9 @@ fn dataflow_supplement_agrees_with_primary_on_ambiguous_target() {
         &[
             (
                 "app/a.spg",
-                page_with_dwtable("orders", "tables/orders.tbl"),
+                page_with_dwtable("orders", "$DATA:/orders.tbl"),
             ),
-            ("tables/orders.tbl", table_json(&["order_id"])),
+            ("data/tables/orders.tbl", table_json(&["order_id"])),
         ],
     );
     let binding = ProjectBinding::new("proj").expect("valid binding");
@@ -704,7 +707,8 @@ fn dataflow_supplement_agrees_with_primary_on_ambiguous_target() {
 
     // 前置：裸 `model:orders` 必须同时匹配局部与物理，才是歧义场景
     let local = "model:app/a.spg|orders";
-    let physical = "model:orders";
+    let physical = "model:data/tables/orders.tbl";
+    let bare = "model:orders";
     assert!(
         GraphReadStore::get_node(&graph, local)
             .expect("get")
@@ -719,8 +723,8 @@ fn dataflow_supplement_agrees_with_primary_on_ambiguous_target() {
     );
 
     // 主调用：如实报歧义
-    let primary = metadata_checker::query::build_query_model_output(&graph, physical, "normal")
-        .expect("primary");
+    let primary =
+        metadata_checker::query::build_query_model_output(&graph, bare, "normal").expect("primary");
     let primary_codes = diagnostic_codes(&primary);
     assert!(
         primary_codes.iter().any(|code| code == "AMBIGUOUS_TARGET"),
@@ -729,7 +733,7 @@ fn dataflow_supplement_agrees_with_primary_on_ambiguous_target() {
 
     // 补充调用：必须给出同一个结论，不得静默命中物理模型
     let supplement =
-        metadata_checker::query::build_query_dataflow_output(&graph, physical).expect("supplement");
+        metadata_checker::query::build_query_dataflow_output(&graph, bare).expect("supplement");
     let supplement_codes = diagnostic_codes(&supplement);
     assert!(
         supplement_codes
@@ -747,13 +751,13 @@ fn stdio_entry_uses_same_legacy_target_resolution() {
         &[
             (
                 "app/a.spg",
-                page_with_dwtable("ordersView", "tables/orders.tbl"),
+                page_with_dwtable("ordersView", "$DATA:/orders.tbl"),
             ),
             (
                 "app/b.spg",
-                page_with_dwtable("ordersView", "tables/orders.tbl"),
+                page_with_dwtable("ordersView", "$DATA:/orders.tbl"),
             ),
-            ("tables/orders.tbl", table_json(&["order_id"])),
+            ("data/tables/orders.tbl", table_json(&["order_id"])),
         ],
     );
     let mut runtime = open_runtime(&db_path);

@@ -12,7 +12,7 @@ mod page;
 mod portal;
 mod project;
 
-pub use project::{ModelFields, UiProject};
+pub use project::{ModelFields, TableUnresolved, UiProject};
 
 use crate::graph_identity::{self, NodeIdKind, page_local_node_id};
 use crate::scripts::ScriptCall;
@@ -89,37 +89,55 @@ impl UiKind {
     }
 }
 
+/// 表和列在图里怎样标识。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableIdentity {
+    /// 表是文件名，列是显示名。只用于没有绑定项目的旧图：不同文件夹里的同名表会混成一张。
+    Name,
+    /// 表是文件路径，列是数据库列名；两者都取自定义所在的文件，各自唯一。
+    File,
+}
+
 /// 一个数据模型的身份。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelTarget {
-    /// `model:` 之后的部分：物理表是文件名，页面内嵌数据流是 `<页面路径>|<来源 id>`。
+    /// `model:` 之后的部分：物理表见 [`TableIdentity`]，页面内嵌数据流是
+    /// `<页面路径>|<来源 id>`。
     pub local: String,
     /// 定义所在的文件。
     pub path: String,
     pub name: String,
+    pub identity: TableIdentity,
 }
 
 impl ModelTarget {
-    /// 物理表；身份规则与 `scanner/tbl.rs` 一致，取文件名（不含扩展名）。
-    pub fn physical(path: &str) -> Result<Self> {
-        let name = file_stem(path).to_string();
-        graph_identity::global_node_id(NodeIdKind::Model, &name)
+    /// 表文件定义的模型；`path` 是文件的逻辑路径，表扫描与所有引用者都由这里取得身份。
+    pub fn table(path: &str, identity: TableIdentity) -> Result<Self> {
+        let path = path.replace('\\', "/");
+        let name = file_stem(&path).to_string();
+        let local = match identity {
+            TableIdentity::Name => name.clone(),
+            TableIdentity::File => graph_identity::normalize_project_path(&path)?,
+        };
+        graph_identity::global_node_id(NodeIdKind::Model, &local)
             .with_context(|| format!("invalid model name for {path}"))?;
         Ok(Self {
-            local: name.clone(),
-            path: path.to_string(),
+            local,
+            path,
             name,
+            identity,
         })
     }
 
     /// 页面内嵌的数据流；归属页面，不与别页同名来源混同。
-    pub fn embedded(page: &str, source_id: &str) -> Result<Self> {
+    pub fn embedded(page: &str, source_id: &str, identity: TableIdentity) -> Result<Self> {
         graph_identity::page_local_node_id(NodeIdKind::Model, page, source_id)
             .with_context(|| format!("invalid source id {source_id} in {page}"))?;
         Ok(Self {
             local: format!("{page}|{source_id}"),
             path: page.to_string(),
             name: source_id.to_string(),
+            identity,
         })
     }
 
@@ -127,9 +145,61 @@ impl ModelTarget {
         format!("model:{}", self.local)
     }
 
-    pub fn field_node_id(&self, field: &str) -> String {
-        format!("field:{}.{field}", self.local)
+    /// 列的节点 id；`column` 是 [`columns`] 给出的标识。
+    pub fn field_node_id(&self, column: &str) -> String {
+        graph_identity::field_node_id(&self.local, column)
     }
+}
+
+/// 模型定义里的每一列和它的标识。`definition` 的度量须已并入 `dimensions`。
+///
+/// 按文件标识时取数据库列名：页面和报表引用列时写的就是它。没有写数据库列名，或同一个
+/// 数据库列名登记了两次时，用显示名。
+pub fn columns(definition: &Value, identity: TableIdentity) -> Vec<(String, &Value)> {
+    let mut used = std::collections::HashSet::new();
+    project::items(definition, "dimensions")
+        .filter_map(|column| {
+            let text = |key: &str| column.get(key).and_then(Value::as_str);
+            let name = text("name");
+            let key = match (identity, text("dbfield")) {
+                (TableIdentity::File, Some(dbfield))
+                    if !dbfield.is_empty()
+                        && !dbfield.contains('|')
+                        && used.insert(dbfield.to_lowercase()) =>
+                {
+                    dbfield
+                }
+                _ => name?,
+            };
+            Some((key.to_string(), column))
+        })
+        .collect()
+}
+
+/// 数据流读取的一张表。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowInput<'v> {
+    /// 引用在数据流所在对象里的位置。
+    pub json_path: String,
+    /// 源文件里的写法。
+    pub reference: &'v str,
+}
+
+/// 数据流各节点用 `moduleTablePath` 指定的表。
+pub fn flow_inputs(definition: &Value) -> Vec<FlowInput<'_>> {
+    let nodes = definition
+        .pointer("/dataFlow/nodes")
+        .and_then(Value::as_object);
+    nodes
+        .into_iter()
+        .flatten()
+        .filter_map(|(node_id, node)| {
+            Some(FlowInput {
+                json_path: format!("dataFlow.nodes.{node_id}.moduleTablePath"),
+                reference: node.get("moduleTablePath")?.as_str()?,
+            })
+        })
+        .collect()
 }
 
 /// 表达式里的一个名称指向的对象。
@@ -137,7 +207,10 @@ impl ModelTarget {
 pub enum Target {
     Field {
         model: Arc<ModelTarget>,
+        /// 列的标识，见 [`columns`]。
         field: String,
+        /// 列的显示名；表达式改写成给人看的写法时用它。
+        name: String,
     },
     /// 只提到模型，或模型的隐式列（如 `$ROWCOUNT`）。
     Model(Arc<ModelTarget>),

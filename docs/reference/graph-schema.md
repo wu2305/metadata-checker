@@ -59,13 +59,15 @@ A component inside a page, dashboard or report (including the canvas root, dialo
 
 ### Model
 
-A data model: a physical table (.tbl), a dataflow, a model referenced by a page, or an output table of a dataflow.
+A data model: a table file (.tbl, which may hold a dataflow), a source of one page, or a table in a database.
 
-- id: model:<name> | model:<page path>|<local name> (on .spg pages in ownership-bound graphs only, see notes; always on dashboards and reports)
-- path: Depends on where the node came from: the .tbl file path for a scanned table; the .spg path for a dataflow embedded in a page; the path as declared by the referring file for a referenced table (for example $DATA:/dir/x.tbl or ../x.tbl, not resolved to a file); '<name>.tbl' for an output table or an unresolved model. A declared or placeholder path is not evidence that the file exists.
+- id: model:<path of the .tbl file> (for example model:data/tables/sales/orders.tbl; name holds the file name, orders) | model:<page path>|<source id> (a source of one page) | model:db:<datasource>/<schema>.<table> (a table in a database; the schema is left out when the file names none) | model:<name> (only in a redb graph scanned without a project binding, see notes)
+- path: The .tbl file for a table file, the page for a source of a page, and 'database' for a table in a database. In a redb graph scanned without a project binding it can also be a path as written by a referring file, or a placeholder.
 - meta keys:
-  - `modelType` (string): Model kind: App or DataFlow (a scanned .tbl), PhysicalTable (output or referenced table), dwtable (a page source bound to a table), DataFlowDependency (listed in a dataflow's depends).
-  - `sourcePath` (string): Declared table path.
+  - `modelType` (string): Model kind: App or DataFlow (a scanned .tbl), DatabaseTable (a table in a database), dwtable (a page source bound to a table file). PhysicalTable and DataFlowDependency mark a table that was only referred to because its own file could not be read, or was not scanned.
+  - `sourcePath` (string): Table path as the page source writes it.
+  - `datasource` (string): DatabaseTable: the data source that holds the table.
+  - `dbSchema` (string): DatabaseTable: schema inside the data source.
   - `landed` (bool): Only present, and false, on an un-landed dataflow: a .tbl dataflow with an empty dbTableName, which fetches data on the fly and has no stored table (and no OutputsTo edge).
   - `dimensions` (array): Array of all field definitions, dimensions first and then measures (name, dbfield, dataType, isDimension, length).
   - `embeddedIn` (string): Page name, on a dataflow embedded in a page.
@@ -77,17 +79,17 @@ A data model: a physical table (.tbl), a dataflow, a model referenced by a page,
   - `nodeTablePaths` (object): Dataflow: table path per internal node.
   - `nodeTypes` (object): Dataflow: type per internal node.
   - `nodeUnionMaps` (object): Dataflow: union mappings per internal node.
-- notes: A physical table is model:<file name>. A source declared on a .spg page is a page-local model, model:<page path>|<local name>, in every graph scanned with a project binding, which includes every .grafeo scan. In a redb graph scanned without a binding, page source names are global instead: a source called model1 on two pages collapses into one node model:model1. On dashboards and reports a source bound to a table is not a node of its own: expressions point straight at the table and its fields, and the source id is kept on the UiToTable edge. Only a dataflow defined inside the dashboard or report is a page-local model.
+- notes: A table is identified by its file, because several folders can hold a file with the same name and different content. To find a table by name, match n.name (one row per file with that name) and read the path. The table in the database is another node: the file points at it with OutputsTo, and several files can point at the same one; its columns are on the files. A source declared on a .spg page is a page-local model. On dashboards and reports a source bound to a table is not a node of its own: expressions point straight at the table and its columns, and the source id is kept on the UiToTable edge; only a dataflow defined inside the dashboard or report is a page-local model. In a redb graph scanned without a project binding, tables and page sources are model:<name>, so tables with the same file name collapse into one node, and so do page sources with the same id.
 
 ### Field
 
 A table field, or a non-table symbol: a page parameter, a user property or a system variable.
 
-- id: field:<model>.<field> | field:<model>.* (stands for all fields of the model; target of loadData-style writes) | field:<page path>|<model>.<field> (field of a page-local model; see the Model notes) | param:<page path>|<param name> | param:<page name>/<param name> (legacy link parameter; not emitted by the current scanner) | user:<namespace>.<name> (the part after $; the namespace is usually user, but =$project.name gives user:project.name) | system:<name>
+- id: field:<path of the .tbl file>|<dbfield> (a column of a table; name holds the display name) | field:<page path>|<source id>.<dbfield> (a column used through, or defined by, a source of one page) | field:<path of the .tbl file>|* and field:<page path>|<source id>.* (stand for all columns; target of loadData-style writes) | field:<model>.<display name> (only in a redb graph scanned without a project binding; see the Model notes) | param:<page path>|<param name> | param:<page name>/<param name> (legacy link parameter; not emitted by the current scanner) | user:<namespace>.<name> (the part after $; the namespace is usually user, but =$project.name gives user:project.name) | system:<name>
 - path: The path of the model the field belongs to (the .tbl path for field:, or the .spg path for a field of a dataflow embedded in a page), the page path for param:, and 'system' for user: and system:.
 - meta keys (open: other keys can occur):
   - `kind` (string): param | user_property | system_var on non-table symbols; implicit on the model's totalRowCount__ field.
-  - `name` (string): Display name of a table field, usually Chinese. Also set on the node named by the database column.
+  - `name` (string): Display name of the column, usually Chinese.
   - `dataType` (string): Field data type.
   - `dbfield` (string): Physical column name.
   - `isDimension` (bool): Whether the field is a dimension; false on a measure.
@@ -127,7 +129,7 @@ A table field, or a non-table symbol: a page parameter, a user property or a sys
   - `fieldStorageInfo` (object): Storage details of the field, as authored.
   - `modifiedInfo` (object): Modification details of the field, as authored.
   - `labels` (array): Labels on the field, as authored.
-- notes: For a table field, meta is a copy of the field's dimension or measure definition in the .tbl, plus the source_* keys the scanner adds, so keys other than the ones listed can occur: the platform adds dimension properties over time. field:<model>.* stands for 'all fields of the model'. A table column with a display name different from its database name has two nodes: field:<model>.<display name> holds the definition, and field:<model>.<dbfield> is the one .spg pages use, with only name and dbfield in meta. A FieldAlias edge goes from the second to the first. Dashboards and reports use the display name.
+- notes: For a table field, meta is a copy of the field's dimension or measure definition in the .tbl, plus the source_* keys the scanner adds, so keys other than the ones listed can occur: the platform adds dimension properties over time. A column has one node, identified by its database name (dbfield), which is what pages, dashboards and reports write; its display name is the node's name. The display name is used in the id only when the file gives no dbfield. A page source bound to a table has its own field nodes for the columns the page uses, each with a FieldAlias edge to the table's column.
 
 ### Action
 
@@ -214,8 +216,8 @@ Structural containment: page contains component, component contains component, m
 - produced by:
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: Second pass over the page's components: page -> every component, and parent component -> nested component (one Component parent each).
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A dataflow embedded in the page: model -> each of its dimension fields; a model with a filter also contains the implicit field totalRowCount__ (the totalRowCount__ edge is missing when the model node does not exist yet at that point, see DependsOn).
-  - `scanner/spg.rs::ensure_model_field_with_scope`: Every model.field a page expression touches: model -> field.
-  - `scanner/tbl.rs::process_tbl_file_from_string`: A .tbl: model -> each dimension and measure field; the output table (dbTableName) also contains the same fields.
+  - `scanner/spg.rs::ensure_model_field`: Every model.field a page expression touches: page source -> field, and table -> column when the table has that column.
+  - `scanner/tbl.rs::process_tbl_file_from_string`: A .tbl: model -> each dimension and measure field.
   - `scanner/ui.rs::process_ui_document`: Dashboard or report -> every component (report sheets included), and parent component -> nested component; a dataflow defined inside the page -> each of its fields.
 - when absent: Complete for what the scanner parsed.
 
@@ -523,10 +525,10 @@ Dataflow lineage: a model takes another model as input (Model -> its input model
 - field_path: always set (Path of the input table as written in the referring metadata.)
 - meta: none
 - produced by:
-  - `scanner/tbl.rs::process_tbl_file_from_string`: A dataflow .tbl: each node's moduleTablePath, and each entry of properties.depends, becomes DataflowInput to that table's model.
+  - `scanner/tbl.rs::process_tbl_file_from_string`: A dataflow .tbl: each node's moduleTablePath, and each entry of properties.depends, becomes DataflowInput to that table file.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A dataflow embedded in a page: each node's moduleTablePath. A dwtable page source: local model -> the physical table it is bound to.
   - `scanner/ui.rs::process_ui_document`: A dataflow defined inside a dashboard or report: each node's moduleTablePath whose table file was scanned.
-- when absent: Model-level only; field-level lineage is not stored (see FieldAlias and the --explain verb).
+- when absent: A path that leads to no scanned .tbl file produces no edge; the scan records it as SCANNER_UNRESOLVED_REFERENCE. Model-level only: field-level lineage is not stored (see FieldAlias and the --explain verb).
 
 ### DataflowOutput
 
@@ -541,27 +543,26 @@ Reverse of the page-source binding: a physical table points back at the local mo
 
 ### OutputsTo
 
-A table declares its output table (dbTableName). May point at the same model.
+A table file names the database table that holds its data (dbTableName).
 
 - endpoints: Model -> Model
-- field_path: always set (Name of the output table.)
+- field_path: always set (Name of the table in the database.)
 - meta: none
 - produced by:
-  - `scanner/tbl.rs::process_tbl_file_from_string`: A .tbl with a non-empty properties.dbTableName (App or DataFlow): model -> model:<dbTableName>.
+  - `scanner/tbl.rs::process_tbl_file_from_string`: A .tbl with a non-empty properties.dbTableName (App or DataFlow): table file -> model:db:<datasource>/<schema>.<dbTableName>. Files that name the same database table point at the same node. For a DataFlow this is the table it writes; for an App it is the table it describes.
 - when absent: A table without a dbTableName has no output table, and so no OutputsTo edge.
 
 ### FieldAlias
 
-Two names of the same column: from a page's local model to the physical table (field:model1.order_no -> field:orders.order_no), and from the database column name to the display name that holds the definition (field:orders.order_no -> field:orders.订单号).
+From a column of a page source to the same column of the table file behind it (field:app/order.spg|model1.order_no -> field:data/tables/sales/orders.tbl|order_no).
 
 - endpoints: Field -> Field
-- field_path: always set (<model>.<field> on the from side.)
+- field_path: always set (<source id>.<dbfield> on the from side.)
 - meta: none
 - produced by:
   - `scanner/spg.rs::add_model_read_with_scope`: A read through a local model whose source maps to a physical table: local field -> physical field, written next to the read edge.
   - `scanner/spg.rs::add_model_write_with_scope`: The same for writes, validations and loads through a local model.
-  - `scanner/utils.rs::add_column_aliases`: A column of a .tbl, or of a dataflow embedded in a page, whose dbfield differs from its name: database column name -> display name.
-- when absent: Local fields get an edge only when their model maps to a resolvable physical table. A column gets none when both names are equal, when its dbfield is also the display name of another column, or when several columns share the dbfield. This is the only stored field-to-field relation; multi-hop field lineage is computed at query time, not stored.
+- when absent: The page source is a dataflow defined in the page, its table path leads to no scanned file, or the table has no such column: a custom field of the page, a platform value such as totalRowCount__, or a leftover name, which the scan records as SCANNER_UNRESOLVED_REFERENCE. This is the only stored field-to-field relation; multi-hop field lineage is computed at query time, not stored.
 
 ### OpensPage
 
@@ -621,7 +622,7 @@ A webAPI action, a dataflow Script node or a script import points at a backend s
 - **static-only**: The graph holds static metadata only. Runtime facts (whether a parameter is actually passed, whether a table has rows, what a user sees right now) cannot be read from it. Say 'cannot be determined from the graph' instead of guessing.
 - **hidden-is-configuration**: A component with a visibleCondition (or disableCondition) is hidden or disabled by configuration under some state. That is intended behaviour, not a rendering fault; do not report it as a defect.
 - **absent-edge-is-not-absent-relation**: A missing edge does not always mean the relation does not exist. Check the edge type's absent_when: unresolved navigation or embed targets (recorded in the page's scanner_entry record) and unrecognised expression text produce no edge.
-- **model-path-is-not-a-file**: A Model node's path can be a declared reference ($DATA:/dir/x.tbl, ../x.tbl), the .spg path of the page that embeds a dataflow, or a placeholder '<name>.tbl' for an output table or a model that was never resolved. Do not treat a Model path as proof that the file exists.
+- **tables-are-found-by-name**: Questions name a table by its file name or by its database table. Match m.name for the file name, and expect several rows: files in different folders can share a name and hold different columns, so say which path you answer about. For a database table, match the node with modelType DatabaseTable and follow OutputsTo backwards to the files.
 - **dangling-page**: A Page node with no Contains edge is not necessarily a reference to a missing file: a scanned page with no canvas has none either. In a project scan every Page node is backed by a scanned file, which has an IndexState record with key 'file_state:<path>'; a link or embed to a page that does not exist produces no Page node (see absent_when of ActionNavigates and EmbedsPage). A graph built by an older scanner version may still hold Page nodes without that record until its next scan, which removes them.
 - **depends-on-is-overloaded**: DependsOn has two meanings, told apart by meta.operation: 'Conditions' means the Condition node belongs to its owner (Condition -> owner); 'DependsOn' means the source depends on the target symbol.
 - **field-write-is-not-always-a-write**: FieldWrite edges are written next to Writes, ActionWrites, ActionValidates and ActionLoadsData. Read meta.operation before calling one a write: ActionValidates is a validation, ActionLoadsData (target field:<model>.*) is a load or reset.
@@ -647,16 +648,20 @@ A webAPI action, a dataflow Script node or a script import points at a backend s
   `MATCH (c:Node)-[:Triggers]->(a:Node)-[r]->(t:Node) WHERE c.id = 'comp:app/order.spg|button1' RETURN a.name, a.meta, type(r), t.id, r.field_path`
 - Which actions are switched off:
   `MATCH (c:Node)-[:Triggers]->(a:Node) WHERE a.meta CONTAINS '"enabled":"false"' RETURN c.id, a.id, a.meta`
-- What is a database column called, and how is it defined (replace the id):
-  `MATCH (u:Node)-[:FieldAlias]->(d:Node) WHERE u.id = 'field:orders.order_no' RETURN d.name, d.meta`
+- What is a column that a page uses called, and how is it defined (replace the id):
+  `MATCH (u:Node)-[:FieldAlias]->(d:Node) WHERE u.id = 'field:app/order.spg|model1.order_no' RETURN d.id, d.name, d.meta`
 - Which script function does each page action call:
   `MATCH (a:Node)-[r:LinksScript|ExecutesScript]->(s:Node) WHERE a.node_type = 'Action' RETURN a.id, s.path, r.field_path`
 - Which tables does each dataflow read from:
   `MATCH (m:Node)-[r:DataflowInput]->(t:Node) RETURN m.id, t.id, r.field_path`
-- Which dashboards and reports use a table (replace the id):
-  `MATCH (u:Node)-[r:UiToTable]->(m:Node) WHERE m.id = 'model:orders' RETURN u.id, r.field_path`
+- Which files define a table, by name (replace the name):
+  `MATCH (m:Node) WHERE m.node_type = 'Model' AND m.name = 'orders' RETURN m.id, m.path`
+- Which files keep their data in the same database table:
+  `MATCH (m:Node)-[:OutputsTo]->(d:Node) RETURN d.id, m.id`
+- Which dashboards and reports use a table (replace the name):
+  `MATCH (u:Node)-[r:UiToTable]->(m:Node) WHERE m.name = 'orders' RETURN u.id, m.path, r.field_path`
 - Which expressions use a field, and where (replace the id):
-  `MATCH (c:Node)-[:DependsOn]->(f:Node) WHERE c.node_type = 'Condition' AND f.id = 'field:orders.amount' RETURN c.id, c.meta`
+  `MATCH (c:Node)-[:DependsOn]->(f:Node) WHERE c.node_type = 'Condition' AND f.id = 'field:data/tables/sales/orders.tbl|amount' RETURN c.id, c.meta`
 - Which pages do portals list, and on which device:
   `MATCH (p:Node)-[r:OpensPage]->(t:Node) RETURN p.id, t.id, r.meta`
 - Which filters are configured on models:

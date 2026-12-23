@@ -4,6 +4,7 @@ use crate::graph::{
     find_consumed_by_dataflows, find_dataflow_inputs, find_dataflow_outputs, find_produced_by,
     find_readers, find_writers,
 };
+use crate::graph_identity::{defined_field_id, field_node_id, split_field_id};
 use crate::graph_store::GraphReadStore;
 use crate::output::schema::format_next_query;
 use anyhow::Result;
@@ -576,7 +577,7 @@ pub(in crate::explain) fn explain_field_graph(
             .unwrap_or_default();
         lineage.push(serde_json::json!({
             "target_field": node.id,
-            "source_fields": [format!("field:{}.{}", model_name, input_field)],
+            "source_fields": [field_node_id(&via_model, input_field)],
             "source_expr": null,
             "transform": "inputField mapping",
             "via_node": via_model,
@@ -662,7 +663,7 @@ pub(in crate::explain) fn explain_field_graph(
                     if matches!(edge.edge_type, crate::graph::EdgeType::DataflowInput) {
                         let source_field = mapped_source_field
                             .as_ref()
-                            .map(|sf| format!("field:{}.{}", upstream_model.name, sf));
+                            .map(|sf| field_node_id(&upstream_model.id, sf));
                         let source_fields: Vec<String> = source_field.into_iter().collect();
                         lineage.push(serde_json::json!({
                             "target_field": node.id,
@@ -764,6 +765,7 @@ pub(in crate::explain) fn explain_field_graph(
         // Check if parent is a DataFlow with input models
         let dataflow_inputs = find_dataflow_inputs(graph, &model.id).unwrap_or_default();
         let field_name = node.name.as_str();
+        let own_column = split_field_id(&node.id).map_or(field_name, |(_, column)| column);
         for (input_model, _edge) in dataflow_inputs {
             let input_dims: Vec<serde_json::Value> = input_model
                 .meta
@@ -778,7 +780,7 @@ pub(in crate::explain) fn explain_field_graph(
                 let dbfield = dim.get("dbfield").and_then(|v| v.as_str()).unwrap_or("");
                 if dim_name == field_name || dbfield == field_name {
                     matched_input_field = true;
-                    let source_field = format!("field:{}.{}", input_model.name, dim_name);
+                    let source_field = defined_field_id(&input_model.id, dim);
                     lineage.push(serde_json::json!({
                         "target_field": node.id,
                         "source_fields": [source_field],
@@ -798,7 +800,7 @@ pub(in crate::explain) fn explain_field_graph(
                 }
             }
             if !matched_input_field {
-                let source_field = format!("field:{}.{}", input_model.name, field_name);
+                let source_field = field_node_id(&input_model.id, own_column);
                 // depends 先创建的占位模型可能没有 dimensions；字段节点仍可作为血缘兜底。
                 if graph.get_node(&source_field).ok().flatten().is_some() {
                     lineage.push(serde_json::json!({
@@ -833,7 +835,7 @@ pub(in crate::explain) fn explain_field_graph(
                 let dim_name = dim.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let dbfield = dim.get("dbfield").and_then(|v| v.as_str()).unwrap_or("");
                 if dim_name == field_name || dbfield == field_name {
-                    let source_field = format!("field:{}.{}", producer.name, dim_name);
+                    let source_field = defined_field_id(&producer.id, dim);
                     lineage.push(serde_json::json!({
                         "target_field": node.id,
                         "source_fields": [source_field],

@@ -1,12 +1,14 @@
-use super::utils::add_column_aliases;
-use super::{add_edge_with_meta, add_node};
+use super::spg::PageIdentityMode;
+use super::{add_edge_with_meta, add_identified_node};
 use crate::graph::{EdgeType, NodeType};
-use crate::graph_identity::{NodeIdKind, global_node_id};
+use crate::graph_identity::{NodeIdKind, database_table_id, global_node_id};
 use crate::graph_store::GraphWriteStore;
 use crate::graph_write_guard::SchemaGuard;
+#[cfg(feature = "cli-local")]
+use crate::ui_sources::UiProject;
+use crate::ui_sources::{FlowInput, ModelTarget, TableIdentity, columns, flow_inputs};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
-use std::path::Path;
 
 /// 只接受对象根。文件读不出来与显式清空字段是两种不同的状态。
 pub(super) fn parse_table_metadata(rel_path: &str, content: &str) -> Result<serde_json::Value> {
@@ -40,6 +42,18 @@ pub fn process_tbl_file_with_schema(
     content: &str,
     schema: &crate::graph_schema::GraphSchema,
 ) -> Result<Vec<String>> {
+    let identity = PageIdentityMode::LegacyGlobal;
+    process_table_file(graph, rel_path, content, identity, schema)
+}
+
+/// 按指定身份模式处理一个表文件；写入校验同 [`process_tbl_file_with_schema`]。
+pub(super) fn process_table_file(
+    graph: &mut dyn GraphWriteStore,
+    rel_path: &str,
+    content: &str,
+    identity: PageIdentityMode<'_>,
+    schema: &crate::graph_schema::GraphSchema,
+) -> Result<Vec<String>> {
     let mut guard = SchemaGuard::with_schema(graph, schema, rel_path);
     // 遮蔽入参：下面的函数体原样使用 `graph`，写入全部经过守卫
     let graph: &mut dyn GraphWriteStore = &mut guard;
@@ -47,16 +61,13 @@ pub fn process_tbl_file_with_schema(
     // 度量并入 `dimensions`：下文凡是读 `dimensions` 的地方拿到的都是全部字段
     let value = crate::tbl_single::with_all_fields(parse_table_metadata(rel_path, content)?);
 
-    // Use file stem as model identifier
-    let model_name = Path::new(rel_path)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
+    let own = ModelTarget::table(rel_path, identity.tables())?;
 
     // 在首次写入前校验所有会生成全局身份的输入，避免后续字段失败留下半份图。
-    validate_table_identities(&value, &model_name)?;
+    validate_table_identities(&value, &own)?;
 
-    let model_id = format!("model:{}", model_name);
+    let model_id = own.node_id();
+    let model_name = own.name.clone();
     let is_dataflow = value.get("dataFlow").is_some();
     let model_type = if is_dataflow { "DataFlow" } else { "App" };
 
@@ -73,7 +84,7 @@ pub fn process_tbl_file_with_schema(
     {
         obj.insert("dimensions".to_string(), dims.clone());
     }
-    add_node(
+    add_identified_node(
         graph,
         model_id.clone(),
         NodeType::Model,
@@ -84,74 +95,66 @@ pub fn process_tbl_file_with_schema(
     node_ids.insert(model_id.clone());
 
     // Process dimensions (fields)
-    if let Some(dimensions) = value.get("dimensions").and_then(|d| d.as_array()) {
-        for dim in dimensions {
-            if let Some(name) = dim.get("name").and_then(|n| n.as_str()) {
-                let field_id = format!("field:{}.{}", model_name, name);
-                let mut field_meta = dim.clone();
-                // 添加字段来源信息到 meta
-                if let Some(input_field) = dim.get("inputField").and_then(|v| v.as_str())
-                    && let Some(obj) = field_meta.as_object_mut()
-                {
-                    obj.insert(
-                        "source_input_field".to_string(),
-                        serde_json::json!(input_field),
-                    );
-                }
-                if let Some(exp) = dim.get("exp").and_then(|v| v.as_str())
-                    && let Some(obj) = field_meta.as_object_mut()
-                {
-                    obj.insert("source_expr".to_string(), serde_json::json!(exp));
-                    // 粗粒度解析表达式中的字段引用
-                    let refs = crate::superpage::parse_expression_refs(exp);
-                    let ref_models: Vec<String> = refs
-                        .iter()
-                        .filter_map(|r| match r {
-                            crate::superpage::RefType::ModelField(m, _) => Some(m.clone()),
-                            _ => None,
-                        })
-                        .collect();
-                    if !ref_models.is_empty() {
-                        obj.insert(
-                            "source_expr_models".to_string(),
-                            serde_json::json!(ref_models),
-                        );
-                    }
-                }
-                add_node(
-                    graph,
-                    field_id.clone(),
-                    NodeType::Field,
-                    rel_path.to_string(),
-                    name.to_string(),
-                    Some(field_meta),
-                )?;
-                node_ids.insert(field_id.clone());
-                add_edge_with_meta(graph, &model_id, &field_id, EdgeType::Contains, None, None)?;
+    for (column, dim) in columns(&value, identity.tables()) {
+        let name = dim
+            .get("name")
+            .and_then(|name| name.as_str())
+            .filter(|name| !name.is_empty());
+        let field_id = own.field_node_id(&column);
+        let mut field_meta = dim.clone();
+        // 添加字段来源信息到 meta
+        if let Some(input_field) = dim.get("inputField").and_then(|v| v.as_str())
+            && let Some(obj) = field_meta.as_object_mut()
+        {
+            obj.insert(
+                "source_input_field".to_string(),
+                serde_json::json!(input_field),
+            );
+        }
+        if let Some(exp) = dim.get("exp").and_then(|v| v.as_str())
+            && let Some(obj) = field_meta.as_object_mut()
+        {
+            obj.insert("source_expr".to_string(), serde_json::json!(exp));
+            // 粗粒度解析表达式中的字段引用
+            let refs = crate::superpage::parse_expression_refs(exp);
+            let ref_models: Vec<String> = refs
+                .iter()
+                .filter_map(|r| match r {
+                    crate::superpage::RefType::ModelField(m, _) => Some(m.clone()),
+                    _ => None,
+                })
+                .collect();
+            if !ref_models.is_empty() {
+                obj.insert(
+                    "source_expr_models".to_string(),
+                    serde_json::json!(ref_models),
+                );
             }
         }
+        add_identified_node(
+            graph,
+            field_id.clone(),
+            NodeType::Field,
+            rel_path.to_string(),
+            name.unwrap_or(&column).to_string(),
+            Some(field_meta),
+        )?;
+        node_ids.insert(field_id.clone());
+        add_edge_with_meta(graph, &model_id, &field_id, EdgeType::Contains, None, None)?;
     }
 
-    add_column_aliases(
-        graph,
-        rel_path,
-        &model_name,
-        value.get("dimensions"),
-        |field| {
-            let local = format!("{model_name}.{field}");
-            Ok(global_node_id(NodeIdKind::Field, &local)?)
-        },
-    )?;
-
+    if let (TableIdentity::File, Some(table_name)) = (own.identity, output_table_name(&value)) {
+        link_database_table(graph, &value, &model_id, table_name)?;
+    }
     // Process output physical table (dbTableName) for both App and DataFlow。
     // 空串表示未落表的数据流：没有输出物理表，所以不建输出边与输出字段
     // （模型节点上有 `landed: false`），而不是让整次建图因 `model:` 身份为空而中止。
-    if let Some(db_table_name) = output_table_name(&value) {
+    if let (TableIdentity::Name, Some(db_table_name)) = (own.identity, output_table_name(&value)) {
         let output_model_id = format!("model:{}", db_table_name);
         let db_table_path = format!("{}.tbl", db_table_name);
         // 写入端会保留已有 DataFlow/App modelType，避免物理表占位覆盖真实模型。
         let output_meta = Some(serde_json::json!({"modelType": "PhysicalTable"}));
-        add_node(
+        add_identified_node(
             graph,
             output_model_id.clone(),
             NodeType::Model,
@@ -201,7 +204,7 @@ pub fn process_tbl_file_with_schema(
                             serde_json::json!(input_field),
                         );
                     }
-                    add_node(
+                    add_identified_node(
                         graph,
                         field_id.clone(),
                         NodeType::Field,
@@ -218,40 +221,6 @@ pub fn process_tbl_file_with_schema(
                         None,
                     )?;
                 }
-            }
-        }
-    }
-
-    // For DataFlow type: process explicit depends (dependencies on other .tbl files)
-    if is_dataflow
-        && let Some(depends) = value
-            .get("properties")
-            .and_then(|p| p.get("depends"))
-            .and_then(|v| v.as_array())
-    {
-        for dep in depends {
-            if let Some(dep_path) = dep.as_str() {
-                let dep_model = Path::new(dep_path)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| dep_path.to_string());
-                let dep_model_id = format!("model:{}", dep_model);
-                add_node(
-                    graph,
-                    dep_model_id.clone(),
-                    NodeType::Model,
-                    dep_path.to_string(),
-                    dep_model.clone(),
-                    Some(serde_json::json!({"modelType": "DataFlowDependency"})),
-                )?;
-                add_edge_with_meta(
-                    graph,
-                    &model_id,
-                    &dep_model_id,
-                    EdgeType::DataflowInput,
-                    Some(dep_path.to_string()),
-                    None,
-                )?;
             }
         }
     }
@@ -419,7 +388,7 @@ pub fn process_tbl_file_with_schema(
                     );
                 }
             }
-            add_node(
+            add_identified_node(
                 graph,
                 model_id.clone(),
                 NodeType::Model,
@@ -427,37 +396,35 @@ pub fn process_tbl_file_with_schema(
                 model_name.clone(),
                 Some(enriched_meta),
             )?;
-            // Second pass: create DataflowInput edges for ModelTable nodes
-            for (_, node) in nodes {
-                if let Some(module_table_path) =
-                    node.get("moduleTablePath").and_then(|p| p.as_str())
-                {
-                    // Extract referenced model name from path like "$DATA:/售后/fact_serviceappointments.tbl"
-                    let ref_model = Path::new(module_table_path)
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| module_table_path.to_string());
-                    let ref_model_id = format!("model:{}", ref_model);
-                    add_node(
-                        graph,
-                        ref_model_id.clone(),
-                        NodeType::Model,
-                        module_table_path.to_string(),
-                        ref_model.clone(),
-                        None,
-                    )?;
-                    // DataflowInput edge: this DataFlow reads from ref_model
-                    add_edge_with_meta(
-                        graph,
-                        &model_id,
-                        &ref_model_id,
-                        EdgeType::DataflowInput,
-                        Some(module_table_path.to_string()),
-                        None,
-                    )?;
-                }
-            }
         }
+    }
+
+    // 数据流读取的表。指不到表文件的不建边，由扫描诊断报告。
+    for (input, outcome) in input_tables(rel_path, &value, identity) {
+        let Ok(table) = outcome? else {
+            continue;
+        };
+        let table_path = match identity {
+            PageIdentityMode::InProject(_) => table.path.clone(),
+            PageIdentityMode::LegacyGlobal => input.reference.to_string(),
+        };
+        let is_dependency = input.json_path.starts_with(DEPENDS);
+        add_identified_node(
+            graph,
+            table.node_id(),
+            NodeType::Model,
+            table_path,
+            table.name.clone(),
+            is_dependency.then(|| serde_json::json!({"modelType": "DataFlowDependency"})),
+        )?;
+        add_edge_with_meta(
+            graph,
+            &model_id,
+            &table.node_id(),
+            EdgeType::DataflowInput,
+            Some(input.reference.to_string()),
+            None,
+        )?;
     }
 
     // FileState.node_ids 落库口径要求跨后端字节一致：HashSet 枚举序依赖
@@ -465,6 +432,110 @@ pub fn process_tbl_file_with_schema(
     let mut node_ids: Vec<String> = node_ids.into_iter().collect();
     node_ids.sort_unstable();
     Ok(node_ids)
+}
+
+/// 数据流声明的依赖表所在的位置。
+const DEPENDS: &str = "properties.depends";
+
+/// 数据流读取的每张表：`properties.depends` 列出的，和各节点 `moduleTablePath` 指定的。
+///
+/// 内层的错误是指不到表文件的原因；外层的错误是名称不能作为节点 id。
+fn input_tables<'v>(
+    rel_path: &str,
+    value: &'v serde_json::Value,
+    identity: PageIdentityMode<'_>,
+) -> Vec<(FlowInput<'v>, Result<Result<ModelTarget, String>>)> {
+    if value.get("dataFlow").is_none() {
+        return Vec::new();
+    }
+    let depends = value
+        .pointer("/properties/depends")
+        .and_then(|depends| depends.as_array());
+    let depends = depends.into_iter().flatten().enumerate();
+    let depends = depends.filter_map(|(index, reference)| {
+        Some(FlowInput {
+            json_path: format!("{DEPENDS}[{index}]"),
+            reference: reference.as_str()?,
+        })
+    });
+    depends
+        .chain(flow_inputs(value))
+        .map(|input| {
+            let table = match identity {
+                PageIdentityMode::InProject(project) => Ok(project
+                    .resolve_table(rel_path, input.reference)
+                    .map_err(|problem| problem.to_string())),
+                PageIdentityMode::LegacyGlobal => {
+                    ModelTarget::table(input.reference, TableIdentity::Name).map(Ok)
+                }
+            };
+            (input, table)
+        })
+        .collect()
+}
+
+/// 指不到表文件的输入，以及查过的表文件（含不存在的）。
+#[cfg(feature = "cli-local")]
+pub(super) fn report_inputs(
+    rel_path: &str,
+    content: &str,
+    project: &UiProject<'_>,
+    diags: &mut super::spg::ScanDiagnostics,
+) -> Result<()> {
+    let value = parse_table_metadata(rel_path, content)?;
+    let own = ModelTarget::table(rel_path, project.identity())?;
+    for (input, outcome) in input_tables(rel_path, &value, PageIdentityMode::InProject(project)) {
+        if let Ok(path) = project.resolve_path(rel_path, input.reference) {
+            diags.referenced_files.insert(path);
+        }
+        if let Err(problem) = outcome? {
+            let location = crate::output::Location {
+                source_file: Some(rel_path.to_string()),
+                node_id: Some(own.node_id()),
+                json_path: Some(input.json_path),
+            };
+            diags.record_unresolved_reference(location, problem);
+        }
+    }
+    Ok(())
+}
+
+/// 表文件的数据所在的数据库表。它是另一个对象：可以同名，也可以由几个表文件共用。
+/// 列只记在表文件上，那里有数据库列名。
+fn link_database_table(
+    graph: &mut dyn GraphWriteStore,
+    value: &serde_json::Value,
+    model_id: &str,
+    table_name: &str,
+) -> Result<()> {
+    let property = |name: &str| {
+        let value = value.get("properties").and_then(|all| all.get(name));
+        value.and_then(|value| value.as_str()).unwrap_or_default()
+    };
+    let (datasource, schema) = (property("datasource"), property("dbSchema"));
+    let table_id = database_table_id(datasource, schema, table_name)?;
+    let mut meta = serde_json::json!({ "modelType": "DatabaseTable" });
+    for (key, text) in [("datasource", datasource), ("dbSchema", schema)] {
+        if !text.is_empty() {
+            meta[key] = text.into();
+        }
+    }
+    add_identified_node(
+        graph,
+        table_id.clone(),
+        NodeType::Model,
+        "database".to_string(),
+        table_name.to_string(),
+        Some(meta),
+    )?;
+    add_edge_with_meta(
+        graph,
+        model_id,
+        &table_id,
+        EdgeType::OutputsTo,
+        Some(table_name.to_string()),
+        None,
+    )
 }
 
 /// 校验 TBL 的全部身份来源；表达式与展示属性不属于节点身份。
@@ -491,42 +562,21 @@ fn has_empty_db_table_name(value: &serde_json::Value) -> bool {
         .is_some_and(str::is_empty)
 }
 
-fn validate_table_identities(value: &serde_json::Value, model_name: &str) -> Result<()> {
-    global_node_id(NodeIdKind::Model, model_name)?;
-    if let Some(dimensions) = value.get("dimensions").and_then(|v| v.as_array()) {
-        for name in dimensions
-            .iter()
-            .filter_map(|dim| dim.get("name").and_then(|v| v.as_str()))
-        {
-            global_node_id(NodeIdKind::Field, &format!("{model_name}.{name}"))?;
-        }
+fn validate_table_identities(value: &serde_json::Value, own: &ModelTarget) -> Result<()> {
+    let name = &own.name;
+    for (column, _) in columns(value, own.identity) {
+        global_node_id(NodeIdKind::Field, &format!("{name}.{column}"))?;
     }
     if value.get("dataFlow").is_none() && has_empty_db_table_name(value) {
         // 未落表只是数据流的形态；其它表的空输出表名是真正的格式问题，不静默放行
-        bail!("table {model_name} has an empty properties.dbTableName but is not a DataFlow");
+        bail!("table {name} has an empty properties.dbTableName but is not a DataFlow");
     }
     if let Some(name) = output_table_name(value) {
         global_node_id(NodeIdKind::Model, name)?;
     }
-    if value.get("dataFlow").is_some() {
-        let depends = value
-            .pointer("/properties/depends")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str());
-        let inputs = value
-            .pointer("/dataFlow/nodes")
-            .and_then(|v| v.as_object())
-            .into_iter()
-            .flat_map(|nodes| nodes.values())
-            .filter_map(|node| node.get("moduleTablePath").and_then(|v| v.as_str()));
-        for path in depends.chain(inputs) {
-            let model = Path::new(path)
-                .file_stem()
-                .map(|stem| stem.to_string_lossy())
-                .unwrap_or_else(|| path.into());
-            global_node_id(NodeIdKind::Model, &model)?;
+    if own.identity == TableIdentity::Name {
+        for (_, table) in input_tables(&own.path, value, PageIdentityMode::LegacyGlobal) {
+            table?.map_err(anyhow::Error::msg)?;
         }
     }
     Ok(())

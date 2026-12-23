@@ -446,9 +446,10 @@ fn dataflow_nodes_link_to_their_script_unless_it_is_inline() {
     );
     let graph = project.build();
     graph.assert_calls(&[
-        "model:t -links-> script:data/script/s1.action.ts onProcessData".to_string(),
+        "model:data/tables/t.tbl -links-> script:data/script/s1.action.ts onProcessData"
+            .to_string(),
     ]);
-    graph.assert_only_unresolved("model:t", "data/script/s2.action.ts");
+    graph.assert_only_unresolved("model:data/tables/t.tbl", "data/script/s2.action.ts");
 }
 
 #[test]

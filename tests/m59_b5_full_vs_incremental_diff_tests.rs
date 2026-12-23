@@ -379,55 +379,6 @@ fn cross_file_edge_survives_incremental_update() {
     );
 }
 
-/// 两个同 stem 的 TBL（全局 model:{stem} 撞 id）必须报告来源冲突，不得静默择一。
-#[test]
-fn conflicting_tbl_model_definitions_are_reported() {
-    let tag = "tbl-conflict";
-    let binding = ProjectBinding::new(format!("m59-b5-{tag}")).expect("valid binding");
-    let dir = unique_dir(tag);
-    let project = dir.join("project");
-    // TBL 主模型 id 取文件 stem（非 JSON name）：同 stem 不同目录才会撞 id
-    write(&project, "tables/a.tbl", &table_json("dup", &["f_a"]));
-    write(&project, "tables/other/a.tbl", &table_json("dup", &["f_b"]));
-
-    let outcome = ProjectIndexer::scan_with_diagnostics_for_project(
-        &project,
-        &dir.join("graph.db"),
-        &binding,
-    )
-    .expect("scan with diagnostics");
-
-    assert!(
-        outcome
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "GRAPH_OWNERSHIP_CONFLICT"
-                && d.message.contains("model:a")
-                && d.message.contains("tables/a.tbl")
-                && d.message.contains("tables/other/a.tbl")),
-        "同 stem TBL 主模型必须报告 GRAPH_OWNERSHIP_CONFLICT：{:?}",
-        outcome.diagnostics
-    );
-
-    // 冲突只报告不阻断：图仍按确定性规则择一构建，且重复扫描（no-op）继续报告
-    let again = ProjectIndexer::scan_with_diagnostics_for_project(
-        &project,
-        &dir.join("graph.db"),
-        &binding,
-    )
-    .expect("no-op rescan");
-    assert!(
-        again
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "GRAPH_OWNERSHIP_CONFLICT"),
-        "no-op 重扫必须继续报告存量冲突：{:?}",
-        again.diagnostics
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 最终文件集只有 `b.spg`（`a.spg` 被删）时的两条路径。
 fn run_both_paths_with_deletion(
     tag: &str,
@@ -543,26 +494,26 @@ fn cross_page_same_name_dwtable_isolated_and_shared_physical_tables() {
     write(
         &full_project,
         "app/a.spg",
-        &page_with_dwtable("Page A", "src1", "$DATA:/tables/tbl_a.tbl"),
+        &page_with_dwtable("Page A", "src1", "$DATA:/tbl_a.tbl"),
     );
     write(
         &full_project,
         "app/b.spg",
-        &page_with_dwtable("Page B", "src1", "$DATA:/tables/tbl_b.tbl"),
+        &page_with_dwtable("Page B", "src1", "$DATA:/tbl_b.tbl"),
     );
     write(
         &full_project,
         "app/c.spg",
-        &page_with_dwtable("Page C", "src_c", "$DATA:/tables/tbl_a.tbl"),
+        &page_with_dwtable("Page C", "src_c", "$DATA:/tbl_a.tbl"),
     );
     write(
         &full_project,
-        "tables/tbl_a.tbl",
+        "data/tables/tbl_a.tbl",
         &table_json("tbl_a", &["f_a"]),
     );
     write(
         &full_project,
-        "tables/tbl_b.tbl",
+        "data/tables/tbl_b.tbl",
         &table_json("tbl_b", &["f_b"]),
     );
     let full_db = full_dir.join("graph.db");
@@ -574,11 +525,11 @@ fn cross_page_same_name_dwtable_isolated_and_shared_physical_tables() {
     write(
         &inc_project,
         "app/a.spg",
-        &page_with_dwtable("Page A", "src1", "$DATA:/tables/tbl_a.tbl"),
+        &page_with_dwtable("Page A", "src1", "$DATA:/tbl_a.tbl"),
     );
     write(
         &inc_project,
-        "tables/tbl_a.tbl",
+        "data/tables/tbl_a.tbl",
         &table_json("tbl_a", &["f_a"]),
     );
     let inc_db = inc_dir.join("graph.db");
@@ -588,16 +539,16 @@ fn cross_page_same_name_dwtable_isolated_and_shared_physical_tables() {
     write(
         &inc_project,
         "app/b.spg",
-        &page_with_dwtable("Page B", "src1", "$DATA:/tables/tbl_b.tbl"),
+        &page_with_dwtable("Page B", "src1", "$DATA:/tbl_b.tbl"),
     );
     write(
         &inc_project,
         "app/c.spg",
-        &page_with_dwtable("Page C", "src_c", "$DATA:/tables/tbl_a.tbl"),
+        &page_with_dwtable("Page C", "src_c", "$DATA:/tbl_a.tbl"),
     );
     write(
         &inc_project,
-        "tables/tbl_b.tbl",
+        "data/tables/tbl_b.tbl",
         &table_json("tbl_b", &["f_b"]),
     );
     let report = ProjectIndexer::scan_for_project(&inc_project, &inc_db, &binding)
@@ -645,8 +596,8 @@ fn cross_page_same_name_dwtable_isolated_and_shared_physical_tables() {
         "dwtable"
     );
 
-    // 验证物理表共享：model:tbl_a 应同时接收来自 app/a.spg 与 app/c.spg 的输入边
-    let tbl_a_edges = GraphReadStore::get_node_edges(&graph, "model:tbl_a")
+    // 验证物理表共享：model:data/tables/tbl_a.tbl 应同时接收来自 app/a.spg 与 app/c.spg 的输入边
+    let tbl_a_edges = GraphReadStore::get_node_edges(&graph, "model:data/tables/tbl_a.tbl")
         .unwrap()
         .unwrap();
     let incoming_sources: Vec<_> = tbl_a_edges
@@ -676,18 +627,18 @@ fn shared_table_modified_deleted_and_restored_maintains_parity_and_independent_s
     let inc_db = inc_dir.join("graph.db");
 
     // 阶段 1：初始状态，两页引用 shared.tbl，shared.tbl 存在
-    let p_a = page_with_dwtable("Page A", "src_a", "$DATA:/tables/shared.tbl");
-    let p_b = page_with_dwtable("Page B", "src_b", "$DATA:/tables/shared.tbl");
+    let p_a = page_with_dwtable("Page A", "src_a", "$DATA:/shared.tbl");
+    let p_b = page_with_dwtable("Page B", "src_b", "$DATA:/shared.tbl");
     let t_init = table_json("shared", &["col1", "col2"]);
 
     write(&full_project, "app/a.spg", &p_a);
     write(&full_project, "app/b.spg", &p_b);
-    write(&full_project, "tables/shared.tbl", &t_init);
+    write(&full_project, "data/tables/shared.tbl", &t_init);
     ProjectIndexer::scan_for_project(&full_project, &full_db, &binding).expect("full 1");
 
     write(&inc_project, "app/a.spg", &p_a);
     write(&inc_project, "app/b.spg", &p_b);
-    write(&inc_project, "tables/shared.tbl", &t_init);
+    write(&inc_project, "data/tables/shared.tbl", &t_init);
     ProjectIndexer::scan_for_project(&inc_project, &inc_db, &binding).expect("inc 1");
 
     let snap_full_1 = snapshot(&full_db, &binding);
@@ -697,10 +648,10 @@ fn shared_table_modified_deleted_and_restored_maintains_parity_and_independent_s
 
     // 阶段 2：修改 shared.tbl（新增 col3）
     let t_mod = table_json("shared", &["col1", "col2", "col3"]);
-    write(&full_project, "tables/shared.tbl", &t_mod);
+    write(&full_project, "data/tables/shared.tbl", &t_mod);
     ProjectIndexer::scan_for_project(&full_project, &full_db, &binding).expect("full 2");
 
-    write(&inc_project, "tables/shared.tbl", &t_mod);
+    write(&inc_project, "data/tables/shared.tbl", &t_mod);
     let r2 = ProjectIndexer::scan_for_project(&inc_project, &inc_db, &binding).expect("inc 2");
     assert!(r2.dirty > 0);
 
@@ -712,15 +663,15 @@ fn shared_table_modified_deleted_and_restored_maintains_parity_and_independent_s
         snap_inc_2
             .nodes
             .iter()
-            .any(|n| n.contains("field:shared.col3")),
+            .any(|n| n.contains("field:data/tables/shared.tbl|col3")),
         "独立预期：新字段 col3 存在"
     );
 
-    // 阶段 3：删除 shared.tbl（两页仍引用它，应降为 PhysicalTable 占位节点）
-    std::fs::remove_file(full_project.join("tables/shared.tbl")).expect("rm full shared.tbl");
+    // 阶段 3：删除 shared.tbl（两页仍引用它，改为报告引用落空）
+    std::fs::remove_file(full_project.join("data/tables/shared.tbl")).expect("rm full shared.tbl");
     ProjectIndexer::scan_for_project(&full_project, &full_db, &binding).expect("full 3");
 
-    std::fs::remove_file(inc_project.join("tables/shared.tbl")).expect("rm inc shared.tbl");
+    std::fs::remove_file(inc_project.join("data/tables/shared.tbl")).expect("rm inc shared.tbl");
     let r3 = ProjectIndexer::scan_for_project(&inc_project, &inc_db, &binding).expect("inc 3");
     assert_eq!(r3.deleted, 1);
 
@@ -728,27 +679,27 @@ fn shared_table_modified_deleted_and_restored_maintains_parity_and_independent_s
     let snap_inc_3 = snapshot(&inc_db, &binding);
     assert_eq!(snap_full_3.nodes, snap_inc_3.nodes, "阶段3删除后节点一致");
     assert_eq!(snap_full_3.edges, snap_inc_3.edges, "阶段3删除后边一致");
-    // 独立预期：model:shared 依然存在（作为占位节点），但 field:shared.col* 被移除
+    // 独立预期：表与它的列都随文件消失，不留占位节点
     assert!(
-        snap_inc_3
+        !snap_inc_3
             .nodes
             .iter()
-            .any(|n| n.starts_with("model:shared\t")),
-        "独立预期：model:shared 占位节点保留"
+            .any(|n| n.starts_with("model:data/tables/shared.tbl\t")),
+        "独立预期：没有文件的表不留节点"
     );
     assert!(
         !snap_inc_3
             .nodes
             .iter()
-            .any(|n| n.contains("field:shared.col3")),
+            .any(|n| n.contains("field:data/tables/shared.tbl|col3")),
         "独立预期：定义被删除后字段移除"
     );
 
     // 阶段 4：恢复 shared.tbl
-    write(&full_project, "tables/shared.tbl", &t_init);
+    write(&full_project, "data/tables/shared.tbl", &t_init);
     ProjectIndexer::scan_for_project(&full_project, &full_db, &binding).expect("full 4");
 
-    write(&inc_project, "tables/shared.tbl", &t_init);
+    write(&inc_project, "data/tables/shared.tbl", &t_init);
     let r4 = ProjectIndexer::scan_for_project(&inc_project, &inc_db, &binding).expect("inc 4");
     assert!(r4.dirty > 0);
 
@@ -760,7 +711,7 @@ fn shared_table_modified_deleted_and_restored_maintains_parity_and_independent_s
         snap_inc_4
             .nodes
             .iter()
-            .any(|n| n.contains("field:shared.col1")),
+            .any(|n| n.contains("field:data/tables/shared.tbl|col1")),
         "独立预期：恢复后字段重新出现"
     );
 
@@ -782,15 +733,15 @@ fn bad_tbl_preserves_old_graph_and_recovers_upon_repair() {
     let inc_project = inc_dir.join("project");
     let inc_db = inc_dir.join("graph.db");
 
-    let p_a = page_with_dwtable("Page A", "src_a", "$DATA:/tables/orders.tbl");
+    let p_a = page_with_dwtable("Page A", "src_a", "$DATA:/orders.tbl");
     let t_good = table_json("orders", &["order_id", "amount"]);
 
     write(&full_project, "app/a.spg", &p_a);
-    write(&full_project, "tables/orders.tbl", &t_good);
+    write(&full_project, "data/tables/orders.tbl", &t_good);
     ProjectIndexer::scan_for_project(&full_project, &full_db, &binding).expect("full init");
 
     write(&inc_project, "app/a.spg", &p_a);
-    write(&inc_project, "tables/orders.tbl", &t_good);
+    write(&inc_project, "data/tables/orders.tbl", &t_good);
     ProjectIndexer::scan_for_project(&inc_project, &inc_db, &binding).expect("inc init");
 
     let snap_init = snapshot(&inc_db, &binding);
@@ -798,13 +749,13 @@ fn bad_tbl_preserves_old_graph_and_recovers_upon_repair() {
         snap_init
             .nodes
             .iter()
-            .any(|n| n.contains("field:orders.amount"))
+            .any(|n| n.contains("field:data/tables/orders.tbl|amount"))
     );
 
     // 写入语法错误的坏 TBL
     write(
         &inc_project,
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         "{ invalid json syntax -- not closed",
     );
     let with_diags =
@@ -818,7 +769,7 @@ fn bad_tbl_preserves_old_graph_and_recovers_upon_repair() {
         "必须产生 SCANNER_FILE_PARSE_FAILED 诊断"
     );
 
-    // 独立预期：旧图被完整保留，field:orders.amount 仍在
+    // 独立预期：旧图被完整保留，field:data/tables/orders.tbl|amount 仍在
     let snap_during_bad = snapshot(&inc_db, &binding);
     assert_eq!(
         snap_init.nodes, snap_during_bad.nodes,
@@ -837,7 +788,7 @@ fn bad_tbl_preserves_old_graph_and_recovers_upon_repair() {
     write(&full_during_bad_project, "app/a.spg", &p_a);
     write(
         &full_during_bad_project,
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         "{ invalid json syntax -- not closed",
     );
     ProjectIndexer::scan_with_diagnostics_for_project(
@@ -853,7 +804,7 @@ fn bad_tbl_preserves_old_graph_and_recovers_upon_repair() {
         snap_during_bad
             .nodes
             .iter()
-            .any(|n| n.contains("field:orders.amount")),
+            .any(|n| n.contains("field:data/tables/orders.tbl|amount")),
         "增量必须保留上一次成功解析的字段（B3 旧图保留）"
     );
     // 全量侧：从零构建、该文件从未成功解析 ⇒ 没有这些字段，只有 SPG 里的占位模型
@@ -861,7 +812,7 @@ fn bad_tbl_preserves_old_graph_and_recovers_upon_repair() {
         !snap_full_during_bad
             .nodes
             .iter()
-            .any(|n| n.contains("field:orders.amount")),
+            .any(|n| n.contains("field:data/tables/orders.tbl|amount")),
         "从零全量重建没有「上一次成功」可保留，不应出现该字段：{}",
         describe_diff(
             "incremental(bad)",
@@ -874,7 +825,7 @@ fn bad_tbl_preserves_old_graph_and_recovers_upon_repair() {
         snap_full_during_bad
             .nodes
             .iter()
-            .any(|n| n.contains("model:orders")),
+            .any(|n| n.contains("model:data/tables/orders.tbl")),
         "全量重建仍应留下 SPG 声明的占位模型，而不是整页消失"
     );
     // 两侧都不得因为一个坏文件而丢掉 SPG 自身的内容
@@ -888,10 +839,10 @@ fn bad_tbl_preserves_old_graph_and_recovers_upon_repair() {
 
     // 修复坏 TBL 并增加字段
     let t_repaired = table_json("orders", &["order_id", "amount", "customer"]);
-    write(&full_project, "tables/orders.tbl", &t_repaired);
+    write(&full_project, "data/tables/orders.tbl", &t_repaired);
     ProjectIndexer::scan_for_project(&full_project, &full_db, &binding).expect("full repaired");
 
-    write(&inc_project, "tables/orders.tbl", &t_repaired);
+    write(&inc_project, "data/tables/orders.tbl", &t_repaired);
     let rep_report =
         ProjectIndexer::scan_with_diagnostics_for_project(&inc_project, &inc_db, &binding)
             .expect("inc repaired");
@@ -917,7 +868,7 @@ fn bad_tbl_preserves_old_graph_and_recovers_upon_repair() {
         snap_inc_repaired
             .nodes
             .iter()
-            .any(|n| n.contains("field:orders.customer")),
+            .any(|n| n.contains("field:data/tables/orders.tbl|customer")),
         "独立预期：customer 字段入图"
     );
 
@@ -937,11 +888,11 @@ fn ownership_graph_reopens_and_restarts_cleanly() {
     write(
         &project,
         "app/a.spg",
-        &page_with_dwtable("Page A", "src1", "$DATA:/tables/orders.tbl"),
+        &page_with_dwtable("Page A", "src1", "$DATA:/orders.tbl"),
     );
     write(
         &project,
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         &table_json("orders", &["f1", "f2"]),
     );
 
@@ -998,7 +949,7 @@ fn session_refresh_query_diff_refresh_cycle_preserves_ownership() {
         })
         .unwrap();
 
-    let page_content = page_with_dwtable("Page A", "src1", "$DATA:/tables/table1.tbl");
+    let page_content = page_with_dwtable("Page A", "src1", "$DATA:/table1.tbl");
     let table_content = table_json("table1", &["id", "name"]);
 
     provider
@@ -1027,7 +978,7 @@ fn session_refresh_query_diff_refresh_cycle_preserves_ownership() {
         .add_metafile(
             RemoteMetafileEntry {
                 project_ref: project_ref.to_string(),
-                source_path: "tables/table1.tbl".to_string(),
+                source_path: "data/tables/table1.tbl".to_string(),
                 file_id: Some("id2".to_string()),
                 revision: Some("1".to_string()),
                 etag: None,
@@ -1036,7 +987,7 @@ fn session_refresh_query_diff_refresh_cycle_preserves_ownership() {
                 deleted: false,
             },
             RemoteFileContent {
-                source_path: "tables/table1.tbl".to_string(),
+                source_path: "data/tables/table1.tbl".to_string(),
                 file_id: Some("id2".to_string()),
                 revision: Some("1".to_string()),
                 content_type: MetadataContentType::Table,

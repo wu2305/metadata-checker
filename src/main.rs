@@ -432,9 +432,9 @@ fn augment_field_lineage_queries(result: &mut serde_json::Value) {
     else {
         return;
     };
-    let Some(model_name) = target.strip_prefix("model:").map(ToString::to_string) else {
+    if !target.starts_with("model:") {
         return;
-    };
+    }
 
     let mut fields: Vec<String> = Vec::new();
     if let Some(traces) = result
@@ -472,7 +472,7 @@ fn augment_field_lineage_queries(result: &mut serde_json::Value) {
     for (offset, field) in fields.iter().take(3).enumerate() {
         let command = metadata_checker::output::schema::format_next_query(
             "--explain {} for field-level lineage (chain across DataFlows)",
-            &format!("field:{model_name}.{field}"),
+            &metadata_checker::graph_identity::field_node_id(&target, field),
         );
         if !queries.iter().any(|q| q.as_str() == Some(command.as_str())) {
             queries.insert(offset.min(queries.len()), serde_json::json!(command));

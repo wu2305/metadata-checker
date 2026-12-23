@@ -3,6 +3,8 @@
 //! 页面是否发布、面向哪种终端，都由门户决定：被某个门户列出即为发布，PC 还是移动取决于
 //! 列出它的门户类型。只从另一张页面点得到的页面不在此列。
 
+#[cfg(test)]
+use super::TableIdentity;
 use super::project::items;
 use super::{
     LinkVia, MenuEntry, PageKind, UiDocument, UiKind, UiLink, UiProject, Visibility, text,
@@ -171,9 +173,12 @@ mod tests {
             "app/门户.app/index.mpg",
             "app/门户.app/home.spg",
         ];
-        let project = UiProject::new(files.map(String::from), Some("DEV".to_string()), |path| {
-            anyhow::bail!("portals do not read {path}")
-        });
+        let project = UiProject::new(
+            files.map(String::from),
+            Some("DEV".to_string()),
+            TableIdentity::File,
+            |path| anyhow::bail!("portals do not read {path}"),
+        );
         let document = parse(
             &project,
             "app/门户.app/index.mpg",

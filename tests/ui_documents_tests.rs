@@ -247,7 +247,10 @@ fn expressions_reach_the_fields_they_use() {
         let graph = Workspace::new("fields", backend).scan();
         let depends = |local: &str| graph.targets(&cond(local), EdgeType::DependsOn);
 
-        assert_eq!(depends("kpi1#measure#0"), vec!["field:orders.收入"]);
+        assert_eq!(
+            depends("kpi1#measure#0"),
+            vec!["field:data/tables/orders.tbl|INCOME"]
+        );
         let kpi = graph.meta(&cond("kpi1#measure#0"));
         assert_eq!(kpi["normalized_expr"], "SUM(orders.收入)/10000");
         assert_eq!(
@@ -257,41 +260,53 @@ fn expressions_reach_the_fields_they_use() {
         // CASE 里的字段不能丢
         assert_eq!(
             depends("bar1#y#0"),
-            vec!["field:orders.成本", "field:orders.月份"]
+            vec![
+                "field:data/tables/orders.tbl|COST",
+                "field:data/tables/orders.tbl|STAT_MONTH"
+            ]
         );
         // 自定义字段：表达式依赖它，它依赖表字段
         let margin = cond("model1#customFields.MARGIN#0");
         assert_eq!(depends("bar1#y#1"), vec![margin.as_str()]);
         assert_eq!(
             graph.targets(&margin, EdgeType::DependsOn),
-            vec!["field:orders.成本", "field:orders.收入"]
+            vec![
+                "field:data/tables/orders.tbl|COST",
+                "field:data/tables/orders.tbl|INCOME"
+            ]
         );
         assert_eq!(depends("bar1#x.sorts.sortBy#0"), vec![cond("bar1#x#0")]);
         // 来源过滤经字段取维表的列；选项过滤直接写维表的列名
         assert_eq!(
             depends("model1#filter#1#clause"),
-            vec!["field:orders.门店", "field:stores.城市"]
+            vec![
+                "field:data/tables/dim/stores.tbl|CITY",
+                "field:data/tables/orders.tbl|STORE_ID"
+            ]
         );
         assert_eq!(
             depends("combobox1#itemFilter#0"),
             vec![
-                "field:stores.城市",
-                "field:stores.门店名称",
+                "field:data/tables/dim/stores.tbl|CITY",
+                "field:data/tables/dim/stores.tbl|STORE_NAME",
                 "param:ana/sales.dash|ny"
             ]
         );
         assert_eq!(
             depends("kpi1#measure.filters#0"),
-            vec!["comp:ana/sales.dash|combobox1", "field:orders.门店"]
+            vec![
+                "comp:ana/sales.dash|combobox1",
+                "field:data/tables/orders.tbl|STORE_ID"
+            ]
         );
         // 组件汇总：直接用到的字段加上经自定义字段用到的
         assert_eq!(
             graph.targets("comp:ana/sales.dash|bar1", EdgeType::Reads),
             vec![
-                "field:orders.成本",
-                "field:orders.收入",
-                "field:orders.月份",
-                "field:orders.门店"
+                "field:data/tables/orders.tbl|COST",
+                "field:data/tables/orders.tbl|INCOME",
+                "field:data/tables/orders.tbl|STAT_MONTH",
+                "field:data/tables/orders.tbl|STORE_ID"
             ]
         );
     }
@@ -323,7 +338,7 @@ fn report_cells_keep_their_address_and_refer_to_each_other() {
 fn sources_links_and_parameters_connect_pages() {
     for backend in BACKENDS {
         let graph = Workspace::new("links", backend).scan();
-        let source = graph.edge(SALES, EdgeType::UiToTable, "model:orders");
+        let source = graph.edge(SALES, EdgeType::UiToTable, "model:data/tables/orders.tbl");
         assert_eq!(source.field_path.as_deref(), Some("$DATA:/orders.tbl"));
         assert_eq!(
             source.meta,
@@ -332,10 +347,14 @@ fn sources_links_and_parameters_connect_pages() {
         // 页面内数据流是页面局部的模型，输入仍连到物理表
         let embedded = "model:ana/sales.dash|model2";
         graph.edge(SALES, EdgeType::UiToTable, embedded);
-        graph.edge(embedded, EdgeType::DataflowInput, "model:orders");
+        graph.edge(
+            embedded,
+            EdgeType::DataflowInput,
+            "model:data/tables/orders.tbl",
+        );
         assert_eq!(
             graph.targets("comp:ana/sales.dash|list1", EdgeType::Reads),
-            vec!["field:ana/sales.dash|model2.数量"]
+            vec!["field:ana/sales.dash|model2.QTY"]
         );
 
         let link = "action:ana/sales.dash|kpi1|action1";
@@ -406,7 +425,10 @@ fn pages_do_not_repeat_the_edges_of_the_tables_they_use() {
         let count = graph
             .edges
             .iter()
-            .filter(|edge| edge.from == "model:orders" && edge.to == "field:orders.收入")
+            .filter(|edge| {
+                edge.from == "model:data/tables/orders.tbl"
+                    && edge.to == "field:data/tables/orders.tbl|INCOME"
+            })
             .count();
         assert_eq!(count, 1, "{backend}");
     }
@@ -424,7 +446,7 @@ fn renaming_a_table_field_updates_unchanged_pages() {
         let graph = assert_incremental_equals_full(&workspace, backend);
         assert_eq!(
             graph.targets(&cond("kpi1#measure#0"), EdgeType::DependsOn),
-            vec!["field:orders.营业收入"]
+            vec!["field:data/tables/orders.tbl|INCOME"]
         );
     }
 }

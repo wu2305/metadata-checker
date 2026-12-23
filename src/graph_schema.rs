@@ -307,20 +307,24 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
     },
     NodeTypeSchema {
         node_type: NodeType::Model,
-        summary: "A data model: a physical table (.tbl), a dataflow, a model referenced by a page, or an output table of a dataflow.",
+        summary: "A data model: a table file (.tbl, which may hold a dataflow), a source of one page, or a table in a database.",
         id_prefixes: &["model"],
         id_formats: &[
-            "model:<name>",
-            "model:<page path>|<local name> (on .spg pages in ownership-bound graphs only, see notes; always on dashboards and reports)",
+            "model:<path of the .tbl file> (for example model:data/tables/sales/orders.tbl; name holds the file name, orders)",
+            "model:<page path>|<source id> (a source of one page)",
+            "model:db:<datasource>/<schema>.<table> (a table in a database; the schema is left out when the file names none)",
+            "model:<name> (only in a redb graph scanned without a project binding, see notes)",
         ],
-        path_meaning: "Depends on where the node came from: the .tbl file path for a scanned table; the .spg path for a dataflow embedded in a page; the path as declared by the referring file for a referenced table (for example $DATA:/dir/x.tbl or ../x.tbl, not resolved to a file); '<name>.tbl' for an output table or an unresolved model. A declared or placeholder path is not evidence that the file exists.",
+        path_meaning: "The .tbl file for a table file, the page for a source of a page, and 'database' for a table in a database. In a redb graph scanned without a project binding it can also be a path as written by a referring file, or a placeholder.",
         meta_keys: &[
             opt(
                 "modelType",
                 Str,
-                "Model kind: App or DataFlow (a scanned .tbl), PhysicalTable (output or referenced table), dwtable (a page source bound to a table), DataFlowDependency (listed in a dataflow's depends).",
+                "Model kind: App or DataFlow (a scanned .tbl), DatabaseTable (a table in a database), dwtable (a page source bound to a table file). PhysicalTable and DataFlowDependency mark a table that was only referred to because its own file could not be read, or was not scanned.",
             ),
-            opt("sourcePath", Str, "Declared table path."),
+            opt("sourcePath", Str, "Table path as the page source writes it."),
+            opt("datasource", Str, "DatabaseTable: the data source that holds the table."),
+            opt("dbSchema", Str, "DatabaseTable: schema inside the data source."),
             opt(
                 "landed",
                 Bool,
@@ -362,16 +366,17 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             ),
         ],
         meta_open: false,
-        notes: "A physical table is model:<file name>. A source declared on a .spg page is a page-local model, model:<page path>|<local name>, in every graph scanned with a project binding, which includes every .grafeo scan. In a redb graph scanned without a binding, page source names are global instead: a source called model1 on two pages collapses into one node model:model1. On dashboards and reports a source bound to a table is not a node of its own: expressions point straight at the table and its fields, and the source id is kept on the UiToTable edge. Only a dataflow defined inside the dashboard or report is a page-local model.",
+        notes: "A table is identified by its file, because several folders can hold a file with the same name and different content. To find a table by name, match n.name (one row per file with that name) and read the path. The table in the database is another node: the file points at it with OutputsTo, and several files can point at the same one; its columns are on the files. A source declared on a .spg page is a page-local model. On dashboards and reports a source bound to a table is not a node of its own: expressions point straight at the table and its columns, and the source id is kept on the UiToTable edge; only a dataflow defined inside the dashboard or report is a page-local model. In a redb graph scanned without a project binding, tables and page sources are model:<name>, so tables with the same file name collapse into one node, and so do page sources with the same id.",
     },
     NodeTypeSchema {
         node_type: NodeType::Field,
         summary: "A table field, or a non-table symbol: a page parameter, a user property or a system variable.",
         id_prefixes: &["field", "param", "user", "system"],
         id_formats: &[
-            "field:<model>.<field>",
-            "field:<model>.* (stands for all fields of the model; target of loadData-style writes)",
-            "field:<page path>|<model>.<field> (field of a page-local model; see the Model notes)",
+            "field:<path of the .tbl file>|<dbfield> (a column of a table; name holds the display name)",
+            "field:<page path>|<source id>.<dbfield> (a column used through, or defined by, a source of one page)",
+            "field:<path of the .tbl file>|* and field:<page path>|<source id>.* (stand for all columns; target of loadData-style writes)",
+            "field:<model>.<display name> (only in a redb graph scanned without a project binding; see the Model notes)",
             "param:<page path>|<param name>",
             "param:<page name>/<param name> (legacy link parameter; not emitted by the current scanner)",
             "user:<namespace>.<name> (the part after $; the namespace is usually user, but =$project.name gives user:project.name)",
@@ -387,7 +392,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             opt(
                 "name",
                 Str,
-                "Display name of a table field, usually Chinese. Also set on the node named by the database column.",
+                "Display name of the column, usually Chinese.",
             ),
             opt("dataType", Str, "Field data type."),
             opt("dbfield", Str, "Physical column name."),
@@ -478,7 +483,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             opt("labels", Array, "Labels on the field, as authored."),
         ],
         meta_open: true,
-        notes: "For a table field, meta is a copy of the field's dimension or measure definition in the .tbl, plus the source_* keys the scanner adds, so keys other than the ones listed can occur: the platform adds dimension properties over time. field:<model>.* stands for 'all fields of the model'. A table column with a display name different from its database name has two nodes: field:<model>.<display name> holds the definition, and field:<model>.<dbfield> is the one .spg pages use, with only name and dbfield in meta. A FieldAlias edge goes from the second to the first. Dashboards and reports use the display name.",
+        notes: "For a table field, meta is a copy of the field's dimension or measure definition in the .tbl, plus the source_* keys the scanner adds, so keys other than the ones listed can occur: the platform adds dimension properties over time. A column has one node, identified by its database name (dbfield), which is what pages, dashboards and reports write; its display name is the node's name. The display name is used in the id only when the file gives no dbfield. A page source bound to a table has its own field nodes for the columns the page uses, each with a FieldAlias edge to the table's column.",
     },
     NodeTypeSchema {
         node_type: NodeType::Action,
@@ -663,7 +668,6 @@ const SPG_READ: &str = "scanner/spg.rs::add_model_read_with_scope";
 /// 模型字段写入（含 action 的 validate / load）最终经由这个函数落边。
 const SPG_WRITE: &str = "scanner/spg.rs::add_model_write_with_scope";
 /// 按写法找到的引用（不依赖属性表）经由这个函数落边。
-const COLUMNS: &str = "scanner/utils.rs::add_column_aliases";
 const SPG_REFERENCES: &str = "scanner/spg/references.rs::link_references";
 const TBL: &str = "scanner/tbl.rs::process_tbl_file_from_string";
 
@@ -742,13 +746,10 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 "A dataflow embedded in the page: model -> each of its dimension fields; a model with a filter also contains the implicit field totalRowCount__ (the totalRowCount__ edge is missing when the model node does not exist yet at that point, see DependsOn).",
             ),
             producer(
-                "scanner/spg.rs::ensure_model_field_with_scope",
-                "Every model.field a page expression touches: model -> field.",
+                "scanner/spg.rs::ensure_model_field",
+                "Every model.field a page expression touches: page source -> field, and table -> column when the table has that column.",
             ),
-            producer(
-                TBL,
-                "A .tbl: model -> each dimension and measure field; the output table (dbTableName) also contains the same fields.",
-            ),
+            producer(TBL, "A .tbl: model -> each dimension and measure field."),
             producer(
                 UI,
                 "Dashboard or report -> every component (report sheets included), and parent component -> nested component; a dataflow defined inside the page -> each of its fields.",
@@ -1326,7 +1327,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         producers: &[
             producer(
                 TBL,
-                "A dataflow .tbl: each node's moduleTablePath, and each entry of properties.depends, becomes DataflowInput to that table's model.",
+                "A dataflow .tbl: each node's moduleTablePath, and each entry of properties.depends, becomes DataflowInput to that table file.",
             ),
             producer(
                 SPG,
@@ -1337,7 +1338,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 "A dataflow defined inside a dashboard or report: each node's moduleTablePath whose table file was scanned.",
             ),
         ],
-        absent_when: "Model-level only; field-level lineage is not stored (see FieldAlias and the --explain verb).",
+        absent_when: "A path that leads to no scanned .tbl file produces no edge; the scan records it as SCANNER_UNRESOLVED_REFERENCE. Model-level only: field-level lineage is not stored (see FieldAlias and the --explain verb).",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::DataflowOutput,
@@ -1355,25 +1356,25 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
     },
     EdgeTypeSchema {
         edge_type: EdgeType::OutputsTo,
-        summary: "A table declares its output table (dbTableName). May point at the same model.",
+        summary: "A table file names the database table that holds its data (dbTableName).",
         emitted: true,
         endpoints: &[pair(NodeType::Model, NodeType::Model)],
         field_path: FieldPathUse::Always,
-        field_path_meaning: "Name of the output table.",
+        field_path_meaning: "Name of the table in the database.",
         meta_keys: NO_META,
         producers: &[producer(
             TBL,
-            "A .tbl with a non-empty properties.dbTableName (App or DataFlow): model -> model:<dbTableName>.",
+            "A .tbl with a non-empty properties.dbTableName (App or DataFlow): table file -> model:db:<datasource>/<schema>.<dbTableName>. Files that name the same database table point at the same node. For a DataFlow this is the table it writes; for an App it is the table it describes.",
         )],
         absent_when: "A table without a dbTableName has no output table, and so no OutputsTo edge.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::FieldAlias,
-        summary: "Two names of the same column: from a page's local model to the physical table (field:model1.order_no -> field:orders.order_no), and from the database column name to the display name that holds the definition (field:orders.order_no -> field:orders.订单号).",
+        summary: "From a column of a page source to the same column of the table file behind it (field:app/order.spg|model1.order_no -> field:data/tables/sales/orders.tbl|order_no).",
         emitted: true,
         endpoints: &[pair(NodeType::Field, NodeType::Field)],
         field_path: FieldPathUse::Always,
-        field_path_meaning: "<model>.<field> on the from side.",
+        field_path_meaning: "<source id>.<dbfield> on the from side.",
         meta_keys: NO_META,
         producers: &[
             producer(
@@ -1384,12 +1385,8 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 SPG_WRITE,
                 "The same for writes, validations and loads through a local model.",
             ),
-            producer(
-                COLUMNS,
-                "A column of a .tbl, or of a dataflow embedded in a page, whose dbfield differs from its name: database column name -> display name.",
-            ),
         ],
-        absent_when: "Local fields get an edge only when their model maps to a resolvable physical table. A column gets none when both names are equal, when its dbfield is also the display name of another column, or when several columns share the dbfield. This is the only stored field-to-field relation; multi-hop field lineage is computed at query time, not stored.",
+        absent_when: "The page source is a dataflow defined in the page, its table path leads to no scanned file, or the table has no such column: a custom field of the page, a platform value such as totalRowCount__, or a leftover name, which the scan records as SCANNER_UNRESOLVED_REFERENCE. This is the only stored field-to-field relation; multi-hop field lineage is computed at query time, not stored.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::OpensPage,
@@ -1517,8 +1514,8 @@ const INTERPRETATION_RULES: &[InterpretationRule] = &[
         rule: "A missing edge does not always mean the relation does not exist. Check the edge type's absent_when: unresolved navigation or embed targets (recorded in the page's scanner_entry record) and unrecognised expression text produce no edge.",
     },
     InterpretationRule {
-        id: "model-path-is-not-a-file",
-        rule: "A Model node's path can be a declared reference ($DATA:/dir/x.tbl, ../x.tbl), the .spg path of the page that embeds a dataflow, or a placeholder '<name>.tbl' for an output table or a model that was never resolved. Do not treat a Model path as proof that the file exists.",
+        id: "tables-are-found-by-name",
+        rule: "Questions name a table by its file name or by its database table. Match m.name for the file name, and expect several rows: files in different folders can share a name and hold different columns, so say which path you answer about. For a database table, match the node with modelType DatabaseTable and follow OutputsTo backwards to the files.",
     },
     InterpretationRule {
         id: "dangling-page",
@@ -1588,8 +1585,8 @@ const EXAMPLES: &[QueryExample] = &[
         gql: "MATCH (c:Node)-[:Triggers]->(a:Node) WHERE a.meta CONTAINS '\"enabled\":\"false\"' RETURN c.id, a.id, a.meta",
     },
     QueryExample {
-        title: "What is a database column called, and how is it defined (replace the id)",
-        gql: "MATCH (u:Node)-[:FieldAlias]->(d:Node) WHERE u.id = 'field:orders.order_no' RETURN d.name, d.meta",
+        title: "What is a column that a page uses called, and how is it defined (replace the id)",
+        gql: "MATCH (u:Node)-[:FieldAlias]->(d:Node) WHERE u.id = 'field:app/order.spg|model1.order_no' RETURN d.id, d.name, d.meta",
     },
     QueryExample {
         title: "Which script function does each page action call",
@@ -1600,12 +1597,20 @@ const EXAMPLES: &[QueryExample] = &[
         gql: "MATCH (m:Node)-[r:DataflowInput]->(t:Node) RETURN m.id, t.id, r.field_path",
     },
     QueryExample {
-        title: "Which dashboards and reports use a table (replace the id)",
-        gql: "MATCH (u:Node)-[r:UiToTable]->(m:Node) WHERE m.id = 'model:orders' RETURN u.id, r.field_path",
+        title: "Which files define a table, by name (replace the name)",
+        gql: "MATCH (m:Node) WHERE m.node_type = 'Model' AND m.name = 'orders' RETURN m.id, m.path",
+    },
+    QueryExample {
+        title: "Which files keep their data in the same database table",
+        gql: "MATCH (m:Node)-[:OutputsTo]->(d:Node) RETURN d.id, m.id",
+    },
+    QueryExample {
+        title: "Which dashboards and reports use a table (replace the name)",
+        gql: "MATCH (u:Node)-[r:UiToTable]->(m:Node) WHERE m.name = 'orders' RETURN u.id, m.path, r.field_path",
     },
     QueryExample {
         title: "Which expressions use a field, and where (replace the id)",
-        gql: "MATCH (c:Node)-[:DependsOn]->(f:Node) WHERE c.node_type = 'Condition' AND f.id = 'field:orders.amount' RETURN c.id, c.meta",
+        gql: "MATCH (c:Node)-[:DependsOn]->(f:Node) WHERE c.node_type = 'Condition' AND f.id = 'field:data/tables/sales/orders.tbl|amount' RETURN c.id, c.meta",
     },
     QueryExample {
         title: "Which pages do portals list, and on which device",

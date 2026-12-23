@@ -918,12 +918,12 @@ mod failed_scan_leaves_graph_untouched {
             "orders.tbl",
             &serde_json::json!({
                 "properties": {"dbTableName": "fact_orders"},
-                "dimensions": [{"name": "", "dbfield": "x", "dataType": "varchar"}]
+                "dimensions": [{"name": "", "dataType": "varchar"}]
             })
             .to_string(),
         );
         let message = format!("{:#}", project.scan().expect_err("无名维度必须让扫描报错"));
-        for expected in ["orders.tbl", "field:orders.", "id 不符合契约文法"] {
+        for expected in ["orders.tbl", "field:orders.tbl|", "empty"] {
             assert_eq!(
                 message.contains(expected),
                 true,

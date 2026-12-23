@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const PAGE: &str = "app/a.spg";
-const TABLE: &str = "tables/shared.tbl";
+const TABLE: &str = "data/tables/shared.tbl";
 const LEDGER_VERSION: &str = "ownership_ledger_version";
 
 struct Project {
@@ -80,7 +80,7 @@ impl Drop for Project {
 fn page(title: &str) -> String {
     json!({
         "version": "4.19.7",
-        "sources": [{"id": "src1", "modelType": "dwtable", "path": "$DATA:/tables/shared.tbl"}],
+        "sources": [{"id": "src1", "modelType": "dwtable", "path": "$DATA:/shared.tbl"}],
         "canvas": {"id": "canvas", "type": "canvas", "components": [
             {"id": "label", "type": "text", "value": title},
             {"id": "cell", "type": "text", "value": "=src1.amount"}
@@ -149,7 +149,10 @@ fn records_hold_only_what_the_graph_does_not_say() {
         .iter()
         .map(|entry| entry["node"]["id"].as_str().expect("id"))
         .collect();
-    assert!(shared.contains(&"model:shared"), "{shared:?}");
+    assert!(
+        shared.contains(&"model:data/tables/shared.tbl"),
+        "{shared:?}"
+    );
     assert!(
         shared.iter().all(|id| !id.contains(PAGE)),
         "页面自己的节点已在图里：{shared:?}"
@@ -169,39 +172,55 @@ fn records_hold_only_what_the_graph_does_not_say() {
     );
 }
 
-/// 表被删后，节点由引用它的页面接手；表回来后再交还。每一步都等于从零建一遍。
+/// 表被删后它的节点消失，引用它的页面改为报告；表回来后恢复。每一步都等于从零建一遍。
 #[test]
-fn shared_nodes_change_hands_when_their_owner_comes_and_goes() {
+fn a_table_leaves_and_returns_with_its_file() {
     let project = Project::new("owner");
     let db = project.db("x.grafeo");
     scan(&project.source(), &db).expect("scan");
     let owner = |db: &Path| {
-        let node = open(db).get_node("model:shared").expect("read");
-        node.expect("shared model").origin_file
+        let node = open(db).get_node("model:data/tables/shared.tbl");
+        node.expect("read").and_then(|node| node.origin_file)
     };
     assert_eq!(owner(&db).as_deref(), Some(TABLE));
 
     project.remove(TABLE);
     project.assert_same_as_clean_build(&db, "table-removed");
-    assert_eq!(owner(&db).as_deref(), Some(PAGE));
+    assert_eq!(owner(&db), None);
 
     project.remove(PAGE);
     project.assert_same_as_clean_build(&db, "first-page-removed");
-    assert_eq!(owner(&db).as_deref(), Some("app/b.spg"));
 
     project.write(TABLE, &table(&["amount"]));
     project.assert_same_as_clean_build(&db, "table-back");
     assert_eq!(owner(&db).as_deref(), Some(TABLE));
 }
 
-/// 两个文件定义同一个节点：冲突在无变化的那一轮照样报告，胜出者被删后由另一个补上。
+/// 账本里两个文件定义同一个节点：无变化的那一轮照样报告，其中一个重扫后冲突消失。
+///
+/// 节点 id 含文件路径，扫描自己写不出这种账本，所以直接改记录。
 #[test]
-fn a_second_definition_survives_in_the_record() {
+fn a_second_definition_in_the_record_is_reported_until_rescanned() {
     let project = Project::new("two-definitions");
-    project.write("tables/z/shared.tbl", &table(&["other"]));
     let db = project.db("x.grafeo");
-    let first = scan(&project.source(), &db).expect("scan");
-    let again = scan(&project.source(), &db).expect("no change");
+    scan(&project.source(), &db).expect("scan");
+    let mut store = open(&db);
+    let mut ledgers = store.ownership_ledgers().expect("ledgers").clone();
+    let table_node = "model:data/tables/shared.tbl";
+    let mut second = ledgers[TABLE]
+        .entities
+        .iter()
+        .find(|entry| entry.node.id == table_node)
+        .expect("table definition")
+        .clone();
+    second.origin_file = PAGE.to_string();
+    let entities = &mut ledgers.get_mut(PAGE).expect("page ledger").entities;
+    entities.retain(|entry| entry.node.id != table_node);
+    entities.push(second);
+    entities.sort_by(|left, right| left.node.id.cmp(&right.node.id));
+    write_full_records(&mut store, &ledgers);
+    store.close().expect("close");
+
     let conflicts = |report: &metadata_checker::scanner::IndexReportWithDiagnostics| {
         json!(report.diagnostics)
             .as_array()
@@ -210,25 +229,28 @@ fn a_second_definition_survives_in_the_record() {
             .filter(|item| item["code"] == "GRAPH_OWNERSHIP_CONFLICT")
             .count()
     };
-    assert_eq!(conflicts(&first), 1);
-    assert_eq!(json!(first.diagnostics), json!(again.diagnostics));
-    assert_eq!(again.report.dirty, 0);
+    let unchanged = scan(&project.source(), &db).expect("no change");
+    assert_eq!((unchanged.report.dirty, conflicts(&unchanged)), (0, 1));
 
-    project.remove(TABLE);
-    project.assert_same_as_clean_build(&db, "winner-removed");
-    assert!(
-        open(&db)
-            .get_node("field:shared.other")
-            .expect("read")
-            .is_some()
-    );
+    project.write(PAGE, &page("A2"));
+    project.assert_same_as_clean_build(&db, "page-rescanned");
+    let rescanned = scan(&project.source(), &db).expect("after rescan");
+    assert_eq!(conflicts(&rescanned), 0);
 }
 
 /// 把图库改回上一版的样子：每条记录都是整份账本，版本标记为 1。
 fn downgrade_to_full_records(db: &Path) {
     let mut store = open(db);
     let ledgers = store.ownership_ledgers().expect("ledgers").clone();
-    for (origin, ledger) in &ledgers {
+    write_full_records(&mut store, &ledgers);
+    store.close().expect("close");
+}
+
+fn write_full_records(
+    store: &mut GrafeoGraphStore,
+    ledgers: &BTreeMap<String, FileContributionLedger>,
+) {
+    for (origin, ledger) in ledgers {
         let text = serde_json::to_string(ledger).expect("ledger json");
         store
             .test_force_state_record(&format!("origin_file:{origin}"), &text)
@@ -237,7 +259,6 @@ fn downgrade_to_full_records(db: &Path) {
     store
         .test_force_state_record(LEDGER_VERSION, "1")
         .expect("old version");
-    store.close().expect("close");
 }
 
 #[test]

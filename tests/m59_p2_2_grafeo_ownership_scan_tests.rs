@@ -20,9 +20,7 @@
 use metadata_checker::graph::{Edge, Node};
 use metadata_checker::graph_grafeo::GrafeoGraphStore;
 use metadata_checker::graph_redb::GraphDB;
-use metadata_checker::graph_store::{
-    GraphReadStore, GraphWriteStore, IndexStateStore, OwnershipStore,
-};
+use metadata_checker::graph_store::{GraphReadStore, GraphWriteStore, OwnershipStore};
 use metadata_checker::ownership::{FileContributionLedger, ProjectBinding};
 use metadata_checker::scanner::IndexReportWithDiagnostics;
 use metadata_checker::scanner::indexer::{IndexScanStore, ProjectIndexer};
@@ -102,16 +100,16 @@ fn seed_corpus(project: &Path) {
     write(
         project,
         "app/a.spg",
-        &page_with_dwtable("A", "src1", "$DATA:/tables/shared.tbl"),
+        &page_with_dwtable("A", "src1", "$DATA:/shared.tbl"),
     );
     write(
         project,
         "app/b.spg",
-        &page_with_dwtable("B", "src1", "$DATA:/tables/shared.tbl"),
+        &page_with_dwtable("B", "src1", "$DATA:/shared.tbl"),
     );
     write(
         project,
-        "tables/shared.tbl",
+        "data/tables/shared.tbl",
         &table_json("shared", &["col1", "col2"]),
     );
     write(project, "app/c.spg", &page_embedding("C", "a.spg"));
@@ -438,29 +436,6 @@ fn diagnostic_codes(with: &IndexReportWithDiagnostics) -> Vec<String> {
     codes
 }
 
-/// 冲突诊断的逐项指纹：`(code, node_id, count)`。
-///
-/// 只比裸 `code` 太弱——冲突落在**哪个**节点、聚合了**几个**来源，恰恰是
-/// 择一规则要不要报警的判据。两后端在计数或节点上分叉时，裸 code 集合依然
-/// 一致，比对就白做了。
-fn conflict_fingerprints(with: &IndexReportWithDiagnostics) -> Vec<String> {
-    let mut prints: Vec<String> = with
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| diagnostic.code == "GRAPH_OWNERSHIP_CONFLICT")
-        .map(|diagnostic| {
-            format!(
-                "{}|{}|{}",
-                diagnostic.code,
-                diagnostic.location.node_id.as_deref().unwrap_or("<none>"),
-                diagnostic.count.unwrap_or(0)
-            )
-        })
-        .collect();
-    prints.sort();
-    prints
-}
-
 // ------------------------------------------------------------------ 用例
 
 /// 全量首扫：空库上跑 ownership 扫描，两后端必须产出同一张图与同一份账本。
@@ -503,7 +478,7 @@ fn ownership_incremental_modify_add_delete_matches_across_backends() {
     // 1) 修改：改页面 A 的局部 source 名与组件文案。
     pair.write(
         "app/a.spg",
-        &page_with_dwtable("A2", "src2", "$DATA:/tables/shared.tbl"),
+        &page_with_dwtable("A2", "src2", "$DATA:/shared.tbl"),
     );
     pair.scan_both();
     pair.assert_identical_after_reopen("单文件修改后");
@@ -511,15 +486,18 @@ fn ownership_incremental_modify_add_delete_matches_across_backends() {
     // 2) 新增：新页面引用共享物理表，同时新增一张表。
     pair.write(
         "app/d.spg",
-        &page_with_dwtable("D", "src1", "$DATA:/tables/extra.tbl"),
+        &page_with_dwtable("D", "src1", "$DATA:/extra.tbl"),
     );
-    pair.write("tables/extra.tbl", &table_json("extra", &["id", "amount"]));
+    pair.write(
+        "data/tables/extra.tbl",
+        &table_json("extra", &["id", "amount"]),
+    );
     pair.scan_both();
     pair.assert_identical_after_reopen("新增文件后");
 
     // 3) 删除：删掉刚新增的两个文件，图与账本都要回到「不含它们」的形态。
     pair.remove("app/d.spg");
-    pair.remove("tables/extra.tbl");
+    pair.remove("data/tables/extra.tbl");
     pair.scan_both();
     pair.assert_identical_after_reopen("删除文件后");
 }
@@ -568,8 +546,9 @@ fn cross_page_local_models_and_shared_table_match_across_backends() {
             "[{label}]"
         );
         // 共享物理表恒全局，且必须真的存在（不是被局部模型取代）。
-        let physical = node_of("model:shared")
-            .unwrap_or_else(|| panic!("[{label}] 共享物理表 model:shared 必须存在"));
+        let physical = node_of("model:data/tables/shared.tbl").unwrap_or_else(|| {
+            panic!("[{label}] 共享物理表 model:data/tables/shared.tbl 必须存在")
+        });
         assert_eq!(physical.node_type, metadata_checker::graph::NodeType::Model);
     }
 
@@ -685,8 +664,8 @@ fn unreadable_redb_file_state_stops_scan_and_prepare_before_mutation() {
         after.load_scanner_diagnostic_entries().unwrap(),
         diagnostics_before
     );
-    assert_eq!(after.get_node("model:a").is_some(), true);
-    assert_eq!(after.get_node("model:b").is_some(), true);
+    assert_eq!(after.get_node("model:a.tbl").is_some(), true);
+    assert_eq!(after.get_node("model:b.tbl").is_some(), true);
     assert_eq!(after.ownership_ledgers().unwrap().contains_key(A), true);
     assert_eq!(after.ownership_ledgers().unwrap().contains_key(B), true);
     drop(after);
@@ -696,60 +675,12 @@ fn unreadable_redb_file_state_stops_scan_and_prepare_before_mutation() {
     let report = pair.redb_scan_with_diagnostics();
     assert_eq!((report.report.dirty, report.report.deleted), (0, 1));
     let after = GraphDB::open_readonly_with_ownership(&pair.redb_path, &pair.binding).unwrap();
-    assert_eq!(after.get_node("model:a").is_none(), true);
-    assert_eq!(after.get_node("model:b").is_some(), true);
+    assert_eq!(after.get_node("model:a.tbl").is_none(), true);
+    assert_eq!(after.get_node("model:b.tbl").is_some(), true);
     assert_eq!(after.ownership_ledgers().unwrap().contains_key(A), false);
     assert_eq!(after.ownership_ledgers().unwrap().contains_key(B), true);
     drop(after);
     std::fs::remove_dir_all(pair.project.parent().unwrap()).unwrap();
-}
-
-/// 来源冲突：同一物理模型 id 被两个源文件同时定义为 Definition ⇒ 两后端都必须
-/// 报 `GRAPH_OWNERSHIP_CONFLICT`，且 no-op 轮仍然报（冲突是持久状态，不是一次性
-/// 扫描告警）。
-///
-/// 构造方式：`.tbl` 的主模型 id 取**文件 stem**，所以不同目录下的同名 stem
-/// （`tables/v1/dup.tbl` 与 `tables/v2/dup.tbl`）会产出同一个 `model:dup`，
-/// 但它们的 logical_path 不同——于是两个来源都声明自己是 `model:dup` 的
-/// Definition。
-#[test]
-fn ownership_conflict_is_reported_on_both_backends_and_persists() {
-    let pair = Pair::new("conflict");
-    pair.write("tables/v1/dup.tbl", &table_json("dup", &["a"]));
-    pair.write("tables/v2/dup.tbl", &table_json("dup", &["b"]));
-
-    let (redb_codes, grafeo_codes) = pair.scan_both();
-    assert_eq!(redb_codes, grafeo_codes, "冲突结论必须一致");
-    assert!(
-        grafeo_codes
-            .iter()
-            .any(|code| code == "GRAPH_OWNERSHIP_CONFLICT"),
-        "grafeo 必须报来源冲突，实际：{grafeo_codes:?}"
-    );
-    // 逐项比对 (code, node_id, count)：冲突落在 model:dup 上、聚合 2 个来源，
-    // 两后端都必须给出同一份结论。裸 code 集合对不上这个粒度。
-    let expected = vec!["GRAPH_OWNERSHIP_CONFLICT|model:dup|2".to_string()];
-    assert_eq!(
-        conflict_fingerprints(&pair.redb_scan_with_diagnostics()),
-        expected,
-        "redb 冲突指纹必须精确到 (code, node_id, count)"
-    );
-    assert_eq!(
-        conflict_fingerprints(&pair.grafeo_scan_with_diagnostics()),
-        expected,
-        "grafeo 冲突指纹必须精确到 (code, node_id, count)"
-    );
-    pair.assert_identical_after_reopen("冲突场景");
-
-    // no-op 轮：文件没动，冲突仍然在——只报「本轮重建产出的冲突」会在这里丢。
-    let (redb_again, grafeo_again) = pair.scan_both();
-    assert_eq!(redb_again, grafeo_again);
-    assert!(
-        grafeo_again
-            .iter()
-            .any(|code| code == "GRAPH_OWNERSHIP_CONFLICT"),
-        "no-op 轮必须继续报来源冲突，实际：{grafeo_again:?}"
-    );
 }
 
 /// 未绑定 / 错绑定入口在灰度后仍被拒：接线不得顺手把 P2-1 闸门绕掉。
@@ -1036,48 +967,6 @@ fn scan_expect_changes(
     reports
 }
 
-/// 即使关系不变，冲突诊断更新和来源账本也必须落盘。
-#[test]
-fn unchanged_graph_does_not_hide_added_or_removed_definition_conflict() {
-    let pair = Pair::new("same-graph-conflict");
-    let table = table_json("dup", &[]);
-    let conflict = ["GRAPH_OWNERSHIP_CONFLICT|model:dup|2".to_string()];
-    pair.write("a/dup.tbl", &table);
-    scan_expect_changes(&pair, 1, 0);
-    let before = reopen_pair(&pair);
-    for original in &before {
-        assert_eq!(original.nodes.len(), 1);
-        assert!(original.nodes[0].starts_with("N|model:dup|Model|a/dup.tbl|"));
-        assert_eq!(original.ledgers.len(), 1);
-        assert_eq!(original.file_states.len(), 1);
-    }
-    pair.write("b/dup.tbl", &table);
-    for dirty in [1, 0] {
-        for result in scan_expect_changes(&pair, dirty, 0) {
-            assert_eq!(conflict_fingerprints(&result), conflict);
-        }
-        for (current, original) in reopen_pair(&pair).iter().zip(&before) {
-            assert_eq!(current.nodes, original.nodes);
-            assert_eq!(current.edges, original.edges);
-            assert_eq!(current.ledgers.len(), 2);
-            assert!(current.ledgers[1].starts_with("b/dup.tbl|"));
-            assert_eq!(current.file_states.len(), 2);
-            assert!(current.file_states[1].starts_with("F|b/dup.tbl|b/dup.tbl|"));
-        }
-    }
-    pair.remove("b/dup.tbl");
-    for result in scan_expect_changes(&pair, 0, 1) {
-        assert!(conflict_fingerprints(&result).is_empty());
-    }
-    for (current, original) in reopen_pair(&pair).iter().zip(&before) {
-        assert_eq!(current.nodes, original.nodes);
-        assert_eq!(current.edges, original.edges);
-        assert_eq!(current.ledgers, original.ledgers);
-        assert_eq!(current.file_states, original.file_states);
-        assert_eq!(current.scanner_entries, original.scanner_entries);
-    }
-}
-
 /// 从持久化诊断的计数验证失败状态，不依赖渲染后的诊断码。
 fn has_persisted_parse_failure(facts: &StoreFacts, source: &str) -> bool {
     let prefix = format!("S|{source}|");
@@ -1102,7 +991,10 @@ fn malformed_revision_keeps_last_good_facts_and_retryable_state() {
     let before = reopen_pair(&pair);
     for original in &before {
         assert_eq!(original.edges.len(), 1);
-        assert!(original.edges[0].starts_with("E|model:only->field:only.id|Contains|"));
+        assert!(
+            original.edges[0]
+                .starts_with("E|model:data/only.tbl->field:data/only.tbl|id|Contains|")
+        );
         assert_eq!(original.ledgers.len(), 1);
         assert_eq!(original.file_states.len(), 1);
     }
@@ -1263,7 +1155,7 @@ fn unused_dwtable_source_preserves_filter_owner_after_refresh() {
     const ROW_COUNT: &str = "field:app/filtered.spg|filtered.totalRowCount__";
     const CONDITION: &str = "cond:app/filtered.spg|filtered#filter#0#exp";
     const LOCATOR: &str = "sources[0].filter.clauses[0].exp";
-    const DECLARED_PATH: &str = "$DATA:/tables/shared.tbl";
+    const DECLARED_PATH: &str = "$DATA:/shared.tbl";
 
     fn fixture(with_filter: bool) -> String {
         let mut source = serde_json::json!({
@@ -1284,7 +1176,7 @@ fn unused_dwtable_source_preserves_filter_owner_after_refresh() {
         let inputs = outgoing.iter().filter(|view| {
             let edge = &view.edge;
             edge.edge_type == EdgeType::DataflowInput
-                && edge.to == "model:shared"
+                && edge.to == "model:data/tables/shared.tbl"
                 && edge.field_path.as_deref() == Some(DECLARED_PATH)
         });
         assert_eq!(inputs.count(), 1, "物理来源绑定不能随筛选撤销");
@@ -1325,7 +1217,7 @@ fn unused_dwtable_source_preserves_filter_owner_after_refresh() {
     }
 
     let pair = Pair::new("unused-dwtable-filter-owner");
-    pair.write("tables/shared.tbl", &table_json("shared", &["status"]));
+    pair.write("data/tables/shared.tbl", &table_json("shared", &["status"]));
     for with_filter in [true, false, true] {
         pair.write(PAGE, &fixture(with_filter));
         pair.scan_both();

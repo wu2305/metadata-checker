@@ -60,7 +60,7 @@ fn link_reference(
         let (target, target_edge) = if field.is_empty() {
             (scope.model_id(source)?, edge_type.clone())
         } else {
-            let id = scope.field_id(source, scope.column(field))?;
+            let id = scope.field_id(source, scope.column(source, field))?;
             let on_field = if writes {
                 EdgeType::FieldWrite
             } else {

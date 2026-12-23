@@ -3,7 +3,7 @@ use crate::graph::{
     Node, find_consumed_by_dataflows, find_dataflow_inputs, find_dataflow_outputs,
     find_produced_by, find_readers, find_writers,
 };
-use crate::graph_identity::{NodeIdKind, resolve_node_target};
+use crate::graph_identity::{NodeIdKind, field_node_id, resolve_node_target};
 use crate::graph_store::GraphReadStore;
 use crate::output::schema::format_next_query;
 use anyhow::Result;
@@ -400,7 +400,6 @@ pub fn build_query_model_output(
     // 此前的 next_queries 里没有任何指向字段的入口，链式血缘的问题（df_a -> physical_x
     // -> df_b）走到第二步就只能靠模型自己猜出 `field:` 这个前缀存在。已经出现在边上的
     // 字段名是确定的事实，直接拼成可执行命令交回去。
-    let model_name = model_id.strip_prefix("model:").unwrap_or(model_id);
     let mut field_names: Vec<String> = Vec::new();
     for entry in readers.iter().chain(writers.iter()) {
         let Some(path) = entry.get("field_path").and_then(|v| v.as_str()) else {
@@ -419,7 +418,7 @@ pub fn build_query_model_output(
     for field in field_names.iter().take(3) {
         output.next_queries.push(format_next_query(
             "--explain {} for field-level lineage (chain across DataFlows)",
-            &format!("field:{model_name}.{field}"),
+            &field_node_id(model_id, field),
         ));
     }
     output.next_queries.extend([
@@ -428,7 +427,8 @@ pub fn build_query_model_output(
     ]);
     if field_names.is_empty() {
         output.next_queries.push(format!(
-            "--explain 'field:{model_name}.<字段名>'（单个字段的上游来源与下游去向，跨 DataFlow 的链式传递要逐字段查）"
+            "--explain '{}'（单个字段的上游来源与下游去向，跨 DataFlow 的链式传递要逐字段查）",
+            field_node_id(model_id, "<字段名>")
         ));
     }
 

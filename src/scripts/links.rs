@@ -9,12 +9,11 @@ use crate::graph::EdgeType;
 use crate::graph_identity::{NodeIdKind, page_local_node_id};
 use crate::scanner::{ReferenceUnresolved, has_uri_scheme};
 use crate::superpage::{ActionEnabled, SuperPageMetadata};
-use crate::ui_sources::{UiDocument, UiProject};
+use crate::ui_sources::{ModelTarget, UiDocument, UiProject};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
 use std::sync::Arc;
 
 /// 一条确定的脚本调用。
@@ -169,13 +168,8 @@ impl<'a> ScriptProject<'a> {
         let mut links = ScriptLinks::default();
         let table: Value = serde_json::from_str(content)
             .with_context(|| format!("Failed to parse table metadata JSON for {path}"))?;
-        // 与 `scanner/tbl.rs` 的模型身份同一口径：取文件名主干
-        let name = Path::new(path)
-            .file_stem()
-            .with_context(|| format!("table path has no file name: {path}"))?
-            .to_string_lossy();
-        let path = path.replace('\\', "/");
-        self.dataflow_calls(&path, &format!("model:{name}"), &table, &mut links)?;
+        let model = ModelTarget::table(path, self.project.identity())?;
+        self.dataflow_calls(&model.path, &model.node_id(), &table, &mut links)?;
         Ok(links)
     }
 

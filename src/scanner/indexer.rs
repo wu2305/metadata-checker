@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use twox_hash::XxHash64;
 
 use super::spg::PageIdentityMode;
+use super::tbl::process_table_file;
 use super::{
     PageCatalog, process_script_file, process_script_links, process_spg_file_in_catalog,
     process_tbl_file_from_string, process_ui_document,
@@ -23,7 +24,7 @@ use crate::parsed_content::ParsedContent;
 use crate::scripts::{ScriptFile, ScriptKind, ScriptLinks, ScriptProject};
 use crate::source_id::{ProjectRef, SourceId};
 use crate::storage_provider::{DocumentProvider, LocalStorageProvider};
-use crate::ui_sources::{UiDocument, UiKind, UiProject};
+use crate::ui_sources::{ModelTarget, TableIdentity, UiDocument, UiKind, UiProject};
 use serde_json::Value;
 
 /// 发现的文件数量（阶段内部使用，不暴露字段级细节）
@@ -59,7 +60,9 @@ pub struct IndexPlan {
 /// - 9：`custom.ts` 在 `CustomJS` 之外直接导出的 `CustomActions` 也绑定页面函数。
 /// - 10：停用的动作不再有读写、跳转等边；同一页面里重复的组件 id 各有节点（`id@2`）；
 ///   动作记录顺序与名称；数据库列名连到列定义；提交动作只写提交范围里的输入。
-const SCANNER_SEMANTICS_VERSION: u32 = 10;
+/// - 11：表按文件路径、列按数据库列名标识，每列一个节点；数据库里的表是单独的节点；
+///   指不到表文件的路径和表里没有的列改记诊断。只影响绑定项目的图。
+const SCANNER_SEMANTICS_VERSION: u32 = 11;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
@@ -110,9 +113,12 @@ pub enum ParsedGraphContent {
 fn ledger_from_parsed_content(
     logical_path: &str,
     content: &ParsedGraphContent,
-    catalog: Option<&PageCatalog>,
+    catalog: &PageCatalog,
+    project: &UiProject<'_>,
     script_links: &ScriptLinks,
 ) -> Result<FileContributionLedger> {
+    let identity = PageIdentityMode::InProject(project);
+    let schema = crate::graph_schema::schema();
     let mut temporary = crate::memory_graph_store::MemoryGraphStore::new();
     match content {
         ParsedGraphContent::Spg(value) => {
@@ -120,13 +126,13 @@ fn ledger_from_parsed_content(
                 &mut temporary,
                 logical_path,
                 value.clone(),
-                crate::scanner::spg::PageIdentityMode::OwnershipPageLocal,
-                crate::graph_schema::schema(),
-                catalog,
+                identity,
+                schema,
+                Some(catalog),
             )?;
         }
         ParsedGraphContent::Tbl(text) => {
-            process_tbl_file_from_string(&mut temporary, logical_path, text)?;
+            process_table_file(&mut temporary, logical_path, text, identity, schema)?;
         }
         ParsedGraphContent::Ui(document) => {
             process_ui_document(&mut temporary, document)?;
@@ -165,17 +171,12 @@ fn ledger_from_parsed_content(
         }
     };
 
-    // 2. TBL 主模型名称：解析器的全局身份取**文件 stem**（tbl.rs“Use file stem as
-    //    model identifier”），不是 JSON `name`。这里必须与身份规则一致，否则主模型
-    //    会被误判为 Reference 并触发占位降级、同 stem 冲突也无法报告。
-    let tbl_primary_model = if is_tbl {
-        Path::new(logical_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_string())
-    } else {
-        None
-    };
+    // 2. 表文件定义的模型与列。这里必须与扫描的身份规则一致，否则主模型会被误判为
+    //    Reference 并触发占位降级。
+    let table = is_tbl
+        .then(|| ModelTarget::table(logical_path, project.identity()))
+        .transpose()?;
+    let table = table.map(|table| (table.node_id(), table.field_node_id("")));
 
     // 3. 判定 Definition vs Reference
     // 页面/组件/条件/动作只有 path 等于本文件时才是本源定义；embedsuperpage/link
@@ -195,14 +196,8 @@ fn ledger_from_parsed_content(
                 // 页面从不定义脚本：脚本节点只由脚本文件自己的处理产出
                 NodeType::Script => false,
             }
-        } else if is_tbl {
-            if let Some(ref primary) = tbl_primary_model {
-                let primary_model_id = format!("model:{}", primary);
-                let primary_field_prefix = format!("field:{}.", primary);
-                node.id == primary_model_id || node.id.starts_with(&primary_field_prefix)
-            } else {
-                node.path == logical_path
-            }
+        } else if let Some((model_id, field_prefix)) = &table {
+            node.id == *model_id || node.id.starts_with(field_prefix)
         } else {
             node.path == logical_path
         };
@@ -276,6 +271,7 @@ fn apply_ownership_changes(
     updates: &[ParsedGraphUpdate],
     deleted: &[DeletedFile],
     catalog: &PageCatalog,
+    project: &UiProject<'_>,
     script_links: &HashMap<String, ScriptLinks>,
 ) -> Result<(
     HashMap<String, Vec<String>>,
@@ -288,7 +284,8 @@ fn apply_ownership_changes(
         let mut ledger = ledger_from_parsed_content(
             &update.logical_path,
             &update.content,
-            Some(catalog),
+            catalog,
+            project,
             script_links,
         )?;
         ledger.revision = update.file_hash.clone();
@@ -471,6 +468,7 @@ impl FileScanDiagnostics {
 fn per_file_scan_diagnostic_entry(
     update: &ParsedGraphUpdate,
     catalog: &PageCatalog,
+    project: Option<&UiProject<'_>>,
     script_links: Option<&ScriptLinks>,
 ) -> Result<Option<(String, Vec<u8>)>> {
     let mut counts = match &update.content {
@@ -490,18 +488,19 @@ fn per_file_scan_diagnostic_entry(
                 value,
                 &update.logical_path,
                 Some(catalog),
-                // 与 `resolve_script_links` 一样，只有绑定项目的扫描才有脚本调用
-                match script_links {
-                    Some(_) => PageIdentityMode::OwnershipPageLocal,
-                    None => PageIdentityMode::LegacyGlobal,
-                },
+                project.map_or(PageIdentityMode::LegacyGlobal, PageIdentityMode::InProject),
                 &mut counts,
             )?;
             counts
         }
-        ParsedGraphContent::Tbl(_) | ParsedGraphContent::Script(_) => {
-            crate::scanner::spg::ScanDiagnostics::collecting()
+        ParsedGraphContent::Tbl(text) => {
+            let mut counts = crate::scanner::spg::ScanDiagnostics::collecting();
+            if let Some(project) = project {
+                super::tbl::report_inputs(&update.logical_path, text, project, &mut counts)?;
+            }
+            counts
         }
+        ParsedGraphContent::Script(_) => crate::scanner::spg::ScanDiagnostics::collecting(),
         ParsedGraphContent::Ui(document) => {
             crate::scanner::spg::ScanDiagnostics::for_ui_document(document)
         }
@@ -626,14 +625,17 @@ fn extend_dirty_with_referrers(
 ) {
     // `referenced_files` 里是正斜杠路径；Windows 上 `logical_path_of` 带平台分隔符，
     // 比较前统一成正斜杠（与 `PageCatalog` 同一口径）。
-    let mut changed_targets: HashSet<String> = plan
+    let is_table = |rel: &str| rel.ends_with(".tbl");
+    let (changed_tables, mut changed_targets): (HashSet<String>, HashSet<String>) = plan
         .dirty
         .iter()
         .map(|(rel, _, _)| rel.replace('\\', "/"))
         .chain(plan.deleted.iter().map(|(rel, _)| rel.replace('\\', "/")))
-        .filter(|rel| rel.ends_with(".spg") || ScriptKind::from_path(rel).is_some())
-        .collect();
-    if changed_targets.is_empty() {
+        .filter(|rel| {
+            is_table(rel) || rel.ends_with(".spg") || ScriptKind::from_path(rel).is_some()
+        })
+        .partition(|rel| is_table(rel));
+    if changed_targets.is_empty() && changed_tables.is_empty() {
         return;
     }
     // 只解码一次，下面按轮扫描。
@@ -647,7 +649,17 @@ fn extend_dirty_with_referrers(
         .collect();
     // 不动点：被补进来的引用者本身也会被重解析，它的 Page 节点随旧节点一起被批删，
     // 指向它的边（引用者的引用者所有）同样要靠重解析补回，所以要传递闭包。
-    let mut referrers: HashSet<String> = HashSet::new();
+    //
+    // 表文件例外：引用者要重新对照它的列，但引用者的节点不变，不必再往外传。只有绑定项目
+    // 的图会记下查过的表，它由账本重建，不批删节点。
+    let mut referrers: HashSet<String> = candidates
+        .iter()
+        .filter(|(path, referenced)| {
+            let is_dirty = plan.dirty.iter().any(|(rel, _, _)| rel == *path);
+            !is_dirty && referenced.iter().any(|rel| changed_tables.contains(rel))
+        })
+        .map(|(path, _)| (*path).clone())
+        .collect();
     loop {
         let mut grew = false;
         for (path, referenced) in &candidates {
@@ -703,11 +715,20 @@ fn extend_dirty_with_ui_documents(plan: &mut IndexPlan, files: &[PathBuf], proje
     plan.dirty.extend(extra);
 }
 
+/// 绑定项目的图按文件标识表和列；没有绑定的旧图保持原来的 id。
+fn table_identity(ownership_enabled: bool) -> TableIdentity {
+    match ownership_enabled {
+        true => TableIdentity::File,
+        false => TableIdentity::Name,
+    }
+}
+
 /// 解析引用时对照的项目：`files` 是本次发现的全部文件。
 fn project_context<'a>(
     files: &[PathBuf],
     project_dir: &'a Path,
     provider: &'a dyn DocumentProvider,
+    identity: TableIdentity,
 ) -> Result<UiProject<'a>> {
     let root = project_dir
         .canonicalize()
@@ -718,6 +739,7 @@ fn project_context<'a>(
     Ok(UiProject::new(
         files.iter().map(|path| logical_path_of(path, project_dir)),
         root_name,
+        identity,
         move |path| Ok(provider.read_bytes(&project_dir.join(path))?),
     ))
 }
@@ -727,12 +749,9 @@ fn project_context<'a>(
 /// 与写图分开解析：同一结果既决定建哪些边，又决定记哪些诊断和依赖。
 fn resolve_script_links(
     updates: &[ParsedGraphUpdate],
-    files: &[PathBuf],
-    project_dir: &Path,
-    provider: &dyn DocumentProvider,
+    context: &UiProject<'_>,
 ) -> Result<HashMap<String, ScriptLinks>> {
-    let context = project_context(files, project_dir, provider)?;
-    let project = ScriptProject::new(&context);
+    let project = ScriptProject::new(context);
     updates
         .iter()
         .map(|update| {
@@ -1335,8 +1354,14 @@ impl ProjectIndexer {
         project_dir: &Path,
         provider: &dyn DocumentProvider,
     ) -> Result<Vec<ParsedGraphUpdate>> {
-        Self::parse_dirty_files_with_failures(prev_states, dirty_files, project_dir, provider)
-            .map(|(updates, _)| updates)
+        Self::parse_dirty_files_with_failures(
+            prev_states,
+            dirty_files,
+            project_dir,
+            provider,
+            TableIdentity::Name,
+        )
+        .map(|(updates, _)| updates)
     }
 
     /// 阶段 3（M59-B3 完整版）：解析脏文件，同时返回**解析失败**的文件清单。
@@ -1349,6 +1374,7 @@ impl ProjectIndexer {
         dirty_files: &[DirtyFile],
         project_dir: &Path,
         provider: &dyn DocumentProvider,
+        identity: TableIdentity,
     ) -> Result<(Vec<ParsedGraphUpdate>, Vec<ParseFailure>)> {
         let mut updates = Vec::with_capacity(dirty_files.len());
         let mut failures: Vec<ParseFailure> = Vec::new();
@@ -1357,7 +1383,7 @@ impl ProjectIndexer {
             .any(|(rel, _, _)| UiKind::from_path(rel).is_some());
         let ui_project = if has_ui {
             let files = Self::discover_files(project_dir)?;
-            Some(project_context(&files, project_dir, provider)?)
+            Some(project_context(&files, project_dir, provider, identity)?)
         } else {
             None
         };
@@ -1863,18 +1889,24 @@ impl ProjectIndexer {
                 &plan.dirty,
                 project_dir,
                 &provider,
+                table_identity(ownership_enabled),
             )?;
             // M58.3 PR1 refix（F2）：per-file 诊断计数序列化，随 commit 载荷
             // 与图/file states 在同一事务落库（M58.3 复核返修：原子化）
+            let identity = table_identity(ownership_enabled);
+            let project = project_context(&files, project_dir, &provider, identity)?;
             let script_links = if ownership_enabled {
-                resolve_script_links(&updates, &files, project_dir, &provider)?
+                resolve_script_links(&updates, &project)?
             } else {
                 HashMap::new()
             };
+            let bound_project = ownership_enabled.then_some(&project);
             let mut scanner_entries = Vec::new();
             for update in &updates {
                 let links = script_links.get(&update.logical_path);
-                if let Some(entry) = per_file_scan_diagnostic_entry(update, &catalog, links)? {
+                if let Some(entry) =
+                    per_file_scan_diagnostic_entry(update, &catalog, bound_project, links)?
+                {
                     scanner_entries.push(entry);
                 }
             }
@@ -1911,6 +1943,7 @@ impl ProjectIndexer {
                     &updates,
                     &plan.deleted,
                     &catalog,
+                    &project,
                     &script_links,
                 )?;
                 ownership_conflicts = conflicts;
@@ -2287,19 +2320,25 @@ impl ProjectIndexer {
             &plan.dirty,
             project_dir,
             &provider,
+            table_identity(ownership_enabled),
         )?;
         // M58.3 PR2：与 scan 相同逻辑收集本轮 per-file scanner 诊断 entries，
         // 随 PreparedIndexUpdate 透传给调用方（diff-refresh 编排器）落库，
         // 候选图不落盘不代表诊断可以丢——持久化责任移交调用方。
+        let identity = table_identity(ownership_enabled);
+        let project = project_context(&files, project_dir, &provider, identity)?;
         let script_links = if ownership_enabled {
-            resolve_script_links(&updates, &files, project_dir, &provider)?
+            resolve_script_links(&updates, &project)?
         } else {
             HashMap::new()
         };
+        let bound_project = ownership_enabled.then_some(&project);
         let mut scanner_entries = Vec::new();
         for update in &updates {
             let links = script_links.get(&update.logical_path);
-            if let Some(entry) = per_file_scan_diagnostic_entry(update, &catalog, links)? {
+            if let Some(entry) =
+                per_file_scan_diagnostic_entry(update, &catalog, bound_project, links)?
+            {
                 scanner_entries.push(entry);
             }
         }
@@ -2330,6 +2369,7 @@ impl ProjectIndexer {
                 &updates,
                 &plan.deleted,
                 &catalog,
+                &project,
                 &script_links,
             )?;
             prepare_conflicts = conflicts;

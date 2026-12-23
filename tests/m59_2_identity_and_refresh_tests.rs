@@ -3,9 +3,9 @@
 //! M59-2 失败回归：身份必须在有损合并之前区分页面局部实体与物理实体。
 //!
 //! 已发现的反例（`codex/m59-2-ownership@2a65d7b`）：
-//! SPG source `id=orders`、`path=$DATA:/tables/orders.tbl` 时，建图“成功”，但
+//! SPG source `id=orders`、`path=$DATA:/orders.tbl` 时，建图“成功”，但
 //! - 期望的 `model:app/a.spg|orders` **不存在**；
-//! - `model:orders` 上出现 `DataflowInput` **自环**。
+//! - `model:data/tables/orders.tbl` 上出现 `DataflowInput` **自环**。
 //!
 //! 根因：scanner 先按旧全局 ID 建临时图（局部 source 与同名物理表塌成一个节点，
 //! `path`/`meta` 后写覆盖前写），再事后把 ID 转成页面局部——信息在转换前已丢失。
@@ -151,7 +151,7 @@ fn describe_diff(label_a: &str, a: &[String], label_b: &str, b: &[String]) -> St
 ///
 /// 独立预期（先于任何 full==incremental 比较）：
 /// - 局部实体 `model:app/a.spg|orders` 存在，node_type=Model，来源 app/a.spg；
-/// - 物理实体 `model:orders` 存在，来源 app/a.spg（Reference）；
+/// - 物理实体 `model:data/tables/orders.tbl` 存在，来源 app/a.spg（Reference）；
 /// - `DataflowInput` 边的端点是这两个**不同**节点，**不得自环**。
 #[test]
 fn local_source_sharing_name_with_physical_table_stays_distinct() {
@@ -162,11 +162,11 @@ fn local_source_sharing_name_with_physical_table_stays_distinct() {
     write(
         &project,
         "app/a.spg",
-        &page_with_dwtable("Page A", "orders", "$DATA:/tables/orders.tbl"),
+        &page_with_dwtable("Page A", "orders", "$DATA:/orders.tbl"),
     );
     write(
         &project,
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         &table_json("orders", &["order_id"]),
     );
     let db = dir.join("graph.db");
@@ -199,8 +199,8 @@ fn local_source_sharing_name_with_physical_table_stays_distinct() {
 
     // 独立预期 2：物理实体存在且身份为全局
     let physical = graph
-        .get_node("model:orders")
-        .expect("物理表 model:orders 必须存在");
+        .get_node("model:data/tables/orders.tbl")
+        .expect("物理表 model:data/tables/orders.tbl 必须存在");
     assert_eq!(physical.node_type, NodeType::Model);
 
     // 独立预期 3：DataflowInput 边端点不同，禁止自环
@@ -218,7 +218,7 @@ fn local_source_sharing_name_with_physical_table_stays_distinct() {
     }
     assert_eq!(
         inputs,
-        vec![format!("{local_id} -> model:orders")],
+        vec![format!("{local_id} -> model:data/tables/orders.tbl")],
         "DataflowInput 必须且只能从局部实体指向物理表"
     );
     assert!(self_loops.is_empty(), "不得出现 DataflowInput 自环");
@@ -254,16 +254,16 @@ fn cross_page_same_source_name_isolated_and_physical_table_shared() {
     write(
         &project,
         "app/a.spg",
-        &page_with_dwtable("Page A", "src1", "$DATA:/tables/shared.tbl"),
+        &page_with_dwtable("Page A", "src1", "$DATA:/shared.tbl"),
     );
     write(
         &project,
         "app/b.spg",
-        &page_with_dwtable("Page B", "src1", "$DATA:/tables/shared.tbl"),
+        &page_with_dwtable("Page B", "src1", "$DATA:/shared.tbl"),
     );
     write(
         &project,
-        "tables/shared.tbl",
+        "data/tables/shared.tbl",
         &table_json("shared", &["col1"]),
     );
     let db = dir.join("graph.db");
@@ -280,12 +280,12 @@ fn cross_page_same_source_name_isolated_and_physical_table_shared() {
     assert_eq!(a.origin_file.as_deref(), Some("app/a.spg"));
     assert_eq!(b.origin_file.as_deref(), Some("app/b.spg"));
 
-    // 物理表恒全局：两个页面的 DataflowInput 都指向同一个 model:shared
+    // 物理表恒全局：两个页面的 DataflowInput 都指向同一个 model:data/tables/shared.tbl
     let physical = graph
-        .get_node("model:shared")
-        .expect("物理表 model:shared 必须存在");
+        .get_node("model:data/tables/shared.tbl")
+        .expect("物理表 model:data/tables/shared.tbl 必须存在");
     assert_eq!(physical.node_type, NodeType::Model);
-    let edges = GraphReadStore::get_node_edges(&graph, "model:shared")
+    let edges = GraphReadStore::get_node_edges(&graph, "model:data/tables/shared.tbl")
         .expect("edges")
         .expect("物理表节点必须有邻居视图");
     let incoming: Vec<String> = edges.incoming.iter().map(|v| v.edge.from.clone()).collect();
@@ -303,11 +303,11 @@ fn cross_page_same_source_name_isolated_and_physical_table_shared() {
 
 /// 反例 1c：一个 source 的名字撞上**另一个 source 的物理表名**。
 ///
-/// 页面 A：source `beta` → `$DATA:/tables/alpha.tbl`
-/// 页面 B：source `alpha` → `$DATA:/tables/beta.tbl`
+/// 页面 A：source `beta` → `$DATA:/alpha.tbl`
+/// 页面 B：source `alpha` → `$DATA:/beta.tbl`
 ///
-/// 独立预期：`model:app/b.spg|alpha`（局部）与 `model:alpha`（物理，来自 A 的引用）
-/// 是两个节点；`model:app/a.spg|beta`（局部）与 `model:beta`（物理）同理。
+/// 独立预期：`model:app/b.spg|alpha`（局部）与 `model:data/tables/alpha.tbl`（物理，来自 A 的引用）
+/// 是两个节点；`model:app/a.spg|beta`（局部）与 `model:data/tables/beta.tbl`（物理）同理。
 /// 四个 id 两两不同，且没有任何一个局部实体被误判成物理占位。
 #[test]
 fn source_name_colliding_with_another_sources_physical_table_stays_distinct() {
@@ -318,15 +318,23 @@ fn source_name_colliding_with_another_sources_physical_table_stays_distinct() {
     write(
         &project,
         "app/a.spg",
-        &page_with_dwtable("Page A", "beta", "$DATA:/tables/alpha.tbl"),
+        &page_with_dwtable("Page A", "beta", "$DATA:/alpha.tbl"),
     );
     write(
         &project,
         "app/b.spg",
-        &page_with_dwtable("Page B", "alpha", "$DATA:/tables/beta.tbl"),
+        &page_with_dwtable("Page B", "alpha", "$DATA:/beta.tbl"),
     );
-    write(&project, "tables/alpha.tbl", &table_json("alpha", &["f_a"]));
-    write(&project, "tables/beta.tbl", &table_json("beta", &["f_b"]));
+    write(
+        &project,
+        "data/tables/alpha.tbl",
+        &table_json("alpha", &["f_a"]),
+    );
+    write(
+        &project,
+        "data/tables/beta.tbl",
+        &table_json("beta", &["f_b"]),
+    );
     let db = dir.join("graph.db");
     ProjectIndexer::scan_for_project(&project, &db, &binding).expect("scan");
     let graph = GraphDB::open_readonly_with_ownership(&db, &binding).expect("reopen");
@@ -334,8 +342,8 @@ fn source_name_colliding_with_another_sources_physical_table_stays_distinct() {
     for expected in [
         "model:app/a.spg|beta",
         "model:app/b.spg|alpha",
-        "model:alpha",
-        "model:beta",
+        "model:data/tables/alpha.tbl",
+        "model:data/tables/beta.tbl",
     ] {
         let node = graph
             .get_node(expected)
@@ -367,7 +375,7 @@ fn source_name_colliding_with_another_sources_physical_table_stays_distinct() {
         .collect();
     assert_eq!(
         a_targets,
-        vec!["model:alpha".to_string()],
+        vec!["model:data/tables/alpha.tbl".to_string()],
         "页面 A 的局部 beta 必须指向物理表 alpha"
     );
     let out_b = GraphReadStore::get_node_edges(&graph, "model:app/b.spg|alpha")
@@ -381,7 +389,7 @@ fn source_name_colliding_with_another_sources_physical_table_stays_distinct() {
         .collect();
     assert_eq!(
         b_targets,
-        vec!["model:beta".to_string()],
+        vec!["model:data/tables/beta.tbl".to_string()],
         "页面 B 的局部 alpha 必须指向物理表 beta"
     );
 
@@ -399,21 +407,21 @@ fn same_name_scenarios_full_and_incremental_are_identical() {
     write(
         &full_project,
         "app/a.spg",
-        &page_with_dwtable("Page A", "orders", "$DATA:/tables/orders.tbl"),
+        &page_with_dwtable("Page A", "orders", "$DATA:/orders.tbl"),
     );
     write(
         &full_project,
         "app/b.spg",
-        &page_with_dwtable("Page B", "src1", "$DATA:/tables/shared.tbl"),
+        &page_with_dwtable("Page B", "src1", "$DATA:/shared.tbl"),
     );
     write(
         &full_project,
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         &table_json("orders", &["order_id"]),
     );
     write(
         &full_project,
-        "tables/shared.tbl",
+        "data/tables/shared.tbl",
         &table_json("shared", &["col1"]),
     );
     let full_db = full_dir.join("graph.db");
@@ -424,11 +432,11 @@ fn same_name_scenarios_full_and_incremental_are_identical() {
     write(
         &inc_project,
         "app/a.spg",
-        &page_with_dwtable("Page A", "orders", "$DATA:/tables/orders.tbl"),
+        &page_with_dwtable("Page A", "orders", "$DATA:/orders.tbl"),
     );
     write(
         &inc_project,
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         &table_json("orders", &["order_id"]),
     );
     let inc_db = inc_dir.join("graph.db");
@@ -436,11 +444,11 @@ fn same_name_scenarios_full_and_incremental_are_identical() {
     write(
         &inc_project,
         "app/b.spg",
-        &page_with_dwtable("Page B", "src1", "$DATA:/tables/shared.tbl"),
+        &page_with_dwtable("Page B", "src1", "$DATA:/shared.tbl"),
     );
     write(
         &inc_project,
-        "tables/shared.tbl",
+        "data/tables/shared.tbl",
         &table_json("shared", &["col1"]),
     );
     let report =
@@ -466,32 +474,26 @@ fn same_name_scenarios_full_and_incremental_are_identical() {
     let _ = std::fs::remove_dir_all(&inc_dir);
 }
 
-/// 反例 3（C）：ownership 冲突必须是持久状态 —— 查询可见、重启可见、修复后消失。
-///
-/// 两个不同目录的同 stem `a.tbl` 撞同一个全局 `model:a`。
+/// 两个目录里的同名表是两个节点：扫描、不变的重扫与查询侧都没有冲突可报。
 #[test]
-fn ownership_conflict_is_queryable_persistent_and_recoverable() {
-    let tag = "conflict-lifecycle";
+fn tables_with_the_same_file_name_do_not_conflict() {
+    let tag = "same-file-name";
     let binding = ProjectBinding::new(format!("m59-2-{tag}")).expect("binding");
     let dir = unique_dir(tag);
     let project = dir.join("project");
-    write(&project, "tables/a.tbl", &table_json("a", &["f_a"]));
-    write(&project, "tables/other/a.tbl", &table_json("a", &["f_b"]));
+    write(&project, "data/tables/a.tbl", &table_json("a", &["f_a"]));
+    write(
+        &project,
+        "data/tables/other/a.tbl",
+        &table_json("a", &["f_b"]),
+    );
     let db = dir.join("graph.db");
 
-    // 1. scan 报告冲突
-    let outcome =
-        ProjectIndexer::scan_with_diagnostics_for_project(&project, &db, &binding).expect("scan");
-    assert!(
-        outcome
-            .diagnostics
-            .iter()
-            .any(|d| d.code == CODE_CONFLICT && d.message.contains("model:a")),
-        "scan 必须报告 model:a 冲突：{:?}",
-        outcome.diagnostics
-    );
-
-    // 2. 查询侧可见：runtime status.load_diagnostics 必须带同一冲突
+    for round in ["first", "unchanged"] {
+        let outcome = ProjectIndexer::scan_with_diagnostics_for_project(&project, &db, &binding)
+            .expect("scan");
+        assert_eq!(outcome.diagnostics.len(), 0, "{round}: {outcome:?}");
+    }
     let runtime =
         metadata_checker::runtime::GraphRuntime::load_with_project_dir_and_mode_for_project(
             &db,
@@ -500,107 +502,18 @@ fn ownership_conflict_is_queryable_persistent_and_recoverable() {
             &binding,
         )
         .expect("runtime load");
-    let status = runtime.status();
-    assert!(
-        status
-            .load_diagnostics
-            .iter()
-            .any(|d| d.code == CODE_CONFLICT),
-        "status.load_diagnostics 必须可见冲突（不是只出现在扫描报告里）：{:?}",
-        status.load_diagnostics
-    );
-    assert_eq!(
-        runtime.ownership_conflict_node_ids(),
-        vec!["model:a".to_string()],
-        "runtime 必须登记冲突节点 id"
-    );
-
-    // 3. 重启后仍可见（新句柄重新 load）
+    assert_eq!(runtime.ownership_conflict_node_ids(), Vec::<String>::new());
     drop(runtime);
-    let restarted =
-        metadata_checker::runtime::GraphRuntime::load_with_project_dir_and_mode_for_project(
-            &db,
-            None::<&std::path::Path>,
-            metadata_checker::runtime::RuntimeMode::OneShot,
-            &binding,
-        )
-        .expect("restart runtime load");
-    assert!(
-        restarted
-            .status()
-            .load_diagnostics
-            .iter()
-            .any(|d| d.code == CODE_CONFLICT),
-        "重启后冲突必须仍然可见"
-    );
-
-    // 4. no-op 重扫继续报告
-    let again =
-        ProjectIndexer::scan_with_diagnostics_for_project(&project, &db, &binding).expect("rescan");
-    assert!(
-        again.diagnostics.iter().any(|d| d.code == CODE_CONFLICT),
-        "no-op 重扫必须继续报告存量冲突"
-    );
-
-    // 5. 修复后冲突消失：移除冲突文件并删除其贡献
-    std::fs::remove_file(project.join("tables/other/a.tbl")).expect("remove conflict file");
-    let fixed =
-        ProjectIndexer::scan_with_diagnostics_for_project(&project, &db, &binding).expect("fix");
-    assert!(
-        !fixed.diagnostics.iter().any(|d| d.code == CODE_CONFLICT),
-        "修复后冲突必须消失：{:?}",
-        fixed.diagnostics
-    );
-    let after =
-        metadata_checker::runtime::GraphRuntime::load_with_project_dir_and_mode_for_project(
-            &db,
-            None::<&std::path::Path>,
-            metadata_checker::runtime::RuntimeMode::OneShot,
-            &binding,
-        )
-        .expect("runtime after fix");
-    assert!(
-        !after
-            .status()
-            .load_diagnostics
-            .iter()
-            .any(|d| d.code == CODE_CONFLICT),
-        "修复后查询侧也必须不再有冲突：{:?}",
-        after.status().load_diagnostics
-    );
-    assert!(after.ownership_conflict_node_ids().is_empty());
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 反例 3（C）：prepare 入口也必须把冲突交给调用方，不能丢弃。
-#[test]
-fn prepare_exposes_ownership_conflicts_to_caller() {
-    let tag = "prepare-conflict";
-    let binding = ProjectBinding::new(format!("m59-2-{tag}")).expect("binding");
-    let dir = unique_dir(tag);
-    let project = dir.join("project");
-    write(&project, "tables/a.tbl", &table_json("a", &["f_a"]));
-    write(&project, "tables/other/a.tbl", &table_json("a", &["f_b"]));
-    let db = dir.join("graph.db");
-    ProjectIndexer::scan_for_project(&project, &db, &binding).expect("seed scan");
-
-    // 改动其中一个文件使其变脏，走 prepare 的 dirty 路径
-    write(&project, "tables/a.tbl", &table_json("a", &["f_a", "f_c"]));
-    let prepared = ProjectIndexer::prepare_for_project(&project, &db, &binding).expect("prepare");
-    assert!(
-        prepared
-            .ownership_conflicts
-            .iter()
-            .any(|conflict| conflict.node_id == "model:a"),
-        "prepare 必须透出来源冲突，不能丢弃：{:?}",
-        prepared.ownership_conflicts
-    );
-    assert!(
-        !prepared.has_parse_failure(),
-        "本场景不应有解析失败：{:?}",
-        prepared.parse_failures
-    );
+    let graph = GraphDB::open_with_ownership(&db, &binding).expect("open");
+    for (table, column) in [
+        ("data/tables/a.tbl", "f_a"),
+        ("data/tables/other/a.tbl", "f_b"),
+    ] {
+        let model = graph.get_node(&format!("model:{table}"));
+        assert_eq!(model.map(|node| node.name), Some("a".to_string()));
+        let field = graph.get_node(&format!("field:{table}|{column}"));
+        assert_eq!(field.map(|node| node.name), Some(column.to_string()));
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -610,8 +523,8 @@ fn prepare_exposes_ownership_conflicts_to_caller() {
 /// 组件 `text1` 读取 `orders.order_id`，其中 source `orders` 与物理表
 /// `orders.tbl` 同名。独立预期（先于 full==incremental 比较）：
 /// - Reads 端点恰为四个不同节点：局部 `model:app/a.spg|orders`、
-///   局部字段 `field:app/a.spg|orders.order_id`、物理 `model:orders`、
-///   物理字段 `field:orders.order_id`——不得因同名而少边或并点；
+///   局部字段 `field:app/a.spg|orders.order_id`、物理 `model:data/tables/orders.tbl`、
+///   物理字段 `field:data/tables/orders.tbl|order_id`——不得因同名而少边或并点；
 /// - FieldAlias 恰为一条：局部字段 → 物理字段（不得反向、不得自环）；
 /// - 全图不得出现 Reads/FieldAlias/DataflowInput 自环。
 #[test]
@@ -623,11 +536,11 @@ fn reads_edges_resolve_local_and_physical_endpoints_for_same_name_source() {
     write(
         &project,
         "app/a.spg",
-        &page_with_dwtable_and_expr("orders", "$DATA:/tables/orders.tbl", "=orders.order_id"),
+        &page_with_dwtable_and_expr("orders", "$DATA:/orders.tbl", "=orders.order_id"),
     );
     write(
         &project,
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         &table_json("orders", &["order_id"]),
     );
     let db = dir.join("graph.db");
@@ -655,9 +568,9 @@ fn reads_edges_resolve_local_and_physical_endpoints_for_same_name_source() {
         reads,
         vec![
             "field:app/a.spg|orders.order_id".to_string(),
-            "field:orders.order_id".to_string(),
+            "field:data/tables/orders.tbl|order_id".to_string(),
             "model:app/a.spg|orders".to_string(),
-            "model:orders".to_string(),
+            "model:data/tables/orders.tbl".to_string(),
         ],
         "Reads 端点必须精确区分局部与物理四个节点：{reads:?}"
     );
@@ -677,7 +590,7 @@ fn reads_edges_resolve_local_and_physical_endpoints_for_same_name_source() {
         aliases,
         vec![(
             "field:app/a.spg|orders.order_id".to_string(),
-            "field:orders.order_id".to_string()
+            "field:data/tables/orders.tbl|order_id".to_string()
         )],
         "FieldAlias 必须恰为局部字段指向物理字段：{aliases:?}"
     );

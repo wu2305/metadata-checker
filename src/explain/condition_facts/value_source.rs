@@ -73,11 +73,12 @@ fn nearest_data_context_component(
     best.map(|(_, node)| node)
 }
 
-fn model_from_table_path(path: &str) -> Option<String> {
-    std::path::Path::new(path)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty())
+/// 路径对应的表节点；没有绑定项目的旧图里表以文件名标识。
+fn table_at_path(graph: &dyn GraphReadStore, path: &str) -> Option<crate::graph::Node> {
+    let stem = std::path::Path::new(path).file_stem()?.to_string_lossy();
+    [path, &stem]
+        .into_iter()
+        .find_map(|local| graph.get_node(&format!("model:{local}")).ok().flatten())
 }
 
 fn dataflow_field_origin(
@@ -154,9 +155,7 @@ fn build_value_source_context_from_derived_edge(
         .or_else(|| data_set_model.as_ref().map(|n| n.path.clone()));
     let dataflow_model = data_set_model_path
         .as_deref()
-        .and_then(model_from_table_path)
-        .map(|model| format!("model:{}", model))
-        .and_then(|model_id| graph.get_node(&model_id).ok().flatten());
+        .and_then(|path| table_at_path(graph, path));
     let dataflow_field_origin = dataflow_model
         .as_ref()
         .and_then(|node| dataflow_field_origin(node, bare_symbol));
@@ -261,9 +260,7 @@ pub(in crate::explain) fn build_value_source_context(
 
     let dataflow_model = data_set_model_path
         .as_deref()
-        .and_then(model_from_table_path)
-        .map(|model| format!("model:{}", model))
-        .and_then(|model_id| graph.get_node(&model_id).ok().flatten());
+        .and_then(|path| table_at_path(graph, path));
     let dataflow_field_origin = dataflow_model
         .as_ref()
         .and_then(|node| dataflow_field_origin(node, &bare_symbol));
