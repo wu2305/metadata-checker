@@ -1,4 +1,4 @@
-//! 图查询耗时探针：打开当前生效的 `.grafeo`，逐行读 GQL，逐行回写耗时。
+//! 图查询耗时探针：按 `--gql` 的方式打开当前生效的 `.grafeo`，逐行读 GQL，逐行回写耗时。
 //!
 //! 命令行每跑一条查询都要重新打开、关闭图库，测不出查询本身要多久；本探针把打开、
 //! 查询、关闭分开计时。由 `tools/graph-speed.py` 驱动，也可以手工用：
@@ -10,8 +10,7 @@
 //! 输出每行一个 JSON：先是 `open_ms`，然后每条查询一行 `ms`、`row_count`、`first_row`，最后是 `close_ms`。
 
 use anyhow::{Context, Result, bail};
-use metadata_checker::grafeo_generation::{ActivePointer, reopen_complete_grafeo_candidate};
-use metadata_checker::graph_grafeo::GrafeoGraphStore;
+use metadata_checker::graph_grafeo::GrafeoQueryReader;
 use metadata_checker::ownership::ProjectBinding;
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -28,12 +27,10 @@ fn main() -> Result<()> {
         );
     };
     let binding = ProjectBinding::new(project_ref)?;
-    let active =
-        reopen_complete_grafeo_candidate(&ActivePointer::for_database(Path::new(db_path)))?;
 
     let mut out = std::io::stdout().lock();
     let started = Instant::now();
-    let store = GrafeoGraphStore::open_with_ownership(&active, &binding)?;
+    let reader = GrafeoQueryReader::open_active(Path::new(db_path), Some(&binding))?;
     emit(&mut out, serde_json::json!({ "open_ms": millis(started) }))?;
 
     for line in std::io::stdin().lock().lines() {
@@ -42,7 +39,7 @@ fn main() -> Result<()> {
             continue;
         }
         let started = Instant::now();
-        let result = store
+        let result = reader
             .query_gql_read_only(&query, MAX_ROWS)
             .map_err(|error| anyhow::anyhow!("query failed: {query}: {error:?}"))?;
         let elapsed = millis(started);
@@ -58,7 +55,7 @@ fn main() -> Result<()> {
     }
 
     let started = Instant::now();
-    store.close()?;
+    drop(reader);
     emit(&mut out, serde_json::json!({ "close_ms": millis(started) }))
 }
 

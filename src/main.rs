@@ -53,6 +53,11 @@ fn session_refresh_filter_from_cli(
 }
 
 fn has_session_query_request(args: &cli::Cli) -> bool {
+    args.gql.is_some() || has_verb_query_request(args)
+}
+
+/// 除 `--gql` 外的查询：它们要读取整张图和加载期诊断，必须走完整的 runtime。
+fn has_verb_query_request(args: &cli::Cli) -> bool {
     args.query_model.is_some()
         || args.query_page.is_some()
         || args.query_cross.is_some()
@@ -68,7 +73,50 @@ fn has_session_query_request(args: &cli::Cli) -> bool {
         || args.find_component.is_some()
         || args.resolve_model.is_some()
         || args.advise_query.is_some()
-        || args.gql.is_some()
+}
+
+/// `.grafeo` 上只有 `--gql` 时，跳过 runtime 直接以只读方式查询。
+///
+/// 返回 `false` 表示不适用，调用方继续走 runtime。
+#[cfg(feature = "grafeo-store")]
+fn run_gql_read_only(
+    args: &cli::Cli,
+    db_path: &std::path::Path,
+    binding: Option<&metadata_checker::ownership::ProjectBinding>,
+) -> Result<bool> {
+    let Some(query) = args.gql.as_deref() else {
+        return Ok(false);
+    };
+    if has_verb_query_request(args) || !metadata_checker::graph_store::is_grafeo_db_path(db_path) {
+        return Ok(false);
+    }
+    let reader = metadata_checker::graph_grafeo::GrafeoQueryReader::open_active(db_path, binding)
+        .map_err(|error| anyhow::anyhow!("failed to open Grafeo graph: {error}"))?;
+    print_gql_result(args, reader.query_gql_read_only(query, args.gql_max_rows))?;
+    Ok(true)
+}
+
+/// 输出一次 GQL 的结果。失败输出结构化 `{ok:false,error:{code,message}}`，
+/// 与 session 命令同信封，调用方（LLM）按 code 决定下一步；成功输出结果表。
+fn print_gql_result(
+    args: &cli::Cli,
+    result: std::result::Result<
+        metadata_checker::graph_store::GqlRows,
+        metadata_checker::graph_store::GqlError,
+    >,
+) -> Result<()> {
+    match result {
+        Ok(table) if args.is_human() => println!("{}", table.to_tsv()),
+        Ok(table) => println!("{}", serde_json::to_string(&table.to_json())?),
+        Err(error) => println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "ok": false,
+                "error": {"code": error.code, "message": error.message},
+            }))?
+        ),
+    }
+    Ok(())
 }
 
 /// 执行一次三动词表面调用：裸名归一 -> 路由展开 -> 逐条执行 -> 合并输出。
@@ -1282,27 +1330,9 @@ fn run_query_commands(
         return Ok(true);
     }
 
-    // M59-3 C4：只读 GQL。失败输出结构化 `{ok:false,error:{code,message}}`，
-    // 与 session 命令同信封，调用方（LLM）按 code 决定下一步；成功输出结果表。
     if let Some(ref query) = args.gql {
-        match runtime.graph.query_gql_read_only(query, args.gql_max_rows) {
-            Ok(table) => {
-                if args.is_human() {
-                    println!("{}", table.to_tsv());
-                } else {
-                    println!("{}", serde_json::to_string(&table.to_json())?);
-                }
-            }
-            Err(error) => {
-                println!(
-                    "{}",
-                    serde_json::to_string(&serde_json::json!({
-                        "ok": false,
-                        "error": {"code": error.code, "message": error.message},
-                    }))?
-                );
-            }
-        }
+        let result = runtime.graph.query_gql_read_only(query, args.gql_max_rows);
+        print_gql_result(args, result)?;
         return Ok(true);
     }
 
@@ -2088,6 +2118,10 @@ fn main() -> Result<()> {
                 "graph queries require --project-dir, --graph-db-path, or --remote-index"
             )
         })?;
+        #[cfg(feature = "grafeo-store")]
+        if run_gql_read_only(&args, db_path, project_binding.as_ref())? {
+            return Ok(());
+        }
         let mut runtime = match &project_binding {
             Some(binding) => {
                 metadata_checker::runtime::GraphRuntime::load_with_project_dir_and_mode_for_project(
@@ -2156,6 +2190,10 @@ fn main() -> Result<()> {
             return Ok(());
         }
 
+        #[cfg(feature = "grafeo-store")]
+        if run_gql_read_only(&args, &db_path, project_binding.as_ref())? {
+            return Ok(());
+        }
         let mut runtime = match &project_binding {
             Some(binding) => match metadata_checker::runtime::GraphRuntime::load_with_project_dir_and_mode_for_project(
                 &db_path,

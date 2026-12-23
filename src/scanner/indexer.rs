@@ -1016,10 +1016,14 @@ impl ScanBackend {
         !matches!(self, Self::Redb(_))
     }
 
-    /// Complete the candidate side-state manifest and atomically switch active generation.
+    /// 写完 manifest 后切换生效的一代。
+    ///
+    /// 按值消费 `self`：候选库必须先关闭、把内容全部落进库文件，指针才能指向它。
+    /// 反过来的话，进程在两步之间退出会留下一个「已生效、内容却还在 WAL 里」的库，
+    /// 而只读查询和下一轮的整库复制都不看 WAL。
     #[cfg(feature = "grafeo-store")]
-    fn write_generation_manifest(
-        &mut self,
+    fn publish_generation(
+        self,
         commit: &IndexCommit,
         ownership_conflicts: &[crate::ownership::OwnershipConflict],
     ) -> Result<()> {
@@ -1048,14 +1052,11 @@ impl ScanBackend {
             Self::GrafeoCandidate {
                 store,
                 pointer,
-                candidate,
+                mut candidate,
             } => {
                 // `commit.checkpoint` 是远端 diff-refresh 的同步水位。本地扫描没有远端
                 // 水位，`None` 就是如实的提交内容：manifest 对它同样取摘要，不作为拒绝
                 // 激活的理由，也不得为了过闸在这里伪造一个水位。
-                let db_path = store.database_path().ok_or_else(|| {
-                    anyhow!("GRAPH_COMMIT_UNAVAILABLE: candidate database path is not available")
-                })?;
                 let ledgers = store.ownership_ledgers().ok_or_else(|| {
                     anyhow!("GRAPH_COMMIT_UNAVAILABLE: candidate ownership ledger is not enabled")
                 })?;
@@ -1069,6 +1070,9 @@ impl ScanBackend {
                 let mut manifest_commit = commit.clone();
                 manifest_commit.scanner_entries = persisted_diagnostics;
                 manifest_commit.scanner_deleted_paths.clear();
+                store
+                    .close()
+                    .map_err(|err| anyhow!("GRAPH_COMMIT_UNAVAILABLE: close candidate: {err}"))?;
                 let current = pointer.read().map_err(|err| {
                     anyhow!("read active generation before candidate switch: {err}")
                 })?;
@@ -1079,7 +1083,7 @@ impl ScanBackend {
                     )
                 });
                 let manifest = crate::grafeo_generation::write_existing_grafeo_manifest(
-                    db_path,
+                    &candidate.path,
                     &manifest_commit,
                     Some(ledger_digest),
                     &persisted_conflicts,
@@ -1094,10 +1098,10 @@ impl ScanBackend {
                     candidate.name.clone(),
                     manifest_digest,
                 );
-                candidate.activate(pointer, &next).map_err(|err| {
+                candidate.activate(&pointer, &next).map_err(|err| {
                     anyhow!(
                         "activate candidate={} pointer={}: {err}",
-                        db_path.display(),
+                        candidate.path.display(),
                         pointer.path().display()
                     )
                 })?;
@@ -1859,10 +1863,6 @@ impl ProjectIndexer {
                 scanner_deleted_paths,
             };
             let mut report = backend.persist_commit(commit.clone())?;
-            #[cfg(feature = "grafeo-store")]
-            if backend.requires_generation_manifest() {
-                backend.write_generation_manifest(&commit, &ownership_conflicts)?;
-            }
             // M58.3 复核返修：per-file 诊断计数已随 commit 同事务落库
             //（脏文件覆盖 entry，删除文件移除 entry），persist 成功后重新
             // load 合并全量——报告 envelope 反映全库口径，而非仅本轮脏文件。
@@ -1882,11 +1882,17 @@ impl ProjectIndexer {
             report.dirty = plan.dirty.len();
             report.deleted = plan.deleted.len();
             report.unchanged = plan.discovered_count.saturating_sub(plan.dirty.len());
+            let node_count = backend.store().node_count().map_err(|e| anyhow!("{e}"))?;
+            let edge_count = backend.store().edge_count().map_err(|e| anyhow!("{e}"))?;
+            #[cfg(feature = "grafeo-store")]
+            if backend.requires_generation_manifest() {
+                backend.publish_generation(&commit, &ownership_conflicts)?;
+            }
             return Ok(crate::scanner::IndexReportWithDiagnostics {
                 report,
                 diagnostics,
-                node_count: backend.store().node_count().map_err(|e| anyhow!("{e}"))?,
-                edge_count: backend.store().edge_count().map_err(|e| anyhow!("{e}"))?,
+                node_count,
+                edge_count,
             });
         }
 
@@ -2383,7 +2389,7 @@ mod tests {
             .persist_commit(commit.clone())
             .expect("persist candidate");
         backend
-            .write_generation_manifest(&commit, &[])
+            .publish_generation(&commit, &[])
             .expect("activate complete candidate");
 
         let pointer = crate::grafeo_generation::ActivePointer::for_database(&db_path);
@@ -2393,7 +2399,6 @@ mod tests {
             .expect("active candidate");
         assert!(selected.is_file());
         assert_eq!(pointer.read().expect("read pointer").unwrap().generation, 1);
-        drop(backend);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
