@@ -395,6 +395,30 @@ impl ScanDiagnostics {
         }
     }
 
+    /// 一个看板、报表或门户的诊断：没有落到具体对象上的引用，以及重复的组件 id。
+    #[cfg(feature = "cli-local")]
+    pub(crate) fn for_ui_document(document: &crate::ui_sources::UiDocument) -> Self {
+        let mut diags = Self::collecting();
+        let location = |json_path: &str| crate::output::Location {
+            source_file: Some(document.path.clone()),
+            node_id: Some(crate::ui_sources::ui_node_id(&document.path)),
+            json_path: Some(json_path.to_string()),
+        };
+        for unresolved in &document.unresolved {
+            diags.record_unresolved_reference(
+                location(&unresolved.json_path),
+                unresolved.detail.clone(),
+            );
+        }
+        for json_path in &document.duplicate_components {
+            diags.record_duplicate(
+                || location(json_path),
+                || "component id is already used on this page".to_string(),
+            );
+        }
+        diags
+    }
+
     /// 构造「一个文件解析失败」的诊断（由 indexer 在解析阶段失败时调用）。
     #[cfg(feature = "cli-local")]
     pub(crate) fn parse_failure(logical_path: &str, reason: &str) -> Self {
@@ -482,8 +506,8 @@ impl ScanDiagnostics {
                 self.unresolved_reference,
                 loc,
                 format!(
-                    "{} page reference(s) could not be resolved to a .spg page; \
-                     no edge was created for them",
+                    "{} reference(s) to another page, table, field or component \
+                     could not be resolved; no edge was created for them",
                     self.unresolved_reference
                 ),
             ));
@@ -1140,7 +1164,8 @@ pub fn process_spg_file_in_catalog(
             node_ids.insert(model_id.clone());
         }
 
-        // Extract dimensions as fields
+        // Extract dimensions and measures as fields
+        let content = &crate::tbl_single::with_all_fields(content.clone());
         if let Some(dimensions) = content.get("dimensions").and_then(|d| d.as_array()) {
             for dim in dimensions {
                 if let Some(name) = dim.get("name").and_then(|n| n.as_str()) {

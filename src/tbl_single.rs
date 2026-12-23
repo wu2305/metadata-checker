@@ -133,7 +133,8 @@ pub fn parse_tbl_from_value_with_source(source: &SourceId, raw: Value) -> Result
     // Table id: use dbTableName if available, else basename
     meta.table_id = meta.db_table_name.clone().or_else(|| basename);
 
-    // Parse dimensions (fields)
+    // Parse dimensions and measures (fields)
+    let raw = &with_all_fields(raw.clone());
     if let Some(dims) = raw.get("dimensions").and_then(|d| d.as_array()) {
         for (idx, dim) in dims.iter().enumerate() {
             if let Some(dim_obj) = dim.as_object() {
@@ -257,5 +258,115 @@ fn parse_dim_field(dim_obj: &serde_json::Map<String, serde_json::Value>, _idx: u
             .get("originalNode")
             .and_then(|v| v.as_str())
             .map(String::from),
+    }
+}
+
+/// 把度量并入 `dimensions`，使它成为模型的全部字段定义。
+///
+/// `measures` 与 `dimensions` 是同级数组，条目形状相同；下游只读 `dimensions`，不合并的话
+/// 表里所有度量列都会从图中消失。度量条目没有写 `isDimension` 时补上 `false`，读图者
+/// 不必知道字段出自哪个数组。同名时以维度为准：字段身份是 `<模型>.<字段名>`，不能让两条
+/// 定义争用同一个节点。
+///
+/// 平台两种写法都接受的 `length`（`32` 与 `"32"`）统一成数字，见 [`number_length`]。
+pub fn with_all_fields(mut table: serde_json::Value) -> serde_json::Value {
+    for key in ["dimensions", "measures"] {
+        if let Some(definitions) = table.get_mut(key).and_then(|value| value.as_array_mut()) {
+            definitions.iter_mut().for_each(number_length);
+        }
+    }
+    let measures = match table.get("measures").and_then(|value| value.as_array()) {
+        Some(measures) if !measures.is_empty() => measures.clone(),
+        _ => return table,
+    };
+    let mut definitions = table
+        .get("dimensions")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let dimension_names: std::collections::HashSet<String> = definitions
+        .iter()
+        .filter_map(|definition| definition.get("name")?.as_str().map(String::from))
+        .collect();
+    for mut measure in measures {
+        let taken = measure
+            .get("name")
+            .and_then(|name| name.as_str())
+            .is_some_and(|name| dimension_names.contains(name));
+        if taken {
+            continue;
+        }
+        if let Some(measure) = measure.as_object_mut() {
+            measure
+                .entry("isDimension")
+                .or_insert(serde_json::Value::Bool(false));
+        }
+        definitions.push(measure);
+    }
+    if let Some(table) = table.as_object_mut() {
+        table.insert("dimensions".to_string(), definitions.into());
+    }
+    table
+}
+
+/// 真实 `.tbl` 里有几十个字段把 `length` 写成 `"32"`。图中该属性是数字，照抄字符串会违反
+/// 图契约，使整个项目停止扫描。空字符串等同没有长度；其他文字原样保留，由契约检查报告。
+fn number_length(definition: &mut serde_json::Value) {
+    let Some(length) = definition.get_mut("length") else {
+        return;
+    };
+    let Some(written) = length.as_str().map(str::trim) else {
+        return;
+    };
+    if written.is_empty() {
+        *length = serde_json::Value::Null;
+    } else if let Ok(number) = written.parse::<u64>() {
+        *length = number.into();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_all_fields;
+    use serde_json::json;
+
+    #[test]
+    fn measures_become_fields_and_dimensions_win_on_the_same_name() {
+        let table = with_all_fields(json!({
+            "dimensions": [{"name": "月份", "isDimension": true}, {"name": "金额", "dbfield": "D"}],
+            "measures": [{"name": "金额", "dbfield": "M"}, {"name": "收入", "dbfield": "INCOME"}],
+        }));
+        assert_eq!(
+            table["dimensions"],
+            json!([
+                {"name": "月份", "isDimension": true},
+                {"name": "金额", "dbfield": "D"},
+                {"name": "收入", "dbfield": "INCOME", "isDimension": false},
+            ])
+        );
+    }
+
+    #[test]
+    fn length_is_a_number_however_it_is_written() {
+        let table = with_all_fields(json!({
+            "dimensions": [{"length": "32"}, {"length": 8}, {"length": ""}, {"length": "max"}],
+            "measures": [{"name": "收入", "length": " 18 "}],
+        }));
+        let lengths: Vec<_> = table["dimensions"]
+            .as_array()
+            .expect("fields")
+            .iter()
+            .map(|field| field["length"].clone())
+            .collect();
+        assert_eq!(
+            lengths,
+            vec![json!(32), json!(8), json!(null), json!("max"), json!(18)]
+        );
+    }
+
+    #[test]
+    fn tables_without_fields_are_unchanged() {
+        let table = json!({"version": "4.19.0"});
+        assert_eq!(with_all_fields(table.clone()), table);
     }
 }

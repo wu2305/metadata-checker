@@ -1,0 +1,66 @@
+{
+  "version": "4.19.4",
+  "params": [
+    {
+      "id": "param1",
+      "name": "ny"
+    }
+  ],
+  "sources": [
+    {
+      "id": "model1",
+      "modelType": "dwtable",
+      "path": "$DATA:/orders.tbl"
+    }
+  ],
+  "sheets": [
+    {
+      "id": "main",
+      "rows": [
+        {
+          "cells": [
+            {
+              "value": "项目",
+              "rowspan": 2
+            },
+            {
+              "value": "本月",
+              "colspan": 2
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "value": "收入"
+            },
+            {
+              "value": "成本"
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "value": "合计"
+            },
+            {
+              "value": "=SUM(model1.INCOME)",
+              "filters": [
+                {
+                  "exp": "model1.STAT_MONTH=param1"
+                }
+              ]
+            },
+            {
+              "value": "=SUM(model1.COST)"
+            },
+            {
+              "value": "=B3-C3"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

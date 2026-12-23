@@ -46,7 +46,7 @@ pub fn find_candidates(
     ))
 }
 
-/// 追溯节点所属的页面（通过 Contains 边）
+/// 追溯节点所属的页面、看板或报表（通过 Contains 边）
 pub fn find_parent_page(
     graph: &dyn GraphReadStore,
     node_id: &str,
@@ -54,7 +54,10 @@ pub fn find_parent_page(
     if let Some((_, incoming)) = get_node_edges_compat(graph, node_id)? {
         for (parent, edge) in incoming {
             if matches!(edge.edge_type, crate::graph::EdgeType::Contains) {
-                if matches!(parent.node_type, crate::graph::NodeType::Page) {
+                if matches!(
+                    parent.node_type,
+                    crate::graph::NodeType::Page | crate::graph::NodeType::Ui
+                ) {
                     return Ok(Some(parent.clone()));
                 }
                 if let Ok(Some(page)) = find_parent_page(graph, &parent.id) {
