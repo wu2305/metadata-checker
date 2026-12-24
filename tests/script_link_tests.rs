@@ -229,6 +229,31 @@ fn a_page_key_in_the_project_file_wins_over_a_type_key_in_the_app_file() {
 }
 
 #[test]
+fn directly_exported_functions_are_the_last_fallback() {
+    let own = "export const CustomActions = { pay() {}, print() {} };";
+    let hooks = custom_js(r#""*": { CustomActions: { pay() {} } }"#);
+    let other = "app/shop.app/q.spg";
+    let project = Project::new(
+        "fallback",
+        &[
+            (PAGE, &runs("pay")),
+            (other, &runs("print")),
+            (APP_SCRIPT, own),
+            (PROJECT_SCRIPT, &hooks),
+        ],
+    );
+    let graph = project.build();
+    graph.assert_calls(&[
+        executes(PAGE, PROJECT_SCRIPT, "pay"),
+        executes(other, APP_SCRIPT, "print"),
+    ]);
+    assert_eq!(
+        graph.meta(APP_SCRIPT)["entry_names"],
+        json!(["pay", "print"])
+    );
+}
+
+#[test]
 fn another_apps_file_does_not_bind_the_page() {
     let bindings = custom_js(r#""p.spg": { CustomActions: { pay() {} } }"#);
     let project = Project::new(

@@ -77,7 +77,11 @@ fn script_meta(script: &ScriptFile) -> Value {
         }
         ScriptKind::Frontend => {
             let bindings = &facts.bindings;
-            let names: BTreeSet<_> = bindings.values().flat_map(|b| &b.functions).collect();
+            let names: BTreeSet<_> = bindings
+                .values()
+                .chain(&facts.fallback)
+                .flat_map(|binding| &binding.functions)
+                .collect();
             meta["entry_names"] = json!(names);
             meta["bindings"] = bindings
                 .iter()

@@ -602,7 +602,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             opt(
                 "entry_names",
                 Array,
-                "Sorted names that can be called from outside. Backend: the exported names, and the functions a dataflow calls by name (onProcessData, ...). Frontend: every function in a CustomActions map. Names only, no code.",
+                "Sorted names that can be called from outside. Backend: the exported names, and the functions a dataflow calls by name (onProcessData, ...). Frontend: every function in a CustomActions map, inside CustomJS or exported directly. Names only, no code.",
             ),
             opt(
                 "bindings",
@@ -1432,11 +1432,11 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         meta_keys: &[opt(
             "page_key",
             Str,
-            "The key in the script's CustomJS map that applies to the page: its absolute path, its file name, its extension or *.",
+            "The key in the script's CustomJS map that applies to the page: its absolute path, its file name, its extension or *. CustomActions when the file exports the function directly, outside that map.",
         )],
         producers: &[producer(
             SCRIPT,
-            "An action of type script. Looks in the custom.ts of the page's own app and in public/hooks/custom.ts. A key for the page itself (path, else file name) wins over its extension, which wins over *; for equal keys the app's file wins.",
+            "An action of type script. Looks in the custom.ts of the page's own app and in public/hooks/custom.ts. A key for the page itself (path, else file name) wins over its extension, which wins over *, which wins over a CustomActions exported outside the CustomJS map; for equal keys the app's file wins.",
         )],
         absent_when: "A function that neither file binds to the page, or a file whose bindings cannot be read, gives no edge; it is a SCANNER_UNRESOLVED_REFERENCE occurrence in scanner_entry:<page path>. A page embedded in a page of another app runs with that app's custom.ts instead; the edge describes the page opened on its own. The platform's own sysdata scripts are not scanned.",
     },

@@ -84,10 +84,12 @@ enum KeyMatch {
     /// 扩展名，如 `spg`。
     Type,
     Any,
+    /// 不在 `CustomJS` 里、由文件直接导出的 `CustomActions`。
+    Fallback,
 }
 
 impl KeyMatch {
-    const BY_PRIORITY: [Self; 3] = [Self::Page, Self::Type, Self::Any];
+    const BY_PRIORITY: [Self; 4] = [Self::Page, Self::Type, Self::Any, Self::Fallback];
 }
 
 /// 解析脚本调用所需的项目上下文；每个脚本只读一次。
@@ -497,6 +499,7 @@ impl<'a> ScriptProject<'a> {
                 .or_else(|| exact(name)),
             KeyMatch::Type => exact(name.rsplit_once('.')?.1),
             KeyMatch::Any => exact("*"),
+            KeyMatch::Fallback => Some(("CustomActions", facts.fallback.as_ref()?)),
         }
     }
 }
