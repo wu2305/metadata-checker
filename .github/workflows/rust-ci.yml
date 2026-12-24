@@ -3,8 +3,8 @@
 # 与 CNB 的对应关系：
 #   - CNB 在 `**` push 与 pull_request 上跑，main push 再跑一遍 rust-ci；
 #     这里改为 pull_request + main push，分支 push 由 PR 事件覆盖，避免同一提交跑两遍。
-#   - 工具链固定为 1.100.0（与 .cnb/images/browser-wasm-ci.Dockerfile 的 RUST_TOOLCHAIN 一致），
-#     这样 rustfmt 输出与本地/CNB 一致，升级工具链时只改 RUST_TOOLCHAIN 一处。
+#   - 工具链固定为 1.100.0，与 CNB 镜像一致，这样 rustfmt 输出处处相同；升级时要一起改的
+#     地方列在 .cnb/images/browser-wasm-ci.Dockerfile 的 RUST_TOOLCHAIN 旁边。
 #   - 覆盖率沿用 cargo-llvm-cov 0.8.7 + `--test-threads=1`；CNB 的 `testing:coverage`
 #     平台徽章是 CNB 专有的，这里只上传 lcov.info 并把汇总写进 job summary。
 name: Rust CI
@@ -39,7 +39,7 @@ jobs:
     name: cargo fmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -52,7 +52,7 @@ jobs:
     name: check benches and wasm
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -67,13 +67,13 @@ jobs:
     name: test and coverage
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: llvm-tools-preview
       # 部分测试会调用 node（browser/ 下的 .mjs）；CNB 镜像基于 node:22。
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - uses: Swatinem/rust-cache@v2
@@ -107,7 +107,7 @@ jobs:
             cargo llvm-cov report --summary-only
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: lcov
           path: lcov.info
