@@ -401,3 +401,252 @@ fn a_reference_is_linked_once() {
     // 主流程按属性各记一条；补充的引用不再添第三条
     assert_eq!(fields.len(), 2, "{fields:?}");
 }
+
+/// 目的：停用的动作只留下节点；其余动作带着顺序、名称和等待条件，步骤可以从图里排出来。
+#[test]
+fn switched_off_actions_touch_nothing_and_steps_keep_their_order() {
+    let project = Project::new("steps");
+    project.write(
+        DETAIL,
+        &detail_page(json!([{"id": "button1", "type": "button", "actions": [
+            {"id": "a9", "actionType": "updateData", "triggerType": "click", "dataSet": "model2",
+             "name": "写入归档", "enabled": "condition", "conditionExp": "param1='1'",
+             "waitStatus": "end", "fieldValues": [
+                {"name": "total", "value": "1", "valueType": "const"}
+            ]},
+            {"id": "a1", "actionType": "updateData", "triggerType": "click", "dataSet": "model2",
+             "enabled": "false", "conditionExp": "model1.status='1'", "fieldValues": [
+                {"name": "owner", "value": "model1.customer", "valueType": "exp"}
+            ]},
+            {"id": "a5", "actionType": "submitData", "triggerType": "click", "enabled": false},
+            {"id": "a2", "actionType": "deleteData", "triggerType": "click", "dataSet": "model2"}
+        ]}])),
+    );
+    project.scan();
+    let action = |id: &str| format!("action:{DETAIL}|button1|{id}");
+    let meta = |id: &str| -> Value {
+        let rows = project.rows(&format!(
+            "MATCH (a:Node) WHERE a.id = '{}' RETURN a.meta",
+            action(id)
+        ));
+        serde_json::from_str(rows[0][0].as_str().expect("meta")).expect("json")
+    };
+
+    assert_eq!(project.links(&action("a1")), BTreeSet::new());
+    assert_eq!(project.links(&action("a5")), BTreeSet::new());
+    assert_eq!(
+        project.node_ids(&format!("cond:{DETAIL}|button1#")),
+        BTreeSet::from([format!("cond:{DETAIL}|button1#a9#conditionExp")])
+    );
+    has(
+        &project.links(&action("a9")),
+        &["FieldWrite field:archive.total"],
+    );
+    has(
+        &project.links(&action("a2")),
+        &["ActionWrites model:archive"],
+    );
+    let expected = json!({
+        "enabled": "condition", "order": 1, "title": "写入归档", "waitStatus": "end",
+        "conditionExp": "param1='1'", "waitPrev": null, "condition": null, "triggerType": "click",
+    });
+    assert_eq!(meta("a9"), expected);
+    assert_eq!(meta("a1")["enabled"], json!("false"));
+    let last = json!({
+        "enabled": "true", "order": 4,
+        "conditionExp": null, "waitPrev": null, "condition": null, "triggerType": "click",
+    });
+    assert_eq!(meta("a2"), last);
+}
+
+/// 目的：两个按钮 id 相同时各有节点，动作、条件和所属面板都不混在一起；
+/// 按 id 的引用连到保留原 id 的那个。
+#[test]
+fn components_with_the_same_id_stay_apart() {
+    let project = Project::new("same-id");
+    let button = |data_set: &str, condition: &str| {
+        json!({"id": "button1", "type": "button", "visibleCondition": condition, "actions": [
+            {"id": "a1", "actionType": "deleteData", "dataSet": data_set}
+        ]})
+    };
+    project.write(
+        DETAIL,
+        &detail_page(json!([
+            {"id": "panel1", "type": "panel", "components": [button("model1", "param1='1'")]},
+            {"id": "panel2", "type": "panel", "components": [button("model2", "param1='2'")]},
+            {"id": "text1", "type": "text", "exp": "button1.value"}
+        ])),
+    );
+    project.scan();
+    assert_eq!(
+        project.node_ids(&component("button1")),
+        BTreeSet::from([component("button1"), component("button1@2")])
+    );
+    has(
+        &project.links(&component("panel1")),
+        &["Contains comp:button1"],
+    );
+    has(
+        &project.links(&component("panel2")),
+        &["Contains comp:button1@2"],
+    );
+    for (id, model, other, condition) in [
+        ("button1", "model:orders", "model:archive", "param1='1'"),
+        ("button1@2", "model:archive", "model:orders", "param1='2'"),
+    ] {
+        let links = project.links(&format!("action:{DETAIL}|{id}|a1"));
+        has(&links, &[&format!("ActionWrites {model}")]);
+        assert!(
+            !links.contains(&format!("ActionWrites {other}")),
+            "{id} 混进了另一个按钮的动作：{links:#?}"
+        );
+        let meta = project.rows(&format!(
+            "MATCH (c:Node) WHERE c.id STARTS WITH 'cond:{DETAIL}|{id}#visibleCondition#' RETURN c.meta"
+        ));
+        let meta: Value = serde_json::from_str(meta[0][0].as_str().expect("meta")).expect("json");
+        assert_eq!(meta["raw_expr"], json!(condition));
+    }
+    has(
+        &project.links(&component("text1")),
+        &["DependsOn comp:button1"],
+    );
+}
+
+/// 目的：页面用数据库列名，能沿一条边找到中文名和定义；说不清指哪一列时不连。
+#[test]
+fn a_database_column_leads_to_its_definition() {
+    let project = Project::new("columns");
+    let column =
+        |name: &str, dbfield: &str| json!({"name": name, "dbfield": dbfield, "dataType": "C"});
+    let columns = json!([
+        column("审批状态", "approvalStatus"),
+        column("same", "same"),
+        column("code", "id"),
+        column("编号", "code"),
+        column("开始", "period"),
+        column("结束", "period"),
+        column("无列名", "")
+    ]);
+    project.write(
+        "data/tables/orders.tbl",
+        &json!({"dimensions": columns, "properties": {"modelDataType": "Table"}}),
+    );
+    let mut page = detail_page(json!([
+        {"id": "text1", "type": "text", "exp": "model1.approvalStatus"},
+        {"id": "text2", "type": "text", "exp": "model3.month_id"}
+    ]));
+    page["sources"][2]["content"]["dimensions"] = json!([column("月份", "month_id")]);
+    project.write(DETAIL, &page);
+    project.scan();
+
+    let aliases = |prefix: &str| -> BTreeSet<String> {
+        project
+            .rows(&format!(
+                "MATCH (a:Node)-[r:FieldAlias]->(b:Node) WHERE a.id STARTS WITH '{prefix}' \
+                 RETURN a.id, b.id, r.field_path"
+            ))
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    };
+    assert_eq!(
+        aliases("field:orders."),
+        BTreeSet::from([
+            "field:orders.approvalStatus field:orders.审批状态 orders.approvalStatus".to_string(),
+            "field:orders.id field:orders.code orders.id".to_string(),
+        ])
+    );
+    assert_eq!(
+        aliases(&format!("field:{DETAIL}|model3.")),
+        BTreeSet::from([format!(
+            "field:{DETAIL}|model3.month_id field:{DETAIL}|model3.月份 model3.month_id"
+        )])
+    );
+    let used = project.rows(
+        "MATCH (f:Node) WHERE f.id = 'field:orders.approvalStatus' RETURN f.name, f.meta, f.path",
+    );
+    let meta: Value = serde_json::from_str(used[0][1].as_str().expect("meta")).expect("json");
+    assert_eq!(used[0][0], json!("approvalStatus"));
+    assert_eq!(
+        meta,
+        json!({"name": "审批状态", "dbfield": "approvalStatus"})
+    );
+    assert_eq!(used[0][2], json!("data/tables/orders.tbl"));
+}
+
+/// 目的：提交动作写入的正是提交范围里的输入：点名面板时包括面板里各层的输入，
+/// 没设范围时只到所在对话框，不会把整页的输入都算进来。
+#[test]
+fn a_submit_writes_the_inputs_in_its_range() {
+    let project = Project::new("submit");
+    let input = |id: &str, field: &str| json!({"id": id, "type": "input", "submitField": field});
+    let submits = json!([
+        {"id": "named", "actionType": "submitData", "submitRange": "component",
+         "submitComponent": ["panel1"]},
+        {"id": "page", "actionType": "submitData", "submitRange": "page"},
+        {"id": "data", "actionType": "submitData", "submitRange": "dataset", "dataSet": ["model2"]},
+        {"id": "unset", "actionType": "submitData"},
+        {"id": "dialog", "actionType": "submitData", "submitRange": "dialog"}
+    ]);
+    project.write(
+        DETAIL,
+        &detail_page(json!([
+            {"id": "panel1", "type": "panel", "components": [
+                {"id": "panel2", "type": "panel", "components": [input("input1", "model1.amount")]}
+            ]},
+            {"id": "dialog1", "type": "dialog", "components": [
+                input("input2", "model1.status"),
+                {"id": "button2", "type": "button", "actions": submits.clone()}
+            ]},
+            input("input3", "model2.total"),
+            {"id": "button1", "type": "button", "actions": submits}
+        ])),
+    );
+    project.scan();
+    let written = |button: &str, action: &str| -> Vec<String> {
+        project
+            .links(&format!("action:{DETAIL}|{button}|{action}"))
+            .iter()
+            .filter_map(|link| link.strip_prefix("FieldWrite field:"))
+            .filter(|field| !field.starts_with("model"))
+            .map(str::to_string)
+            .collect()
+    };
+    let everything = vec!["archive.total", "orders.amount", "orders.status"];
+    for button in ["button1", "button2"] {
+        assert_eq!(written(button, "named"), vec!["orders.amount"]);
+        assert_eq!(written(button, "page"), everything);
+        assert_eq!(written(button, "data"), vec!["archive.total"]);
+    }
+    assert_eq!(written("button1", "unset"), everything);
+    assert_eq!(written("button1", "dialog"), Vec::<String>::new());
+    assert_eq!(written("button2", "unset"), vec!["orders.status"]);
+    assert_eq!(written("button2", "dialog"), vec!["orders.status"]);
+}
+
+/// 目的：两种「打开资源」的链接都连到目标页；打开网址的链接不看残留的下标。
+#[test]
+fn both_kinds_of_resource_links_reach_their_page() {
+    let project = Project::new("links");
+    let link = |id: &str, target_type: &str| json!({"id": id, "actionType": "link", "targetType": target_type, "path": 0});
+    let mut page = detail_page(json!([{"id": "button1", "type": "button", "actions": [
+        link("a1", "app"), link("a2", "ana"), link("a3", "url")
+    ]}]));
+    page["referenceResources"] = json!(["list.spg"]);
+    project.write(DETAIL, &page);
+    project.write(
+        "app/a.app/list.spg",
+        &json!({"canvas": {"id": "canvas", "type": "canvas"}}),
+    );
+    project.scan();
+    let links = |action: &str| project.links(&format!("action:{DETAIL}|button1|{action}"));
+    let opens = BTreeSet::from(["ActionNavigates page:app/a.app/list.spg".to_string()]);
+    assert_eq!(links("a1"), opens);
+    assert_eq!(links("a2"), opens);
+    assert_eq!(links("a3"), BTreeSet::new());
+}

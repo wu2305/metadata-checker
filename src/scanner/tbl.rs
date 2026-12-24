@@ -1,5 +1,7 @@
+use super::utils::add_column_aliases;
 use super::{add_edge_with_meta, add_node};
 use crate::graph::{EdgeType, NodeType};
+use crate::graph_identity::{NodeIdKind, global_node_id};
 use crate::graph_store::GraphWriteStore;
 use crate::graph_write_guard::SchemaGuard;
 use anyhow::{Context, Result, bail};
@@ -129,6 +131,17 @@ pub fn process_tbl_file_with_schema(
             }
         }
     }
+
+    add_column_aliases(
+        graph,
+        rel_path,
+        &model_name,
+        value.get("dimensions"),
+        |field| {
+            let local = format!("{model_name}.{field}");
+            Ok(global_node_id(NodeIdKind::Field, &local)?)
+        },
+    )?;
 
     // Process output physical table (dbTableName) for both App and DataFlow。
     // 空串表示未落表的数据流：没有输出物理表，所以不建输出边与输出字段
@@ -479,7 +492,6 @@ fn has_empty_db_table_name(value: &serde_json::Value) -> bool {
 }
 
 fn validate_table_identities(value: &serde_json::Value, model_name: &str) -> Result<()> {
-    use crate::graph_identity::{NodeIdKind, global_node_id};
     global_node_id(NodeIdKind::Model, model_name)?;
     if let Some(dimensions) = value.get("dimensions").and_then(|v| v.as_array()) {
         for name in dimensions

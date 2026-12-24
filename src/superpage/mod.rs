@@ -12,6 +12,7 @@ use std::path::Path;
 /// - 页面参数（params）和数据源（sources）
 ///
 /// 表达式引用解析：识别组件值引用、模型字段引用、页面参数引用等。
+mod component_ids;
 mod raw_types;
 use raw_types::*;
 mod types;
@@ -66,6 +67,15 @@ pub fn parse_superpage_from_value(raw_value: serde_json::Value) -> Result<SuperP
     );
 
     Ok(meta)
+}
+
+/// 同 [`parse_superpage_from_value`]，但页面里重复的组件 id 先编号，
+/// 见 [`component_ids::number_repeated_ids`]。
+pub fn parse_superpage_with_unique_ids(
+    mut raw_value: serde_json::Value,
+) -> Result<SuperPageMetadata> {
+    component_ids::number_repeated_ids(&mut raw_value);
+    parse_superpage_from_value(raw_value)
 }
 
 /// 读取并解析 .spg 文件
@@ -596,6 +606,9 @@ fn extract_components(
         .iter()
         .map(|a| SpgAction {
             id: a.id.clone(),
+            name: a.name.clone().filter(|name| !name.is_empty()),
+            enabled: ActionEnabled::of_action(a.enabled.as_ref()),
+            wait_status: a.wait_status.clone().filter(|status| !status.is_empty()),
             action_type: a.action_type.clone(),
             trigger_type: a.trigger_type.clone(),
             submit_range: a.submit_range.clone(),
@@ -623,14 +636,14 @@ fn extract_components(
                 })
                 .collect(),
             submit_component: a.submit_component.clone(),
-            // link(app) 动作的 path 是 referenceResources 的下标：不合法的形态保留 JSON 文本供
+            // 打开页面的 link 动作的 path 是 referenceResources 的下标：不合法的形态保留 JSON 文本供
             // 扫描诊断指出；其它动作的 path 维持原行为（只认字符串与 i64）。
             path: a.path.as_ref().and_then(|v| {
                 if let Some(s) = v.as_str() {
                     Some(s.to_string())
                 } else if let Some(n) = v.as_i64() {
                     Some(n.to_string())
-                } else if a.action_type == "link" && a.target_type == "app" && !v.is_null() {
+                } else if links_to_resource(&a.action_type, &a.target_type) && !v.is_null() {
                     Some(v.to_string())
                 } else {
                     None

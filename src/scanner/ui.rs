@@ -267,12 +267,22 @@ impl Writer<'_, '_> {
     fn write_actions(&mut self) -> Result<()> {
         for action in &self.document.actions {
             let id = self.action_id(&action.component, &action.id)?;
-            let meta = json!({
+            let mut meta = json!({
+                "enabled": action.enabled.as_str(),
+                "order": action.order,
                 "triggerType": action.trigger,
                 "condition": null,
                 "conditionExp": action.condition,
                 "waitPrev": action.wait_prev,
             });
+            for (key, value) in [
+                ("title", &action.title),
+                ("waitStatus", &action.wait_status),
+            ] {
+                if let Some(text) = value {
+                    meta[key] = json!(text);
+                }
+            }
             let name = format!("{}:{}", action.action_type, action.id);
             self.own(id.clone(), NodeType::Action, name, Some(meta))?;
             let component = self.component_id(&action.component)?;

@@ -469,7 +469,8 @@ fn node_missing_required_meta_keys_is_rejected() {
 #[test]
 fn write_without_meta_is_accepted_only_for_an_existing_node() {
     let full_meta = serde_json::json!({
-        "triggerType": "click", "condition": null, "conditionExp": null, "waitPrev": null
+        "triggerType": "click", "condition": null, "conditionExp": null, "waitPrev": null,
+        "enabled": "true", "order": 1
     });
     let mut store = MemoryGraphStore::new();
     let mut guard = SchemaGuard::new(&mut store, PAGE);

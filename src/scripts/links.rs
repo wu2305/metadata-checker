@@ -8,7 +8,7 @@ use super::{
 use crate::graph::EdgeType;
 use crate::graph_identity::{NodeIdKind, page_local_node_id};
 use crate::scanner::{ReferenceUnresolved, has_uri_scheme};
-use crate::superpage::SuperPageMetadata;
+use crate::superpage::{ActionEnabled, SuperPageMetadata};
 use crate::ui_sources::{UiDocument, UiProject};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -131,6 +131,9 @@ impl<'a> ScriptProject<'a> {
         let mut links = ScriptLinks::default();
         for component in &page.components {
             for action in &component.actions {
+                if action.enabled == ActionEnabled::Off {
+                    continue;
+                }
                 if let Some(call) = &action.script_call {
                     let id = format!("action:{page_path}|{}|{}", component.id, action.id);
                     self.resolve_call(&page_path, &id, call, &mut links)?;
@@ -151,6 +154,9 @@ impl<'a> ScriptProject<'a> {
     pub fn ui_links(&self, document: &UiDocument) -> Result<ScriptLinks> {
         let mut links = ScriptLinks::default();
         for action in &document.actions {
+            if action.enabled == ActionEnabled::Off {
+                continue;
+            }
             if let Some(call) = &action.script_call {
                 let id = document.action_node_id(&action.component, &action.id)?;
                 self.resolve_call(&document.path, &id, call, &mut links)?;

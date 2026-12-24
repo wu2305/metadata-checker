@@ -1,5 +1,6 @@
 mod references;
 
+use super::utils::add_column_aliases;
 use super::{
     PageCatalog, ReferenceUnresolved, add_edge_with_meta, add_identified_node, add_node,
     resolve_reference_path_in,
@@ -7,6 +8,7 @@ use super::{
 use crate::graph::{EdgeType, NodeType};
 use crate::graph_store::GraphWriteStore;
 use crate::graph_write_guard::SchemaGuard;
+use crate::superpage::{ActionEnabled, SpgAction, SpgComponent, links_to_resource};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -33,6 +35,20 @@ pub enum PageIdentityMode {
     LegacyGlobal,
     /// 来源账本 schema：页面局部模型/字段写入带页面段的 id。
     OwnershipPageLocal,
+}
+
+/// 解析页面。旧库的组件节点仍按原 id 建，重复的 id 共用一个节点；
+/// 来源账本 schema 下重复的 id 先编号，各建各的节点。
+fn parse_page(
+    value: serde_json::Value,
+    identity_mode: PageIdentityMode,
+) -> Result<crate::superpage::SuperPageMetadata> {
+    match identity_mode {
+        PageIdentityMode::OwnershipPageLocal => {
+            crate::superpage::parse_superpage_with_unique_ids(value)
+        }
+        PageIdentityMode::LegacyGlobal => crate::superpage::parse_superpage_from_value(value),
+    }
 }
 
 /// 页面局部身份作用域：把**页面局部实体**与**物理实体**在写入前分开。
@@ -219,6 +235,89 @@ pub fn scan_raw_occurrences(value: &serde_json::Value, logical_path: &str) -> Ve
     occurrences
 }
 
+/// 页面里可提交的输入组件，以及它们写入的 `<数据源>.<字段>`。
+struct SubmitFields<'a> {
+    /// `(组件 id, submitField)`，按页面顺序。
+    fields: Vec<(&'a str, &'a str)>,
+    components: HashMap<&'a str, &'a SpgComponent>,
+}
+
+impl<'a> SubmitFields<'a> {
+    fn new(components: &'a [SpgComponent]) -> Self {
+        let mut by_id = HashMap::new();
+        for component in components {
+            by_id.entry(component.id.as_str()).or_insert(component);
+        }
+        let fields = components
+            .iter()
+            .filter(|component| component.submit_data != Some(false))
+            .filter_map(|component| {
+                let field = component.properties.get("submitField")?;
+                Some((component.id.as_str(), field.as_str()))
+            })
+            .collect();
+        Self {
+            fields,
+            components: by_id,
+        }
+    }
+
+    fn of_component(&self, id: &str) -> Option<&'a str> {
+        let mut fields = self.fields.iter();
+        fields
+            .find(|(owner, _)| *owner == id)
+            .map(|(_, field)| *field)
+    }
+
+    /// 提交、校验动作包括的字段。范围的含义与平台执行时一致：点名容器时包括里面的全部输入；
+    /// 没设范围时是按钮所在的对话框，不在对话框里才是整页。
+    fn of_action(&self, host: &SpgComponent, action: &SpgAction) -> Vec<&'a str> {
+        let dialog = || {
+            let mut around = self.with_ancestors(&host.id);
+            around.find(|component| component.component_type == "dialog")
+        };
+        let roots: Vec<&str> = match action.submit_range.as_deref() {
+            Some("page") => return self.all(),
+            Some("dataset") => {
+                let source = action.data_set.as_deref();
+                let in_source = |field: &&str| field.split('.').next() == source;
+                return self.all().into_iter().filter(in_source).collect();
+            }
+            Some("component") => action.submit_component.iter().map(String::as_str).collect(),
+            Some("dialog") => dialog()
+                .map(|found| found.id.as_str())
+                .into_iter()
+                .collect(),
+            _ => match dialog() {
+                Some(found) => vec![found.id.as_str()],
+                None => return self.all(),
+            },
+        };
+        self.fields
+            .iter()
+            .filter(|(id, _)| {
+                self.with_ancestors(id)
+                    .any(|component| roots.contains(&component.id.as_str()))
+            })
+            .map(|(_, field)| *field)
+            .collect()
+    }
+
+    fn all(&self) -> Vec<&'a str> {
+        self.fields.iter().map(|(_, field)| *field).collect()
+    }
+
+    /// 组件自己和它外面的各层。旧库里重复的 id 没有编号，父子可能互指，所以限定层数。
+    fn with_ancestors(&self, id: &str) -> impl Iterator<Item = &'a SpgComponent> {
+        let parent_of = |component: &&'a SpgComponent| {
+            let parent = component.parent_id.as_deref()?;
+            self.components.get(parent).copied()
+        };
+        std::iter::successors(self.components.get(id).copied(), parent_of)
+            .take(self.components.len())
+    }
+}
+
 /// 页面里「引用另一个页面」的位置：`embedsuperpage` 的 `resPath` 与 `link`（app）动作的
 /// `path`，都应是 `referenceResources` 的下标。建边与诊断共用本函数，保证「哪些引用会建边」
 /// 与「哪些引用记诊断」同一口径。返回 `(所属节点 id, 原始下标文本)`，id 为页面局部组件/动作 id；
@@ -235,9 +334,12 @@ fn page_reference_sites(
             sites.push((format!("comp:{page}|{}", comp.id), comp.res_path.clone()));
         }
         for action in &comp.actions {
+            if action.enabled == ActionEnabled::Off {
+                continue;
+            }
             // link(app) 没有下标（`path` 缺失或为 null）同样是一处没有目标的跳转：
             // 语料里有未配置完成的 link 动作，图要能说明这里缺了目标。
-            if action.action_type == "link" && action.target_type == "app" {
+            if links_to_resource(&action.action_type, &action.target_type) {
                 sites.push((
                     format!("action:{page}|{}|{}", comp.id, action.id),
                     action.path.clone(),
@@ -258,9 +360,10 @@ pub(crate) fn scan_page_reference_failures(
     value: &serde_json::Value,
     logical_path: &str,
     catalog: Option<&PageCatalog>,
+    identity_mode: PageIdentityMode,
     diags: &mut ScanDiagnostics,
 ) -> Result<()> {
-    let meta = crate::superpage::parse_superpage_from_value(value.clone())
+    let meta = parse_page(value.clone(), identity_mode)
         .with_context(|| format!("Failed to parse {logical_path} for reference diagnostics"))?;
     for (node_id, raw_index) in page_reference_sites(logical_path, &meta) {
         let (json_path, outcome) = match &raw_index {
@@ -1190,8 +1293,8 @@ pub fn process_spg_file_in_catalog(
     let mut guard = SchemaGuard::with_schema(graph, schema, rel_path);
     // 遮蔽入参：下面的函数体原样使用 `graph`，写入全部经过守卫
     let graph: &mut dyn GraphWriteStore = &mut guard;
-    let component_contexts = collect_component_contexts(&raw_value);
-    let meta = crate::superpage::parse_superpage_from_value(raw_value)?;
+    let meta = parse_page(raw_value, identity_mode)?;
+    let component_contexts = collect_component_contexts(&meta.raw);
     let mut node_ids = std::collections::HashSet::new();
 
     // Build model_id -> path mapping from page sources for accurate model references
@@ -1293,6 +1396,14 @@ pub fn process_spg_file_in_catalog(
             }
         }
 
+        add_column_aliases(
+            graph,
+            rel_path,
+            model_name,
+            content.get("dimensions"),
+            |field| scope.field_id(model_name, field),
+        )?;
+
         // Extract dataFlow input sources (external tables referenced by ModelTable nodes)
         if let Some(nodes) = content
             .get("dataFlow")
@@ -1330,17 +1441,7 @@ pub fn process_spg_file_in_catalog(
         }
     }
 
-    // Build a map of component id -> submitField for action processing
-    let mut submit_field_map: HashMap<String, String> = HashMap::new();
-    for comp in &meta.components {
-        // Skip components explicitly marked as not submitting data
-        if comp.submit_data == Some(false) {
-            continue;
-        }
-        if let Some(sf) = comp.properties.get("submitField") {
-            submit_field_map.insert(comp.id.clone(), sf.clone());
-        }
-    }
+    let submit_fields = SubmitFields::new(&meta.components);
 
     let mut expr_map: std::collections::HashMap<&str, Vec<&crate::superpage::ComponentExpr>> =
         std::collections::HashMap::new();
@@ -1731,75 +1832,67 @@ pub fn process_spg_file_in_catalog(
     // Process actions (explicit writes from interactions)
     for comp in &meta.components {
         let comp_id = format!("comp:{}|{}", rel_path.replace("\\", "/"), comp.id);
-        for action in &comp.actions {
+        for (index, action) in comp.actions.iter().enumerate() {
             let action_id = format!(
                 "action:{}|{}|{}",
                 rel_path.replace("\\", "/"),
                 comp.id,
                 action.id
             );
+            let mut action_meta = serde_json::json!({
+                "waitPrev": action.wait_prev,
+                "condition": action.condition,
+                "conditionExp": action.condition_exp,
+                "triggerType": action.trigger_type,
+                "enabled": action.enabled.as_str(),
+                "order": index + 1,
+            });
+            for (key, value) in [("title", &action.name), ("waitStatus", &action.wait_status)] {
+                if let Some(text) = value {
+                    action_meta[key] = serde_json::json!(text);
+                }
+            }
             add_node(
                 graph,
                 action_id.clone(),
                 NodeType::Action,
                 rel_path.to_string(),
                 format!("{}:{}", action.action_type, action.id),
-                Some(serde_json::json!({
-                    "waitPrev": action.wait_prev,
-                    "condition": action.condition,
-                    "conditionExp": action.condition_exp,
-                    "triggerType": action.trigger_type,
-                })),
+                Some(action_meta),
             )?;
             node_ids.insert(action_id.clone());
             add_edge_with_meta(graph, &comp_id, &action_id, EdgeType::Triggers, None, None)?;
+            if action.enabled == ActionEnabled::Off {
+                // 停用的动作不会执行：节点说明它存在，但不连它本来会写、会打开的对象
+                continue;
+            }
 
             match action.action_type.as_str() {
                 "submitData" => {
-                    let target_comps: Vec<String> = match action.submit_range.as_deref() {
-                        Some("page") | Some("dataset") => {
-                            // Submit ALL components with submitField
-                            submit_field_map.keys().cloned().collect()
-                        }
-                        Some("component") | Some("dialog") => {
-                            // Only submit explicitly specified components
-                            action.submit_component.clone()
-                        }
-                        _ => {
-                            // Default: if submitComponent specified, use it; otherwise collect all
-                            if action.submit_component.is_empty() {
-                                submit_field_map.keys().cloned().collect()
-                            } else {
-                                action.submit_component.clone()
-                            }
-                        }
-                    };
-                    for target_comp_id in target_comps {
-                        if let Some(submit_field) = submit_field_map.get(&target_comp_id) {
-                            let parts: Vec<&str> = submit_field.split('.').collect();
-                            if parts.len() >= 2 {
-                                let model = parts[0];
-                                let field = parts[1..].join(".");
-                                let action_meta = serde_json::json!({
-                                    "reason": format!("Action 'submitData' writes to field '{}'", field),
-                                    "actor_kind": "action",
-                                    "actor_id": action_id,
-                                    "operation": "ActionWrites",
-                                    "trigger": action.trigger_type,
-                                    "target_model": model,
-                                    "target_field": field,
-                                    "source_expr": format!("{}.{}", model, field),
-                                });
-                                add_model_write_with_scope(
-                                    graph,
-                                    &action_id,
-                                    model,
-                                    &field,
-                                    EdgeType::ActionWrites,
-                                    action_meta,
-                                    &scope,
-                                )?;
-                            }
+                    for submit_field in submit_fields.of_action(comp, action) {
+                        let parts: Vec<&str> = submit_field.split('.').collect();
+                        if parts.len() >= 2 {
+                            let model = parts[0];
+                            let field = parts[1..].join(".");
+                            let action_meta = serde_json::json!({
+                                "reason": format!("Action 'submitData' writes to field '{}'", field),
+                                "actor_kind": "action",
+                                "actor_id": action_id,
+                                "operation": "ActionWrites",
+                                "trigger": action.trigger_type,
+                                "target_model": model,
+                                "target_field": field,
+                                "source_expr": format!("{}.{}", model, field),
+                            });
+                            add_model_write_with_scope(
+                                graph,
+                                &action_id,
+                                model,
+                                &field,
+                                EdgeType::ActionWrites,
+                                action_meta,
+                                &scope,
+                            )?;
                         }
                     }
                 }
@@ -1857,7 +1950,7 @@ pub fn process_spg_file_in_catalog(
                         }
                     }
                 }
-                "link" if action.target_type.as_str() == "app" => {
+                "link" if links_to_resource(&action.action_type, &action.target_type) => {
                     // path 是 referenceResources 的下标；解析不了时没有目标页面可连，
                     // 但参数表达式里的模型读取与目标无关，仍要入图（诊断由
                     // `scan_page_reference_failures` 记录）。
@@ -2114,45 +2207,30 @@ pub fn process_spg_file_in_catalog(
                     }
                 }
                 "validateData" => {
-                    let target_comps: Vec<String> = match action.submit_range.as_deref() {
-                        Some("page") | Some("dataset") => {
-                            submit_field_map.keys().cloned().collect()
-                        }
-                        Some("component") | Some("dialog") => action.submit_component.clone(),
-                        _ => {
-                            if action.submit_component.is_empty() {
-                                submit_field_map.keys().cloned().collect()
-                            } else {
-                                action.submit_component.clone()
-                            }
-                        }
-                    };
-                    for target_comp_id in target_comps {
-                        if let Some(submit_field) = submit_field_map.get(&target_comp_id) {
-                            let parts: Vec<&str> = submit_field.split('.').collect();
-                            if parts.len() >= 2 {
-                                let model = parts[0];
-                                let field = parts[1..].join(".");
-                                let val_meta = serde_json::json!({
-                                    "reason": format!("Action 'validateData' validates field '{}'", field),
-                                    "actor_kind": "action",
-                                    "actor_id": action_id,
-                                    "operation": "ActionValidates",
-                                    "trigger": action.trigger_type,
-                                    "target_model": model,
-                                    "target_field": field,
-                                    "source_expr": format!("{}.{}", model, field),
-                                });
-                                add_model_write_with_scope(
-                                    graph,
-                                    &action_id,
-                                    model,
-                                    &field,
-                                    EdgeType::ActionValidates,
-                                    val_meta,
-                                    &scope,
-                                )?;
-                            }
+                    for submit_field in submit_fields.of_action(comp, action) {
+                        let parts: Vec<&str> = submit_field.split('.').collect();
+                        if parts.len() >= 2 {
+                            let model = parts[0];
+                            let field = parts[1..].join(".");
+                            let val_meta = serde_json::json!({
+                                "reason": format!("Action 'validateData' validates field '{}'", field),
+                                "actor_kind": "action",
+                                "actor_id": action_id,
+                                "operation": "ActionValidates",
+                                "trigger": action.trigger_type,
+                                "target_model": model,
+                                "target_field": field,
+                                "source_expr": format!("{}.{}", model, field),
+                            });
+                            add_model_write_with_scope(
+                                graph,
+                                &action_id,
+                                model,
+                                &field,
+                                EdgeType::ActionValidates,
+                                val_meta,
+                                &scope,
+                            )?;
                         }
                     }
                 }
@@ -2162,7 +2240,7 @@ pub fn process_spg_file_in_catalog(
                         targets.push(ds.clone());
                     }
                     for sc in &action.submit_component {
-                        if let Some(submit_field) = submit_field_map.get(sc) {
+                        if let Some(submit_field) = submit_fields.of_component(sc) {
                             let parts: Vec<&str> = submit_field.split('.').collect();
                             if !parts.is_empty() {
                                 let model = parts[0].to_string();
