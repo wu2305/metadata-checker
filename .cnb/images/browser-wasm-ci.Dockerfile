@@ -3,6 +3,8 @@ FROM node:22-bookworm
 ENV RUSTUP_HOME=/usr/local/rustup
 ENV CARGO_HOME=/usr/local/cargo
 ENV PATH=/usr/local/cargo/bin:${PATH}
+# 升级工具链时一起改：.github/workflows/ 三个文件的 RUST_TOOLCHAIN、.cnb.yml 缓存卷的组名、
+# docs/runbooks/cnb-remote-dev-env.md；最低版本变了再改 Cargo.toml 的 rust-version。
 ENV RUST_TOOLCHAIN=1.100.0
 ENV CARGO_LLVM_COV_VERSION=0.8.7
 

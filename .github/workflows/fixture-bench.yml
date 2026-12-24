@@ -48,11 +48,11 @@ jobs:
       BENCHER_UPLOAD_REQUIRED: ${{ vars.BENCHER_UPLOAD_REQUIRED || 'false' }}
       CNB_BRANCH: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - uses: Swatinem/rust-cache@v2
@@ -79,7 +79,7 @@ jobs:
             --bench query_micro_bench \
             --target-dir target/criterion-ci/query-micro \
             -- --sample-size 10 --warm-up-time 1 --measurement-time 2 --nresamples 1000 --noplot
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: criterion-fixture-reports

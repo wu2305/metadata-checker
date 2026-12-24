@@ -48,12 +48,12 @@ jobs:
     name: offscreen smoke bench
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-unknown-unknown
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - uses: Swatinem/rust-cache@v2
@@ -93,7 +93,7 @@ jobs:
             --summary "$BENCH_DIR/browser-offscreen-summary.json" \
             --output "$BENCH_DIR/browser-offscreen-bencher-bmf.json" \
             --stats p50
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: browser-offscreen-bench
