@@ -3,7 +3,7 @@
 //! 这些文件引用字段时写的是物理列名（`dbfield`），图里的字段身份却是业务名，两者的对应
 //! 关系只在被引用的 `.tbl` 里；所以解析必须能读到别的文件。
 
-use super::{ModelTarget, PageKind};
+use super::{ModelTarget, PageKind, TableIdentity};
 use crate::scanner::{
     ReferenceUnresolved, has_uri_scheme, join_root_sibling, locate_app_dir, locate_project_root,
     split_dollar_prefix,
@@ -14,11 +14,15 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-/// 一个数据模型：它的身份，以及从物理列名到业务名的对应。
+/// 一个数据模型：它的身份，以及从引用写法到列的对应。
 #[derive(Debug, Clone)]
 pub struct ModelFields {
     pub target: Arc<ModelTarget>,
-    /// 小写 `dbfield` 到字段业务名。
+    /// 小写 `dbfield` 到列的标识，见 [`super::columns`]。
+    columns: HashMap<String, String>,
+    /// 显示名到列的标识。
+    display_names: HashMap<String, String>,
+    /// 列标识到显示名；没有显示名的列不在其中。
     names: HashMap<String, String>,
     /// 小写 `dbfield` 到维表引用，写法相对模型所在的文件。
     dimension_tables: HashMap<String, String>,
@@ -28,14 +32,18 @@ impl ModelFields {
     /// 由模型定义（`.tbl` 内容或内嵌数据流的 `content`）建立对应关系。
     pub fn new(target: ModelTarget, definition: Value) -> Self {
         let fields = crate::tbl_single::with_all_fields(definition);
+        let mut columns = HashMap::new();
+        let mut display_names = HashMap::new();
         let mut names = HashMap::new();
         let mut dimension_tables = HashMap::new();
-        for field in items(&fields, "dimensions") {
-            let Some(name) = field.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let column = field.get("dbfield").and_then(Value::as_str).unwrap_or(name);
-            names.insert(column.to_lowercase(), name.to_string());
+        for (key, field) in super::columns(&fields, target.identity) {
+            let text = |key: &str| field.get(key).and_then(Value::as_str);
+            let column = text("dbfield").unwrap_or(&key);
+            columns.insert(column.to_lowercase(), key.clone());
+            if let Some(name) = text("name").filter(|name| !name.is_empty()) {
+                display_names.insert(name.to_string(), key.clone());
+                names.insert(key.clone(), name.to_string());
+            }
             if let Some(reference) = field.get("dimensionPath").and_then(Value::as_str)
                 && !reference.is_empty()
             {
@@ -44,14 +52,27 @@ impl ModelFields {
         }
         Self {
             target: Arc::new(target),
+            columns,
+            display_names,
             names,
             dimension_tables,
         }
     }
 
-    /// 物理列名对应的业务名；大小写不敏感。
-    pub fn field_name(&self, column: &str) -> Option<&str> {
-        self.names.get(&column.to_lowercase()).map(String::as_str)
+    /// 物理列名对应的列标识；大小写不敏感。
+    pub fn column(&self, column: &str) -> Option<&str> {
+        self.columns.get(&column.to_lowercase()).map(String::as_str)
+    }
+
+    /// 同 [`Self::column`]，物理列名对不上时再按显示名找：`.spg` 页面两种写法都有。
+    pub fn column_or_display_name(&self, written: &str) -> Option<&str> {
+        self.column(written)
+            .or_else(|| self.display_names.get(written).map(String::as_str))
+    }
+
+    /// 列标识对应的显示名；没有登记显示名时就是标识本身。
+    pub fn display_name<'c>(&'c self, key: &'c str) -> &'c str {
+        self.names.get(key).map_or(key, String::as_str)
     }
 
     /// 列关联的维表引用；多数列没有维表。
@@ -59,6 +80,38 @@ impl ModelFields {
         self.dimension_tables
             .get(&column.to_lowercase())
             .map(String::as_str)
+    }
+}
+
+/// 表引用没有落到表文件上的原因。
+#[derive(Debug)]
+pub enum TableUnresolved {
+    Path(ReferenceUnresolved),
+    NotATable {
+        target: String,
+    },
+    /// 路径里有节点 id 的保留字符。
+    InvalidPath(anyhow::Error),
+}
+
+impl From<ReferenceUnresolved> for TableUnresolved {
+    fn from(problem: ReferenceUnresolved) -> Self {
+        Self::Path(problem)
+    }
+}
+
+impl std::fmt::Display for TableUnresolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Path(ReferenceUnresolved::TargetMissing { target }) => {
+                write!(f, "source table does not exist: {target}")
+            }
+            Self::Path(problem) => problem.fmt(f),
+            Self::NotATable { target } => {
+                write!(f, "source target is not a .tbl table: {target}")
+            }
+            Self::InvalidPath(problem) => write!(f, "{problem:#}"),
+        }
     }
 }
 
@@ -71,6 +124,7 @@ pub struct UiProject<'a> {
     files: BTreeSet<String>,
     /// 扫描根目录名；绝对引用 `/<项目名>/...` 靠它认出本项目。
     root_name: Option<String>,
+    identity: TableIdentity,
     read: ReadFile<'a>,
     tables: RefCell<HashMap<String, Arc<ModelFields>>>,
     params: RefCell<HashMap<String, Arc<HashSet<String>>>>,
@@ -80,6 +134,7 @@ impl<'a> UiProject<'a> {
     pub fn new(
         files: impl IntoIterator<Item = String>,
         root_name: Option<String>,
+        identity: TableIdentity,
         read: impl Fn(&str) -> Result<Vec<u8>> + 'a,
     ) -> Self {
         Self {
@@ -88,10 +143,28 @@ impl<'a> UiProject<'a> {
                 .map(|path| path.replace('\\', "/"))
                 .collect(),
             root_name,
+            identity,
             read: Box::new(read),
             tables: RefCell::default(),
             params: RefCell::default(),
         }
+    }
+
+    pub fn identity(&self) -> TableIdentity {
+        self.identity
+    }
+
+    /// 把引用解析成本次扫描发现的表文件。
+    pub fn resolve_table(
+        &self,
+        from: &str,
+        reference: &str,
+    ) -> Result<ModelTarget, TableUnresolved> {
+        let path = self.resolve_file(from, reference)?;
+        if !path.ends_with(".tbl") {
+            return Err(TableUnresolved::NotATable { target: path });
+        }
+        ModelTarget::table(&path, self.identity).map_err(TableUnresolved::InvalidPath)
     }
 
     /// 把引用解析成本次扫描发现的文件。
@@ -221,7 +294,7 @@ impl<'a> UiProject<'a> {
         if let Some(table) = self.tables.borrow().get(path) {
             return Ok(table.clone());
         }
-        let target = ModelTarget::physical(path)?;
+        let target = ModelTarget::table(path, self.identity)?;
         let table = Arc::new(ModelFields::new(target, self.read_json(path)?));
         self.tables
             .borrow_mut()

@@ -294,7 +294,7 @@ impl Parser<'_, '_> {
         json_path: &str,
     ) -> Result<Option<Arc<ModelFields>>> {
         if let Some(content) = source.get("content").filter(|content| content.is_object()) {
-            let target = ModelTarget::embedded(&self.document.path, id)?;
+            let target = ModelTarget::embedded(&self.document.path, id, self.project.identity())?;
             let fields = Arc::new(ModelFields::new(target, content.clone()));
             let embedded = self.read_embedded(content, json_path);
             self.document.sources.push(UiSource {
@@ -322,19 +322,11 @@ impl Parser<'_, '_> {
 
     fn read_embedded(&mut self, content: &Value, json_path: &str) -> EmbeddedModel {
         let definition = crate::tbl_single::with_all_fields(content.clone());
-        let nodes = content
-            .pointer("/dataFlow/nodes")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten();
         let mut inputs = Vec::new();
-        for (node_id, node) in nodes {
-            let Some(reference) = text(node, "moduleTablePath") else {
-                continue;
-            };
-            let node_path = format!("{json_path}.content.dataFlow.nodes.{node_id}");
-            if let Some(table) = self.table(reference, &node_path) {
-                inputs.push((reference.to_string(), table.target.clone()));
+        for input in super::flow_inputs(content) {
+            let input_path = format!("{json_path}.content.{}", input.json_path);
+            if let Some(table) = self.table(input.reference, &input_path) {
+                inputs.push((input.reference.to_string(), table.target.clone()));
             }
         }
         EmbeddedModel {
@@ -345,16 +337,12 @@ impl Parser<'_, '_> {
 
     /// 解析并读取一张物理表；解析不到或读不出来都报告，不中断整个页面。
     fn table(&mut self, reference: &str, json_path: &str) -> Option<Arc<ModelFields>> {
-        let resolved = self.project.resolve_file(&self.document.path, reference);
+        let resolved = self.project.resolve_table(&self.document.path, reference);
         let problem = match resolved {
-            Ok(path) if path.ends_with(".tbl") => match self.project.table(&path) {
+            Ok(target) => match self.project.table(&target.path) {
                 Ok(table) => return Some(table),
                 Err(problem) => format!("{problem:#}"),
             },
-            Ok(path) => format!("source target is not a .tbl table: {path}"),
-            Err(ReferenceUnresolved::TargetMissing { target }) => {
-                format!("source table does not exist: {target}")
-            }
             Err(problem) => problem.to_string(),
         };
         self.document.report(json_path, problem);
@@ -1002,13 +990,17 @@ impl Parser<'_, '_> {
             };
             for target in targets.into_iter().chain(attribute) {
                 // 经维表取的属性（`model1.DEPT_ID.dept_id`）有两个字段目标，只按第一个改写
-                if let Target::Field { model, field } = &target
+                if let Target::Field {
+                    model,
+                    name: field_name,
+                    ..
+                } = &target
                     && copied <= name.span.start
                 {
                     let written_with_source =
                         self.sources.contains_key(&name.chain[0].to_lowercase());
                     normalized.push_str(&body[copied..name.span.start]);
-                    normalized.push_str(&format!("{}.{field}", model.name));
+                    normalized.push_str(&format!("{}.{field_name}", model.name));
                     for attribute in &name.chain[if written_with_source { 2 } else { 1 }..] {
                         normalized.push('.');
                         normalized.push_str(attribute);
@@ -1256,9 +1248,10 @@ impl Parser<'_, '_> {
 
 /// 同时带 `id` 与 `type` 的是组件。
 fn field_target(fields: &ModelFields, column: &str) -> Option<Target> {
-    fields.field_name(column).map(|field| Target::Field {
+    fields.column(column).map(|field| Target::Field {
         model: fields.target.clone(),
         field: field.to_string(),
+        name: fields.display_name(field).to_string(),
     })
 }
 

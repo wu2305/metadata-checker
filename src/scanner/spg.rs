@@ -1,6 +1,6 @@
 mod references;
+mod sources;
 
-use super::utils::add_column_aliases;
 use super::{
     PageCatalog, ReferenceUnresolved, add_edge_with_meta, add_identified_node, add_node,
     resolve_reference_path_in,
@@ -9,9 +9,13 @@ use crate::graph::{EdgeType, NodeType};
 use crate::graph_store::GraphWriteStore;
 use crate::graph_write_guard::SchemaGuard;
 use crate::superpage::{ActionEnabled, SpgAction, SpgComponent, links_to_resource};
+use crate::ui_sources::{ModelFields, ModelTarget, TableIdentity, UiProject, columns};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
+
+use sources::{Column, PageSources};
 
 #[derive(Debug, Clone, Default)]
 struct ComponentContext {
@@ -25,28 +29,47 @@ struct ComponentContext {
     inherited_data_context_data_set: Option<String>,
 }
 
-/// 页面局部身份开关（M59-1 交接约束：身份编码与 schema 版本切换共同发布）。
+/// 模型和字段怎样标识（M59-1 交接约束：身份编码与 schema 版本切换共同发布）。
 ///
-/// 旧 schema 的库不得写入页面局部 id，也不得新旧形态混写；只有启用来源账本的
-/// 索引路径才允许写入 `<kind>:<PAGE>|<local>`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PageIdentityMode {
+/// 旧 schema 的库不得写入新形态的 id，也不得新旧形态混写；只有启用来源账本的
+/// 索引路径才允许按定义所在的文件标识。
+#[derive(Clone, Copy)]
+pub enum PageIdentityMode<'a> {
     /// 旧 schema：模型/字段保持全局 id（现状行为，不动）。
     LegacyGlobal,
-    /// 来源账本 schema：页面局部模型/字段写入带页面段的 id。
-    OwnershipPageLocal,
+    /// 来源账本 schema：页面数据源带页面段，表和列带表文件的路径。路径要对照项目才能展开。
+    InProject(&'a UiProject<'a>),
+}
+
+impl PageIdentityMode<'_> {
+    pub(super) fn tables(self) -> TableIdentity {
+        match self {
+            Self::LegacyGlobal => TableIdentity::Name,
+            Self::InProject(project) => project.identity(),
+        }
+    }
+
+    fn page_local(self) -> bool {
+        matches!(self, Self::InProject(_))
+    }
+
+    /// 表的列清单。表文件读不出来时没有清单：原因由表文件自己的扫描报告，不让引用它的页面失败。
+    fn columns_of(self, table: &ModelTarget) -> Option<Arc<ModelFields>> {
+        match self {
+            Self::LegacyGlobal => None,
+            Self::InProject(project) => project.table(&table.path).ok(),
+        }
+    }
 }
 
 /// 解析页面。旧库的组件节点仍按原 id 建，重复的 id 共用一个节点；
 /// 来源账本 schema 下重复的 id 先编号，各建各的节点。
 fn parse_page(
     value: serde_json::Value,
-    identity_mode: PageIdentityMode,
+    identity_mode: PageIdentityMode<'_>,
 ) -> Result<crate::superpage::SuperPageMetadata> {
     match identity_mode {
-        PageIdentityMode::OwnershipPageLocal => {
-            crate::superpage::parse_superpage_with_unique_ids(value)
-        }
+        PageIdentityMode::InProject(_) => crate::superpage::parse_superpage_with_unique_ids(value),
         PageIdentityMode::LegacyGlobal => crate::superpage::parse_superpage_from_value(value),
     }
 }
@@ -62,7 +85,9 @@ struct PageScope<'a> {
     page: &'a str,
     /// 页面局部模型的局部名（source id）集合。
     local_models: &'a HashSet<String>,
-    /// 局部模型绑定的表文件；内嵌数据流没有表文件，不在其中。
+    /// 局部模型背后的表文件或内嵌数据流。
+    sources: &'a PageSources,
+    /// 数据源里写的表路径。
     source_paths: &'a HashMap<String, String>,
     /// 数据源上用表达式定义的字段（`<数据源>.<字段>`）；它们只在本页存在，表里没有这一列。
     custom_fields: HashSet<String>,
@@ -85,30 +110,72 @@ impl<'a> PageScope<'a> {
         self.enabled && !self.local_models.contains(model)
     }
 
-    /// 模型所在的文件：表文件；内嵌数据流就在本页里。
+    /// 模型在哪个文件里声明：数据源在本页里；旧图记的是数据源写的表路径。
     fn model_path(&self, model: &str) -> String {
+        if self.is_local(model) {
+            return self.page.to_string();
+        }
         match self.source_paths.get(model) {
             Some(path) => path.clone(),
-            None if self.is_local(model) => self.page.to_string(),
             None => format!("{model}.tbl"),
         }
     }
 
-    /// 模型背后的物理表名；内嵌数据流没有物理表。
-    fn physical_table(&self, model: &str) -> Option<String> {
-        if self.is_local(model) && !self.source_paths.contains_key(model) {
-            return None;
+    /// 模型的数据来自哪个文件：表文件；内嵌数据流就在本页里。
+    fn table_path(&self, model: &str) -> Result<String> {
+        Ok(match self.physical_table(model)? {
+            Some(table) if self.enabled => table.path,
+            _ => self.model_path(model),
+        })
+    }
+
+    /// 模型背后的物理表；内嵌数据流没有，指不到表文件的数据源也没有。
+    fn physical_table(&self, model: &str) -> Result<Option<ModelTarget>> {
+        if self.enabled {
+            return Ok(self
+                .sources
+                .table_of(model)
+                .map(|table| table.target.clone()));
         }
-        resolve_physical_table_name(&self.model_path(model))
+        let path = self.model_path(model);
+        let path = path.trim_end_matches('/');
+        if Path::new(path).file_stem().is_none() {
+            return Ok(None);
+        }
+        ModelTarget::table(path, TableIdentity::Name).map(Some)
     }
 
     /// 引用写到的字段所在的列。`客户.名称` 是先取本表的 `客户` 列，再取维表的 `名称`，
     /// 本表里没有叫 `客户.名称` 的列。
-    fn column<'f>(&self, field: &'f str) -> &'f str {
-        match field.split_once('.') {
-            Some((column, _)) if self.enabled => column,
-            _ => field,
+    ///
+    /// 写法只差大小写，或写的是显示名时，换成表里登记的标识，使一列只有一个节点。
+    fn column<'f>(&'f self, model: &str, field: &'f str) -> &'f str {
+        if !self.enabled {
+            return field;
         }
+        let column = field.split_once('.').map_or(field, |(column, _)| column);
+        match self.sources.column(model, column) {
+            Column::Known(key) if !self.is_custom(model, column) => key,
+            _ => column,
+        }
+    }
+
+    /// 物理表里是否有这一列。自定义字段、平台算出的量和表里没有的名称都只连到表，
+    /// 不给表添一个不存在的列。
+    fn is_table_column(&self, model: &str, column: &str) -> bool {
+        if column.is_empty() || self.is_custom(model, column) {
+            return false;
+        }
+        !self.enabled
+            || match self.sources.column(model, column) {
+                Column::Known(_) | Column::Unlisted => true,
+                Column::Computed => column == "*",
+                Column::Missing => false,
+            }
+    }
+
+    fn is_custom(&self, model: &str, column: &str) -> bool {
+        self.custom_fields.contains(&format!("{model}.{column}"))
     }
 
     /// 模型 id：局部 source 带页面段，其余走全局身份。
@@ -126,15 +193,6 @@ impl<'a> PageScope<'a> {
         }
     }
 
-    /// 物理模型 id：物理表不归属任何页面，永远走全局身份。
-    ///
-    /// 即使物理表名与某个页面局部 source 同名，也不能被作用域改写——那正是
-    /// 「局部 source 与物理表同名」场景里必须区分开的两个实体。
-    fn physical_model_id(&self, model: &str) -> Result<String> {
-        crate::graph_identity::global_node_id(crate::graph_identity::NodeIdKind::Model, model)
-            .map_err(|error| anyhow::anyhow!("invalid physical model id {model}: {error}"))
-    }
-
     /// 字段 id：归属判断沿用其模型（`model.field` 的 model 段）。
     fn field_id(&self, model: &str, field: &str) -> Result<String> {
         let local = format!("{model}.{field}");
@@ -149,15 +207,6 @@ impl<'a> PageScope<'a> {
             crate::graph_identity::global_node_id(crate::graph_identity::NodeIdKind::Field, &local)
                 .map_err(|error| anyhow::anyhow!("invalid global field id {local}: {error}"))
         }
-    }
-
-    /// 物理字段 id：与 [`Self::physical_model_id`] 同口径，永远全局。
-    fn physical_field_id(&self, model: &str, field: &str) -> Result<String> {
-        crate::graph_identity::global_node_id(
-            crate::graph_identity::NodeIdKind::Field,
-            &format!("{model}.{field}"),
-        )
-        .map_err(|error| anyhow::anyhow!("invalid physical field id {model}.{field}: {error}"))
     }
 
     /// 写入已完成身份构造的节点（含页面局部 id，不再经全局 id 转换）。
@@ -360,7 +409,7 @@ pub(crate) fn scan_page_reference_failures(
     value: &serde_json::Value,
     logical_path: &str,
     catalog: Option<&PageCatalog>,
-    identity_mode: PageIdentityMode,
+    identity_mode: PageIdentityMode<'_>,
     diags: &mut ScanDiagnostics,
 ) -> Result<()> {
     let meta = parse_page(value.clone(), identity_mode)
@@ -410,7 +459,11 @@ pub(crate) fn scan_page_reference_failures(
         }
     }
     let page = logical_path.replace('\\', "/");
-    for name in crate::superpage::references::page_references(&meta).unresolved {
+    let references = crate::superpage::references::page_references(&meta);
+    if identity_mode.page_local() {
+        report_tables(&page, value, &meta, &references.found, identity_mode, diags)?;
+    }
+    for name in references.unresolved {
         diags.record_unresolved_reference(
             crate::output::Location {
                 source_file: Some(logical_path.to_string()),
@@ -420,6 +473,56 @@ pub(crate) fn scan_page_reference_failures(
             name.detail,
         );
     }
+    Ok(())
+}
+
+/// 记下页面里指不到表文件的数据源，以及表里没有的列；查过的表文件记为依赖。
+#[cfg(any(test, feature = "cli-local"))]
+fn report_tables(
+    page: &str,
+    value: &serde_json::Value,
+    meta: &crate::superpage::SuperPageMetadata,
+    references: &[crate::superpage::references::PageReference],
+    identity_mode: PageIdentityMode<'_>,
+    diags: &mut ScanDiagnostics,
+) -> Result<()> {
+    use crate::superpage::references::ReferenceTarget;
+
+    let sources = PageSources::resolve(page, meta, identity_mode)?;
+    let location = |node_id: String, json_path: &str| crate::output::Location {
+        source_file: Some(page.to_string()),
+        node_id: Some(node_id),
+        json_path: Some(json_path.to_string()),
+    };
+    for problem in &sources.unresolved {
+        let source = ModelTarget::embedded(page, &problem.source, identity_mode.tables())?;
+        diags.record_unresolved_reference(
+            location(source.node_id(), &problem.json_path),
+            problem.detail.clone(),
+        );
+    }
+    let custom_fields = custom_fields(value);
+    for reference in references {
+        let ReferenceTarget::Model {
+            source,
+            field: Some(field),
+        } = &reference.target
+        else {
+            continue;
+        };
+        let column = field.split('.').next().unwrap_or(field);
+        if sources.column(source, column) == Column::Missing
+            && !custom_fields.contains(&format!("{source}.{column}"))
+        {
+            let table = sources.table_of(source);
+            let holder = table.map_or(page, |table| &table.target.path);
+            diags.record_unresolved_reference(
+                location(reference.owner.node_id(page), &reference.json_path),
+                format!("{source} has no column {column} (columns are defined in {holder})"),
+            );
+        }
+    }
+    diags.referenced_files.extend(sources.consulted);
     Ok(())
 }
 
@@ -536,7 +639,11 @@ impl ScanDiagnostics {
     }
 
     /// 记一次「跨页引用解析不到页面」：计数、首个样例与逐次记录同上。
-    fn record_unresolved_reference(&mut self, location: crate::output::Location, detail: String) {
+    pub(super) fn record_unresolved_reference(
+        &mut self,
+        location: crate::output::Location,
+        detail: String,
+    ) {
         self.unresolved_reference += 1;
         if self.sample_unresolved_reference_location.is_none() {
             self.sample_unresolved_reference_location = Some(location.clone());
@@ -891,95 +998,35 @@ fn extract_single_bare_symbol(raw_expr: &str) -> Option<String> {
     }
 }
 
-/// 确保 model 和 field 节点存在，并建立 Contains 关系。
-/// 返回 (model_id, field_id)。
-/// 确保 `model:{model}` 节点存在；字段名非空时一并确保 `field:{model}.{field}`
-/// 节点与 model→field `Contains` 边。
+/// 确保模型与字段节点存在并建立 Contains 关系；`field` 是字段的 id 与名称。
 ///
-/// M58.3 相邻缺口修复：字段名为空时（裸 `${modelN}` 被 `expr_ast` 判为
-/// `ModelField(modelN, "")`）**不再**造 `field:modelN.` 尾点节点——那是个没有字段
-/// 语义的垃圾节点，只会在 dataflow/lineage 里冒充一个字段。返回值第二项因此
-/// 改为 `Option`：`None` 表示本次只有模型级语义，调用方不应建字段级边。
-/// 身份归属：决定一个 model/field 名字解析成页面局部 id 还是全局 id。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ModelIdentity {
-    /// 页面局部实体（页面 sources 里声明的 source）。
-    Local,
-    /// 物理实体（物理表/物理字段），不归属任何页面。
-    Global,
-}
-
-/// 确保 model 与 field 节点存在并建立 Contains 关系，身份由 `scope` 决定。
-///
-/// `identity == Global` 时**强制**全局 id，即便该名字同时是某个页面局部
-/// source——「一个 source 名碰撞另一个 source 的物理表名」的场景靠这条区分：
-/// 物理表 `beta` 与局部 source `beta` 是两个实体，不能塌成一个节点。
-fn ensure_model_field_with_scope(
+/// 裸 `${modelN}` 只有模型级语义，没有字段，不造 `field:modelN.` 这样的节点。
+fn ensure_model_field(
     graph: &mut dyn GraphWriteStore,
-    model: &str,
-    field: &str,
-    model_path: &str,
-    field_meta: Option<serde_json::Value>,
-    identity: ModelIdentity,
-    scope: Option<&PageScope<'_>>,
-) -> Result<(String, Option<String>)> {
-    let model_id = resolve_model_identity(model, identity, scope)?;
+    path: &str,
+    (model_id, model_name): (&str, &str),
+    field: Option<(&str, &str)>,
+) -> Result<()> {
     add_identified_node(
         graph,
-        model_id.clone(),
+        model_id.to_string(),
         NodeType::Model,
-        model_path.to_string(),
-        model.to_string(),
+        path.to_string(),
+        model_name.to_string(),
         None,
     )?;
-    if field.is_empty() {
-        return Ok((model_id, None));
-    }
-    let field_id = resolve_field_identity(model, field, identity, scope)?;
+    let Some((field_id, field_name)) = field else {
+        return Ok(());
+    };
     add_identified_node(
         graph,
-        field_id.clone(),
+        field_id.to_string(),
         NodeType::Field,
-        model_path.to_string(),
-        field.to_string(),
-        field_meta,
+        path.to_string(),
+        field_name.to_string(),
+        None,
     )?;
-    add_edge_with_meta(graph, &model_id, &field_id, EdgeType::Contains, None, None)?;
-    Ok((model_id, Some(field_id)))
-}
-
-/// 模型名 → 节点 id（按归属决策，不是按名字猜测）。
-fn resolve_model_identity(
-    model: &str,
-    identity: ModelIdentity,
-    scope: Option<&PageScope<'_>>,
-) -> Result<String> {
-    match (scope, identity) {
-        (Some(scope), ModelIdentity::Global) => scope.physical_model_id(model),
-        (Some(scope), ModelIdentity::Local) => scope.model_id(model),
-        (None, _) => {
-            crate::graph_identity::global_node_id(crate::graph_identity::NodeIdKind::Model, model)
-                .map_err(|error| anyhow::anyhow!("invalid model id {model}: {error}"))
-        }
-    }
-}
-
-/// 字段名 → 节点 id（归属与所属模型一致）。
-fn resolve_field_identity(
-    model: &str,
-    field: &str,
-    identity: ModelIdentity,
-    scope: Option<&PageScope<'_>>,
-) -> Result<String> {
-    match (scope, identity) {
-        (Some(scope), ModelIdentity::Global) => scope.physical_field_id(model, field),
-        (Some(scope), ModelIdentity::Local) => scope.field_id(model, field),
-        (None, _) => crate::graph_identity::global_node_id(
-            crate::graph_identity::NodeIdKind::Field,
-            &format!("{model}.{field}"),
-        )
-        .map_err(|error| anyhow::anyhow!("invalid field id {model}.{field}: {error}")),
-    }
+    add_edge_with_meta(graph, model_id, field_id, EdgeType::Contains, None, None)
 }
 
 /// 模型字段引用的 field_path 文案：字段名为空时只写模型名，避免 `modelN.` 尾点。
@@ -1017,21 +1064,6 @@ fn custom_fields(page: &serde_json::Value) -> HashSet<String> {
     names
 }
 
-/// 从模型路径中提取物理表名（去除路径前缀和 .tbl 后缀）。
-/// - "$DATA:/主数据/fact_qwSidebar.tbl" -> "fact_qwSidebar"
-/// - "data/table1.tbl" -> "table1"
-/// - "model1.tbl" -> "model1"
-fn resolve_physical_table_name(model_path: &str) -> Option<String> {
-    let path = model_path.trim_end_matches('/');
-    let stem = Path::new(path)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())?;
-    if stem.is_empty() {
-        return None;
-    }
-    Some(stem)
-}
-
 /// 一处模型引用涉及的节点：页面里的模型，以及它背后的物理表。
 struct ReferencedNodes {
     model_id: String,
@@ -1054,41 +1086,41 @@ fn ensure_referenced_nodes(
     scope: &PageScope<'_>,
 ) -> Result<ReferencedNodes> {
     let model_path = scope.model_path(model);
-    let column = scope.column(field);
-    let (model_id, field_id) = ensure_model_field_with_scope(
-        graph,
-        model,
-        column,
-        &model_path,
-        None,
-        ModelIdentity::Local,
-        Some(scope),
-    )?;
+    let column = scope.column(model, field);
+    let model_id = scope.model_id(model)?;
+    let field_id = match column {
+        "" => None,
+        column => Some(scope.field_id(model, column)?),
+    };
+    let local_field = field_id.as_deref().map(|id| (id, column));
+    ensure_model_field(graph, &model_path, (&model_id, model), local_field)?;
     let mut nodes = ReferencedNodes {
         model_id,
         field_id,
         physical: None,
     };
-    // 物理表身份恒为全局：即便与局部 source 同名也是另一个实体，必须各写各的节点。
-    let Some(table) = scope.physical_table(model) else {
+    // 即便与局部 source 同名，物理表也是另一个实体，必须各写各的节点。
+    let Some(table) = scope.physical_table(model)? else {
         return Ok(nodes);
     };
-    if nodes.model_id == scope.physical_model_id(&table)? {
+    let table_id = table.node_id();
+    if nodes.model_id == table_id {
         return Ok(nodes);
     }
-    // 自定义字段不是表里的列：只连到表，不给表添一个不存在的字段。
-    let is_custom = scope.custom_fields.contains(&format!("{model}.{column}"));
-    let column = if is_custom { "" } else { column };
-    let (model_id, field_id) = ensure_model_field_with_scope(
+    let in_table = scope.is_table_column(model, column);
+    let table_field = in_table.then(|| table.field_node_id(column));
+    let table_path = if scope.enabled {
+        &table.path
+    } else {
+        &model_path
+    };
+    ensure_model_field(
         graph,
-        &table,
-        column,
-        &model_path,
-        None,
-        ModelIdentity::Global,
-        Some(scope),
+        table_path,
+        (&table_id, &table.name),
+        table_field.as_deref().map(|id| (id, column)),
     )?;
-    if let (Some(local), Some(physical)) = (&nodes.field_id, &field_id) {
+    if let (Some(local), Some(physical)) = (&nodes.field_id, &table_field) {
         add_edge_with_meta(
             graph,
             local,
@@ -1099,9 +1131,9 @@ fn ensure_referenced_nodes(
         )?;
     }
     nodes.physical = Some(PhysicalNodes {
-        table,
-        model_id,
-        field_id,
+        table: table.name,
+        model_id: table_id,
+        field_id: table_field,
     });
     Ok(nodes)
 }
@@ -1249,7 +1281,7 @@ pub fn process_spg_file_from_value_with_identity(
     graph: &mut dyn GraphWriteStore,
     rel_path: &str,
     raw_value: serde_json::Value,
-    identity_mode: PageIdentityMode,
+    identity_mode: PageIdentityMode<'_>,
 ) -> Result<Vec<String>> {
     process_spg_file_with_schema(
         graph,
@@ -1271,7 +1303,7 @@ pub fn process_spg_file_with_schema(
     graph: &mut dyn GraphWriteStore,
     rel_path: &str,
     raw_value: serde_json::Value,
-    identity_mode: PageIdentityMode,
+    identity_mode: PageIdentityMode<'_>,
     schema: &crate::graph_schema::GraphSchema,
 ) -> Result<Vec<String>> {
     process_spg_file_in_catalog(graph, rel_path, raw_value, identity_mode, schema, None)
@@ -1286,7 +1318,7 @@ pub fn process_spg_file_in_catalog(
     graph: &mut dyn GraphWriteStore,
     rel_path: &str,
     raw_value: serde_json::Value,
-    identity_mode: PageIdentityMode,
+    identity_mode: PageIdentityMode<'_>,
     schema: &crate::graph_schema::GraphSchema,
     catalog: Option<&PageCatalog>,
 ) -> Result<Vec<String>> {
@@ -1313,8 +1345,8 @@ pub fn process_spg_file_in_catalog(
         .unwrap_or_else(|| "unknown".to_string());
 
     // M59-2：在建任何 model/field 之前先定作用域。局部模型集合 = 页面 sources
-    // 里声明的 source id（dataflow/dwtable/filter 等页面局部实体）；物理表来自
-    // source.path 的文件 stem，永远全局——即便与某个 source id 同名。
+    // 里声明的 source id（dataflow/dwtable/filter 等页面局部实体）；物理表由
+    // source.path 指向的文件标识，即便与某个 source id 同名也是另一个实体。
     let page_key = crate::graph_identity::normalize_project_path(&rel_path.replace('\\', "/"))
         .with_context(|| format!("invalid page path for {rel_path}"))?;
     let local_models: HashSet<String> = meta
@@ -1322,13 +1354,15 @@ pub fn process_spg_file_in_catalog(
         .iter()
         .map(|source| source.id.clone())
         .collect();
+    let sources = PageSources::resolve(&page_key, &meta, identity_mode)?;
     let scope = PageScope {
         page: &page_key,
         local_models: &local_models,
+        sources: &sources,
         source_paths: &source_path_map,
         custom_fields: custom_fields(&meta.raw),
         params: meta.params.iter().map(|p| (p.id.as_str(), p)).collect(),
-        enabled: identity_mode == PageIdentityMode::OwnershipPageLocal,
+        enabled: identity_mode.page_local(),
     };
 
     // Use normalized relative path for unique page_id to avoid collisions
@@ -1369,75 +1403,51 @@ pub fn process_spg_file_in_catalog(
 
         // Extract dimensions and measures as fields
         let content = &crate::tbl_single::with_all_fields(content.clone());
-        if let Some(dimensions) = content.get("dimensions").and_then(|d| d.as_array()) {
-            for dim in dimensions {
-                if let Some(name) = dim.get("name").and_then(|n| n.as_str()) {
-                    let field_id = scope.field_id(model_name, name)?;
-                    scope.add_node(
-                        graph,
-                        &field_id,
-                        NodeType::Field,
-                        rel_path.to_string(),
-                        name.to_string(),
-                        Some(dim.clone()),
-                    )?;
-                    if !node_ids.contains(&field_id) {
-                        node_ids.insert(field_id.clone());
-                    }
-                    add_edge_with_meta(
-                        graph,
-                        &model_id,
-                        &field_id,
-                        EdgeType::Contains,
-                        None,
-                        None,
-                    )?;
-                }
-            }
+        for (column, definition) in columns(content, identity_mode.tables()) {
+            let name = definition
+                .get("name")
+                .and_then(|name| name.as_str())
+                .filter(|name| !name.is_empty());
+            let field_id = scope.field_id(model_name, &column)?;
+            scope.add_node(
+                graph,
+                &field_id,
+                NodeType::Field,
+                rel_path.to_string(),
+                name.unwrap_or(&column).to_string(),
+                Some(definition.clone()),
+            )?;
+            add_edge_with_meta(graph, &model_id, &field_id, EdgeType::Contains, None, None)?;
+            node_ids.insert(field_id);
         }
 
-        add_column_aliases(
-            graph,
-            rel_path,
-            model_name,
-            content.get("dimensions"),
-            |field| scope.field_id(model_name, field),
-        )?;
-
         // Extract dataFlow input sources (external tables referenced by ModelTable nodes)
-        if let Some(nodes) = content
-            .get("dataFlow")
-            .and_then(|d| d.get("nodes"))
-            .and_then(|n| n.as_object())
+        for (reference, table) in sources
+            .flow(model_name)
+            .iter()
+            .flat_map(|flow| &flow.inputs)
         {
-            for (_, node) in nodes {
-                if let Some(module_table_path) =
-                    node.get("moduleTablePath").and_then(|p| p.as_str())
-                {
-                    let ref_model = Path::new(module_table_path)
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| module_table_path.to_string());
-                    // 物理表：恒全局，不得被页面作用域改写
-                    let ref_model_id = scope.physical_model_id(&ref_model)?;
-                    scope.add_node(
-                        graph,
-                        &ref_model_id,
-                        NodeType::Model,
-                        module_table_path.to_string(),
-                        ref_model.clone(),
-                        None,
-                    )?;
-                    add_edge_with_meta(
-                        graph,
-                        &model_id,
-                        &ref_model_id,
-                        EdgeType::DataflowInput,
-                        Some(module_table_path.to_string()),
-                        None,
-                    )?;
-                }
-            }
+            let table_id = table.node_id();
+            let table_path = match identity_mode {
+                PageIdentityMode::InProject(_) => &table.path,
+                PageIdentityMode::LegacyGlobal => reference,
+            };
+            scope.add_node(
+                graph,
+                &table_id,
+                NodeType::Model,
+                table_path.clone(),
+                table.name.clone(),
+                None,
+            )?;
+            add_edge_with_meta(
+                graph,
+                &model_id,
+                &table_id,
+                EdgeType::DataflowInput,
+                Some(reference.clone()),
+                None,
+            )?;
         }
     }
 
@@ -1567,7 +1577,7 @@ pub fn process_spg_file_in_catalog(
                         "resolution": "inherited_container_data_context",
                         "target_model": data_set,
                         "target_field": bare_symbol,
-                        "target_model_path": scope.model_path(data_set),
+                        "target_model_path": scope.table_path(data_set)?,
                         "data_context_component_id": ctx.inherited_data_context_component_id.as_deref(),
                         "data_context_json_path": ctx.inherited_data_context_json_path.as_deref(),
                         "data_context_source": ctx.inherited_data_context_source.as_deref(),
@@ -2304,43 +2314,44 @@ pub fn process_spg_file_in_catalog(
             continue;
         };
 
-        // Extract physical table name from path like "$DATA:/主数据/fact_qwSidebar.tbl"
-        let physical_table = std::path::Path::new(path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(path);
         // 局部实体与物理实体分别构造身份：二者同名时也不得塌成一个节点，
         // 否则边会退化成自环（source id == 物理表名 的典型场景）。
         let model_id = scope.model_id(&source.id)?;
-        let physical_model_id = scope.physical_model_id(physical_table)?;
+        let node_path = match identity_mode {
+            PageIdentityMode::InProject(_) => rel_path.replace('\\', "/"),
+            PageIdentityMode::LegacyGlobal => path.clone(),
+        };
         scope.add_node(
             graph,
             &model_id,
             NodeType::Model,
-            path.clone(),
+            node_path,
             source.id.clone(),
             Some(serde_json::json!({
                 "modelType": "dwtable",
                 "sourcePath": path,
             })),
         )?;
-        if !node_ids.contains(&model_id) {
-            node_ids.insert(model_id.clone());
-        }
+        node_ids.insert(model_id.clone());
+        // 指不到表文件的来源没有物理表，原因由扫描诊断报告
+        let Some(table) = scope.physical_table(&source.id)? else {
+            continue;
+        };
+        let table_id = table.node_id();
         // 写入端会保留已有 DataFlow/App modelType，避免物理表占位覆盖真实模型。
         scope.add_node(
             graph,
-            &physical_model_id,
+            &table_id,
             NodeType::Model,
-            path.clone(),
-            physical_table.to_string(),
+            scope.table_path(&source.id)?,
+            table.name.clone(),
             Some(serde_json::json!({"modelType": "PhysicalTable", "sourcePath": path})),
         )?;
         // 同名时局部与物理仍是两个节点，边是有向的两个方向、不是自环
         add_edge_with_meta(
             graph,
             &model_id,
-            &physical_model_id,
+            &table_id,
             EdgeType::DataflowInput,
             Some(path.clone()),
             None,
@@ -2348,7 +2359,7 @@ pub fn process_spg_file_in_catalog(
         // 建立反向边，使 BFS 能从物理表回溯到局部模型
         add_edge_with_meta(
             graph,
-            &physical_model_id,
+            &table_id,
             &model_id,
             EdgeType::DataflowOutput,
             Some(path.clone()),

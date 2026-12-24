@@ -60,6 +60,7 @@ impl Project {
             .map(|row| {
                 let target = row[1].as_str().expect("target id");
                 let target = target.replace("app/a.app/detail.spg|", "");
+                let target = target.replace("data/tables/", "");
                 format!("{} {target}", row[0].as_str().expect("edge type"))
             })
             .collect()
@@ -144,20 +145,23 @@ fn component_properties_link_to_the_fields_they_name() {
 
     has(
         &project.links(&component("list1")),
-        &["Reads model:model1", "Reads model:orders"],
+        &["Reads model:model1", "Reads model:orders.tbl"],
     );
     has(
         &project.links(&component("column1")),
-        &["Reads field:model1.amount", "Reads field:orders.amount"],
+        &["Reads field:model1.AMOUNT", "Reads field:orders.tbl|AMOUNT"],
     );
     // 没写数据源的名称是外层数据集的字段；`.name` 是维表属性，列是 `customer`
     has(
         &project.links(&component("column2")),
-        &["Reads field:model1.customer", "Reads field:orders.customer"],
+        &[
+            "Reads field:model1.CUSTOMER",
+            "Reads field:orders.tbl|CUSTOMER",
+        ],
     );
     has(
         &project.links(&component("combobox1")),
-        &["Reads field:model2.owner", "Reads field:archive.owner"],
+        &["Reads field:model2.OWNER", "Reads field:archive.tbl|OWNER"],
     );
     has(
         &project.links(&component("text1")),
@@ -166,7 +170,7 @@ fn component_properties_link_to_the_fields_they_name() {
     let custom = project.links(&component("text2"));
     has(
         &custom,
-        &["Reads field:model1.CALC_1", "Reads model:orders"],
+        &["Reads field:model1.CALC_1", "Reads model:orders.tbl"],
     );
     assert!(
         !custom.iter().any(|link| link.contains("total")),
@@ -175,7 +179,7 @@ fn component_properties_link_to_the_fields_they_name() {
     let expression = project.links(&component("text3"));
     has(
         &expression,
-        &["Reads field:orders.status", "DependsOn comp:combobox1"],
+        &["Reads field:orders.tbl|STATUS", "DependsOn comp:combobox1"],
     );
     assert!(
         !expression.iter().any(|link| link.contains("total")),
@@ -183,7 +187,7 @@ fn component_properties_link_to_the_fields_they_name() {
     );
 
     let form = project.links(&component("input1"));
-    has(&form, &["FieldWrite field:orders.amount"]);
+    has(&form, &["FieldWrite field:orders.tbl|AMOUNT"]);
     assert!(
         !form.iter().any(|link| link.starts_with("Reads")),
         "只提交、不显示的字段不算读取：{form:#?}"
@@ -195,8 +199,18 @@ fn component_properties_link_to_the_fields_they_name() {
         .into_iter()
         .filter(|id| !id.contains('|'))
         .collect();
-    assert_eq!(global_models, ["model:archive", "model:orders"]);
-    assert!(!project.node_ids("field:").contains("field:orders.CALC_1"));
+    assert_eq!(
+        global_models,
+        [
+            "model:data/tables/archive.tbl",
+            "model:data/tables/orders.tbl"
+        ]
+    );
+    assert!(
+        !project
+            .node_ids("field:")
+            .contains("field:data/tables/orders.tbl|CALC_1")
+    );
 }
 
 #[test]
@@ -213,7 +227,7 @@ fn filter_conditions_link_to_fields() {
         .iter()
         .map(|row| row[0].as_str().expect("id"))
         .collect();
-    for field in ["model1.status", "model1.customer"] {
+    for field in ["model1.STATUS", "model1.CUSTOMER"] {
         let id = format!("field:{DETAIL}|{field}");
         assert!(fields.contains(id.as_str()), "缺少 {id}：{fields:?}");
     }
@@ -254,7 +268,7 @@ fn actions_link_to_everything_they_use() {
     has(
         &web,
         &[
-            "ActionReads field:orders.customer",
+            "ActionReads field:orders.tbl|CUSTOMER",
             "ActionReads param:order_id",
         ],
     );
@@ -265,21 +279,24 @@ fn actions_link_to_everything_they_use() {
     has(
         &links("a2"),
         &[
-            "ActionReads field:orders.amount",
+            "ActionReads field:orders.tbl|AMOUNT",
             "ActionReads user:user.id",
-            "ActionWrites model:archive",
-            "FieldWrite field:archive.total",
-            "FieldWrite field:archive.owner",
+            "ActionWrites model:archive.tbl",
+            "FieldWrite field:archive.tbl|TOTAL",
+            "FieldWrite field:archive.tbl|OWNER",
         ],
     );
     assert_eq!(
         links("a3"),
         BTreeSet::from(["ActionControlsComponent comp:input1".to_string()])
     );
-    has(&links("a4"), &["ActionWrites model:archive"]);
+    has(&links("a4"), &["ActionWrites model:archive.tbl"]);
     has(
         &links("a5"),
-        &["FieldWrite field:archive.total", "ActionReads comp:input1"],
+        &[
+            "FieldWrite field:archive.tbl|TOTAL",
+            "ActionReads comp:input1",
+        ],
     );
 }
 
@@ -389,7 +406,7 @@ fn a_reference_is_linked_once() {
     );
     project.scan();
     let rows = project.rows(&format!(
-        "MATCH (a:Node)-[r:Reads]->(b:Node) WHERE a.id = '{}' AND b.id = 'field:orders.amount' \
+        "MATCH (a:Node)-[r:Reads]->(b:Node) WHERE a.id = '{}' AND b.id = 'field:data/tables/orders.tbl|AMOUNT' \
          RETURN r.meta",
         component("input1")
     ));
@@ -440,11 +457,11 @@ fn switched_off_actions_touch_nothing_and_steps_keep_their_order() {
     );
     has(
         &project.links(&action("a9")),
-        &["FieldWrite field:archive.total"],
+        &["FieldWrite field:archive.tbl|TOTAL"],
     );
     has(
         &project.links(&action("a2")),
-        &["ActionWrites model:archive"],
+        &["ActionWrites model:archive.tbl"],
     );
     let expected = json!({
         "enabled": "condition", "order": 1, "title": "写入归档", "waitStatus": "end",
@@ -491,8 +508,18 @@ fn components_with_the_same_id_stay_apart() {
         &["Contains comp:button1@2"],
     );
     for (id, model, other, condition) in [
-        ("button1", "model:orders", "model:archive", "param1='1'"),
-        ("button1@2", "model:archive", "model:orders", "param1='2'"),
+        (
+            "button1",
+            "model:orders.tbl",
+            "model:archive.tbl",
+            "param1='1'",
+        ),
+        (
+            "button1@2",
+            "model:archive.tbl",
+            "model:orders.tbl",
+            "param1='2'",
+        ),
     ] {
         let links = project.links(&format!("action:{DETAIL}|{id}|a1"));
         has(&links, &[&format!("ActionWrites {model}")]);
@@ -510,73 +537,6 @@ fn components_with_the_same_id_stay_apart() {
         &project.links(&component("text1")),
         &["DependsOn comp:button1"],
     );
-}
-
-/// 目的：页面用数据库列名，能沿一条边找到中文名和定义；说不清指哪一列时不连。
-#[test]
-fn a_database_column_leads_to_its_definition() {
-    let project = Project::new("columns");
-    let column =
-        |name: &str, dbfield: &str| json!({"name": name, "dbfield": dbfield, "dataType": "C"});
-    let columns = json!([
-        column("审批状态", "approvalStatus"),
-        column("same", "same"),
-        column("code", "id"),
-        column("编号", "code"),
-        column("开始", "period"),
-        column("结束", "period"),
-        column("无列名", "")
-    ]);
-    project.write(
-        "data/tables/orders.tbl",
-        &json!({"dimensions": columns, "properties": {"modelDataType": "Table"}}),
-    );
-    let mut page = detail_page(json!([
-        {"id": "text1", "type": "text", "exp": "model1.approvalStatus"},
-        {"id": "text2", "type": "text", "exp": "model3.month_id"}
-    ]));
-    page["sources"][2]["content"]["dimensions"] = json!([column("月份", "month_id")]);
-    project.write(DETAIL, &page);
-    project.scan();
-
-    let aliases = |prefix: &str| -> BTreeSet<String> {
-        project
-            .rows(&format!(
-                "MATCH (a:Node)-[r:FieldAlias]->(b:Node) WHERE a.id STARTS WITH '{prefix}' \
-                 RETURN a.id, b.id, r.field_path"
-            ))
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .collect()
-    };
-    assert_eq!(
-        aliases("field:orders."),
-        BTreeSet::from([
-            "field:orders.approvalStatus field:orders.审批状态 orders.approvalStatus".to_string(),
-            "field:orders.id field:orders.code orders.id".to_string(),
-        ])
-    );
-    assert_eq!(
-        aliases(&format!("field:{DETAIL}|model3.")),
-        BTreeSet::from([format!(
-            "field:{DETAIL}|model3.month_id field:{DETAIL}|model3.月份 model3.month_id"
-        )])
-    );
-    let used = project.rows(
-        "MATCH (f:Node) WHERE f.id = 'field:orders.approvalStatus' RETURN f.name, f.meta, f.path",
-    );
-    let meta: Value = serde_json::from_str(used[0][1].as_str().expect("meta")).expect("json");
-    assert_eq!(used[0][0], json!("approvalStatus"));
-    assert_eq!(
-        meta,
-        json!({"name": "审批状态", "dbfield": "approvalStatus"})
-    );
-    assert_eq!(used[0][2], json!("data/tables/orders.tbl"));
 }
 
 /// 目的：提交动作写入的正是提交范围里的输入：点名面板时包括面板里各层的输入，
@@ -617,16 +577,20 @@ fn a_submit_writes_the_inputs_in_its_range() {
             .map(str::to_string)
             .collect()
     };
-    let everything = vec!["archive.total", "orders.amount", "orders.status"];
+    let everything = vec![
+        "archive.tbl|TOTAL",
+        "orders.tbl|AMOUNT",
+        "orders.tbl|STATUS",
+    ];
     for button in ["button1", "button2"] {
-        assert_eq!(written(button, "named"), vec!["orders.amount"]);
+        assert_eq!(written(button, "named"), vec!["orders.tbl|AMOUNT"]);
         assert_eq!(written(button, "page"), everything);
-        assert_eq!(written(button, "data"), vec!["archive.total"]);
+        assert_eq!(written(button, "data"), vec!["archive.tbl|TOTAL"]);
     }
     assert_eq!(written("button1", "unset"), everything);
     assert_eq!(written("button1", "dialog"), Vec::<String>::new());
-    assert_eq!(written("button2", "unset"), vec!["orders.status"]);
-    assert_eq!(written("button2", "dialog"), vec!["orders.status"]);
+    assert_eq!(written("button2", "unset"), vec!["orders.tbl|STATUS"]);
+    assert_eq!(written("button2", "dialog"), vec!["orders.tbl|STATUS"]);
 }
 
 /// 目的：两种「打开资源」的链接都连到目标页；打开网址的链接不看残留的下标。

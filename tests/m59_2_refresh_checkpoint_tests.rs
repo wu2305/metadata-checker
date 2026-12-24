@@ -43,7 +43,6 @@ use metadata_checker::session::sync::{
 use metadata_checker::session::{RemoteSessionProvider, SessionManager};
 
 const CODE_PARSE_FAILED: &str = "SCANNER_FILE_PARSE_FAILED";
-const CODE_CONFLICT: &str = "GRAPH_OWNERSHIP_CONFLICT";
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -239,12 +238,12 @@ fn setup_bound_session_opts(
         "app/page_a.spg",
         "file-a",
         "1",
-        &page_with_dwtable("Page A", "src_a", "$DATA:/tables/orders.tbl"),
+        &page_with_dwtable("Page A", "src_a", "$DATA:/orders.tbl"),
     );
     seed_file(
         &session_dir,
         &mut manifest,
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         "file-t",
         "1",
         table_text,
@@ -343,14 +342,14 @@ fn sync_mode_bad_tbl_does_not_advance_checkpoint() {
         setup_bound_session("sync-bad", &good_table(&["order_id", "amount"]));
     let initial_checkpoint = durable_checkpoint(&db_path, &binding).expect("seeded checkpoint");
     assert!(
-        field_present(&db_path, &binding, "field:orders.amount"),
+        field_present(&db_path, &binding, "field:data/tables/orders.tbl|amount"),
         "初始图必须含 orders.amount"
     );
 
     let provider = QueuedProvider::new();
-    provider.push("tables/orders.tbl", "file-t", "2", BAD_TABLE);
+    provider.push("data/tables/orders.tbl", "file-t", "2", BAD_TABLE);
     let source = ReplayChangeSource::new(vec![(
-        vec![active_event("file-t", "tables/orders.tbl", "2", 1000)],
+        vec![active_event("file-t", "data/tables/orders.tbl", "2", 1000)],
         watermark(1000, vec!["active:file-t:2".into()]),
     )]);
     let mut orchestrator =
@@ -363,7 +362,7 @@ fn sync_mode_bad_tbl_does_not_advance_checkpoint() {
         report
             .parse_failures
             .iter()
-            .any(|path| path == "tables/orders.tbl"),
+            .any(|path| path == "data/tables/orders.tbl"),
         "报告必须声明解析失败的文件：{:?}",
         report.parse_failures
     );
@@ -380,7 +379,7 @@ fn sync_mode_bad_tbl_does_not_advance_checkpoint() {
     );
     // 旧贡献保留：图里仍是上一次成功解析的事实
     assert!(
-        field_present(&db_path, &binding, "field:orders.amount"),
+        field_present(&db_path, &binding, "field:data/tables/orders.tbl|amount"),
         "坏 TBL 不得删除旧图内容"
     );
     // 诊断可见
@@ -404,15 +403,15 @@ fn failed_round_is_retried_without_new_events_and_recovers() {
 
     let provider = QueuedProvider::new();
     // 第 1 轮投坏内容；第 2 轮（同一批事件重投）投修好的内容
-    provider.push("tables/orders.tbl", "file-t", "2", BAD_TABLE);
+    provider.push("data/tables/orders.tbl", "file-t", "2", BAD_TABLE);
     provider.push(
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         "file-t",
         "2",
         &good_table(&["order_id", "amount", "customer"]),
     );
     let source = ReplayChangeSource::new(vec![(
-        vec![active_event("file-t", "tables/orders.tbl", "2", 1000)],
+        vec![active_event("file-t", "data/tables/orders.tbl", "2", 1000)],
         watermark(1000, vec!["active:file-t:2".into()]),
     )]);
     let mut orchestrator =
@@ -425,7 +424,7 @@ fn failed_round_is_retried_without_new_events_and_recovers() {
     assert!(!first.parse_failures.is_empty());
     assert_eq!(first.checkpoint, Some(initial_checkpoint.clone()));
     assert!(
-        !field_present(&db_path, &binding, "field:orders.customer"),
+        !field_present(&db_path, &binding, "field:data/tables/orders.tbl|customer"),
         "失败轮不得写入新字段"
     );
 
@@ -454,7 +453,7 @@ fn failed_round_is_retried_without_new_events_and_recovers() {
         "durable 必须反映推进后的水位"
     );
     assert!(
-        field_present(&db_path, &binding, "field:orders.customer"),
+        field_present(&db_path, &binding, "field:data/tables/orders.tbl|customer"),
         "修复后新字段必须入图"
     );
     // 解析失败诊断随之消失
@@ -477,9 +476,9 @@ fn deferred_mode_bad_tbl_keeps_old_watermark_after_pending_persist() {
     let initial_checkpoint = durable_checkpoint(&db_path, &binding).expect("seeded checkpoint");
 
     let provider = QueuedProvider::new();
-    provider.push("tables/orders.tbl", "file-t", "2", BAD_TABLE);
+    provider.push("data/tables/orders.tbl", "file-t", "2", BAD_TABLE);
     let source = ReplayChangeSource::new(vec![(
-        vec![active_event("file-t", "tables/orders.tbl", "2", 1000)],
+        vec![active_event("file-t", "data/tables/orders.tbl", "2", 1000)],
         watermark(1000, vec!["active:file-t:2".into()]),
     )]);
     let mut orchestrator =
@@ -528,9 +527,9 @@ fn restart_after_failure_keeps_old_graph_and_watermark() {
     let initial_checkpoint = durable_checkpoint(&db_path, &binding).expect("seeded checkpoint");
 
     let provider = QueuedProvider::new();
-    provider.push("tables/orders.tbl", "file-t", "2", BAD_TABLE);
+    provider.push("data/tables/orders.tbl", "file-t", "2", BAD_TABLE);
     let source = ReplayChangeSource::new(vec![(
-        vec![active_event("file-t", "tables/orders.tbl", "2", 1000)],
+        vec![active_event("file-t", "data/tables/orders.tbl", "2", 1000)],
         watermark(1000, vec!["active:file-t:2".into()]),
     )]);
     let mut orchestrator =
@@ -563,7 +562,7 @@ fn restart_after_failure_keeps_old_graph_and_watermark() {
         "重启后 durable 水位必须是旧值"
     );
     assert!(
-        field_present(&db_path, &binding, "field:orders.amount"),
+        field_present(&db_path, &binding, "field:data/tables/orders.tbl|amount"),
         "重启后旧图必须保留"
     );
 }
@@ -610,15 +609,15 @@ fn deferred_bootstrap_bad_tbl_rebootstraps_until_fixed() {
 
     let provider = QueuedProvider::new();
     // 第 1 轮 bootstrap 投坏内容；第 2 轮（重新 bootstrap）投修好的内容
-    provider.push("tables/orders.tbl", "file-t", "2", BAD_TABLE);
+    provider.push("data/tables/orders.tbl", "file-t", "2", BAD_TABLE);
     provider.push(
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         "file-t",
         "2",
         &good_table(&["order_id", "amount", "customer"]),
     );
     let source = BootstrapReplaySource {
-        changed: vec![active_event("file-t", "tables/orders.tbl", "2", 1000)],
+        changed: vec![active_event("file-t", "data/tables/orders.tbl", "2", 1000)],
         watermark: watermark(1000, vec!["active:file-t:2".into()]),
     };
     let mut orchestrator =
@@ -631,7 +630,7 @@ fn deferred_bootstrap_bad_tbl_rebootstraps_until_fixed() {
     assert_eq!(first.change_count, 1, "本轮确实消费了一个变更事件");
     assert_eq!(
         first.parse_failures,
-        vec!["tables/orders.tbl".to_string()],
+        vec!["data/tables/orders.tbl".to_string()],
         "报告必须声明解析失败的文件：{:?}",
         first.parse_failures
     );
@@ -646,7 +645,7 @@ fn deferred_bootstrap_bad_tbl_rebootstraps_until_fixed() {
         "durable 不得落任何水位"
     );
     assert!(
-        field_present(&db_path, &binding, "field:orders.amount"),
+        field_present(&db_path, &binding, "field:data/tables/orders.tbl|amount"),
         "失败轮不得破坏旧图"
     );
     assert!(
@@ -690,254 +689,7 @@ fn deferred_bootstrap_bad_tbl_rebootstraps_until_fixed() {
         "durable 必须反映推进后的水位"
     );
     assert!(
-        field_present(&db_path, &binding, "field:orders.customer"),
+        field_present(&db_path, &binding, "field:data/tables/orders.tbl|customer"),
         "修复后新字段必须入图"
-    );
-}
-
-/// prepare（diff-refresh）入口的冲突生命周期：产生 → 查询侧可见 → 重启仍可见
-/// → 修复后清除。独立预期逐段断言，不与其他路径比较。
-#[test]
-fn prepare_entry_conflict_lifecycle_via_refresh() {
-    let root = test_root("prepare-conflict-lifecycle");
-    let manager = SessionManager::new(&root);
-    manager
-        .create_session("s1", "https://bi.test", "proj", "proj", "remote")
-        .expect("create session");
-    let session_dir = manager.session_dir("s1");
-    let mut manifest = manager.read_manifest("s1").expect("read manifest");
-    seed_file(
-        &session_dir,
-        &mut manifest,
-        "tables/a.tbl",
-        "file-a",
-        "1",
-        &good_table(&["f_a"]),
-    );
-    let db_path = session_dir.join("graph.redb");
-    let binding = ProjectBinding::new("proj").expect("valid binding");
-    ProjectIndexer::scan_for_project(&project_mirror_root(&session_dir), &db_path, &binding)
-        .expect("seed scan");
-    manifest.graph_db_path = db_path.to_string_lossy().to_string();
-    manager.write_manifest(&manifest).expect("write manifest");
-
-    // 预置 checkpoint → 后续轮走 poll 而非 bootstrap
-    {
-        let mut graph =
-            GraphDB::open_with_ownership(&db_path, &binding).expect("open for checkpoint");
-        let commit = IndexCommit {
-            file_states: graph.load_file_states().expect("load states"),
-            dirty_nodes: Vec::new(),
-            deleted_nodes: Vec::new(),
-            checkpoint: Some(DiffRefreshCheckpoint {
-                active: SourceCursor::new(500, Vec::new()),
-                deleted: SourceCursor::new(0, Vec::new()),
-            }),
-            delta: None,
-            scanner_entries: Vec::new(),
-            scanner_deleted_paths: Vec::new(),
-        };
-        IndexStateStore::persist_index(&mut graph, commit).expect("seed checkpoint");
-    }
-    let restarted_status = |db: &Path, b: &ProjectBinding| {
-        let runtime = GraphRuntime::load_with_project_dir_and_mode_for_project(
-            db,
-            None::<&std::path::Path>,
-            RuntimeMode::OneShot,
-            b,
-        )
-        .expect("restart runtime");
-        runtime.status()
-    };
-
-    // 轮 1：新增 tables/other/a.tbl（同 stem a）→ prepare 产生 model:a 冲突
-    let provider = QueuedProvider::new();
-    provider.push("tables/other/a.tbl", "file-o", "1", &good_table(&["f_b"]));
-    let source = ReplayChangeSource::new(vec![
-        (
-            vec![active_event("file-o", "tables/other/a.tbl", "1", 1000)],
-            watermark(1000, vec!["active:file-o:1".into()]),
-        ),
-        // 轮 2：删除冲突文件 → 冲突必须消失
-        (
-            vec![ChangedRemoteFile {
-                event_id: "active:file-o:1-del".to_string(),
-                file_id: "file-o".to_string(),
-                source_path: "tables/other/a.tbl".to_string(),
-                previous_source_path: None,
-                content_type: MetadataContentType::from_extension("tbl"),
-                updated_at_ms: 2000,
-                deleted: true,
-            }],
-            watermark(2000, vec!["active:file-o:1-del".into()]),
-        ),
-    ]);
-    let mut orchestrator =
-        build_orchestrator(manager, &session_dir, manifest, source, provider, &binding);
-    // 每轮强制持久化：重启可见性必须建立在 durable 状态上，而不是内存 pending
-    orchestrator.set_persist_policy(LongLivedPersistPolicy {
-        dirty_node_threshold: 0,
-        max_pending_rounds: 1,
-    });
-
-    // 1. 冲突产生：report 与 runtime status 都必须可见
-    let report = orchestrator
-        .refresh_once()
-        .expect("refresh adding conflict file");
-    assert!(
-        report.ownership_conflicts.iter().any(|id| id == "model:a"),
-        "report 必须登记冲突节点：{:?}",
-        report.ownership_conflicts
-    );
-    assert!(
-        orchestrator
-            .runtime()
-            .status()
-            .load_diagnostics
-            .iter()
-            .any(|d| d.code == CODE_CONFLICT),
-        "status.load_diagnostics 必须可见冲突：{:?}",
-        orchestrator.runtime().status().load_diagnostics
-    );
-    drop(orchestrator);
-
-    // 2. 重启后仍可见
-    let after_add = restarted_status(&db_path, &binding);
-    assert!(
-        after_add
-            .load_diagnostics
-            .iter()
-            .any(|d| d.code == CODE_CONFLICT),
-        "重启后冲突必须仍可见：{:?}",
-        after_add.load_diagnostics
-    );
-
-    // 3. 修复（删除冲突文件）后清除，重启后仍清除
-    let (manager2, session_dir2, manifest2) = {
-        let manager = SessionManager::new(&root);
-        let manifest = manager.read_manifest("s1").expect("read manifest 2");
-        (manager, session_dir.clone(), manifest)
-    };
-    let provider2 = QueuedProvider::new();
-    let source2 = ReplayChangeSource::new(vec![(
-        vec![ChangedRemoteFile {
-            event_id: "active:file-o:1-del".to_string(),
-            file_id: "file-o".to_string(),
-            source_path: "tables/other/a.tbl".to_string(),
-            previous_source_path: None,
-            content_type: MetadataContentType::from_extension("tbl"),
-            updated_at_ms: 2000,
-            deleted: true,
-        }],
-        watermark(2000, vec!["active:file-o:1-del".into()]),
-    )]);
-    let mut orchestrator2 = build_orchestrator(
-        manager2,
-        &session_dir2,
-        manifest2,
-        source2,
-        provider2,
-        &binding,
-    );
-    orchestrator2.set_persist_policy(LongLivedPersistPolicy {
-        dirty_node_threshold: 0,
-        max_pending_rounds: 1,
-    });
-    let fixed = orchestrator2
-        .refresh_once()
-        .expect("refresh deleting conflict");
-    assert!(
-        !fixed.ownership_conflicts.iter().any(|id| id == "model:a"),
-        "修复后 report 不得再登记冲突：{:?}",
-        fixed.ownership_conflicts
-    );
-    assert!(
-        !orchestrator2
-            .runtime()
-            .status()
-            .load_diagnostics
-            .iter()
-            .any(|d| d.code == CODE_CONFLICT),
-        "修复后 status 不得再有冲突：{:?}",
-        orchestrator2.runtime().status().load_diagnostics
-    );
-    drop(orchestrator2);
-    let after_fix = restarted_status(&db_path, &binding);
-    assert!(
-        !after_fix
-            .load_diagnostics
-            .iter()
-            .any(|d| d.code == CODE_CONFLICT),
-        "修复后重启也不得再有冲突：{:?}",
-        after_fix.load_diagnostics
-    );
-}
-
-/// 空 poll 轮也必须如实报告账本中仍然存在的来源冲突。
-///
-/// 报告字段契约是「本轮账本中仍然存在的来源冲突」；空轮不得把它硬编码成空——
-/// 否则持久冲突在无事件轮次会从报告里「闪灭」，消费方会误判冲突已修复。
-/// status/query/重启三面读 runtime 状态不受影响，这里钉的是报告口径。
-#[test]
-fn empty_poll_reports_persisting_ownership_conflicts() {
-    let root = test_root("empty-poll-conflict");
-    let manager = SessionManager::new(&root);
-    manager
-        .create_session("s1", "https://bi.test", "proj", "proj", "remote")
-        .expect("create session");
-    let session_dir = manager.session_dir("s1");
-    let mut manifest = manager.read_manifest("s1").expect("read manifest");
-    seed_file(
-        &session_dir,
-        &mut manifest,
-        "tables/a.tbl",
-        "file-a",
-        "1",
-        &good_table(&["f_a"]),
-    );
-    seed_file(
-        &session_dir,
-        &mut manifest,
-        "tables/other/a.tbl",
-        "file-o",
-        "1",
-        &good_table(&["f_b"]),
-    );
-    let db_path = session_dir.join("graph.redb");
-    let binding = ProjectBinding::new("proj").expect("valid binding");
-    ProjectIndexer::scan_for_project(&project_mirror_root(&session_dir), &db_path, &binding)
-        .expect("seed scan");
-    manifest.graph_db_path = db_path.to_string_lossy().to_string();
-    manager.write_manifest(&manifest).expect("write manifest");
-
-    // 预置 checkpoint → 本轮走 poll 且无任何事件
-    {
-        let mut graph =
-            GraphDB::open_with_ownership(&db_path, &binding).expect("open for checkpoint");
-        let commit = IndexCommit {
-            file_states: graph.load_file_states().expect("load states"),
-            dirty_nodes: Vec::new(),
-            deleted_nodes: Vec::new(),
-            checkpoint: Some(DiffRefreshCheckpoint {
-                active: SourceCursor::new(500, Vec::new()),
-                deleted: SourceCursor::new(0, Vec::new()),
-            }),
-            delta: None,
-            scanner_entries: Vec::new(),
-            scanner_deleted_paths: Vec::new(),
-        };
-        IndexStateStore::persist_index(&mut graph, commit).expect("seed checkpoint");
-    }
-
-    let provider = QueuedProvider::new();
-    let source = ReplayChangeSource::new(Vec::new());
-    let mut orchestrator =
-        build_orchestrator(manager, &session_dir, manifest, source, provider, &binding);
-    let report = orchestrator.refresh_once().expect("empty poll");
-    assert_eq!(report.change_count, 0);
-    assert!(
-        report.ownership_conflicts.iter().any(|id| id == "model:a"),
-        "空 poll 轮必须如实报告账本中仍然存在的冲突：{:?}",
-        report.ownership_conflicts
     );
 }

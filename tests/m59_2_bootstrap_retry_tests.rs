@@ -289,12 +289,12 @@ fn setup_bootstrap_session_in(
         "app/page_a.spg",
         "file-a",
         "1",
-        &page_with_dwtable("Page A", "src_a", "$DATA:/tables/orders.tbl"),
+        &page_with_dwtable("Page A", "src_a", "$DATA:/orders.tbl"),
     );
     seed_file(
         &session_dir,
         &mut manifest,
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         "file-t",
         "1",
         table_text,
@@ -360,7 +360,7 @@ fn parse_failed_visible(runtime: &GraphRuntime) -> bool {
 ///
 /// 独立预期（先于实现，逐段断言）：
 /// 1. 轮 1（bootstrap，坏 TBL）：消费 1 个事件、报解析失败、**不产生任何水位**；
-///    旧图保留（`field:orders.amount` 仍在）、诊断可见。
+///    旧图保留（`field:data/tables/orders.tbl|amount` 仍在）、诊断可见。
 /// 2. 轮 2（无新事件，远端快照与轮 1 完全相同）：必须重新 bootstrap 并**再次
 ///    投递同一批事件**（change_count == 1），而不是被 manifest 判 unchanged 跳过。
 /// 3. 轮 3（远端内容修好）：成功入图并推进水位，诊断消失。
@@ -372,19 +372,23 @@ fn real_bootstrap_source_retries_failed_file_without_new_events() {
         durable_checkpoint(&db_path, &binding).is_none(),
         "本测试必须从无 checkpoint 状态开始（bootstrap 轮）"
     );
-    assert!(field_present(&db_path, &binding, "field:orders.amount"));
+    assert!(field_present(
+        &db_path,
+        &binding,
+        "field:data/tables/orders.tbl|amount"
+    ));
 
     // 远端快照固定不变：file-t revision=2 —— 正是「远端快照不变」这一触发条件。
     let transport = SnapshotTransport::new(vec![
         active_info("file-a", "proj/app/page_a.spg", "1", 900),
-        active_info("file-t", "proj/tables/orders.tbl", "2", 1000),
+        active_info("file-t", "proj/data/tables/orders.tbl", "2", 1000),
     ]);
     let provider = QueuedProvider::new();
     // 轮 1：坏内容；轮 2（重投）：坏内容；轮 3：修好的内容
-    provider.push("tables/orders.tbl", "file-t", "2", BAD_TABLE);
-    provider.push("tables/orders.tbl", "file-t", "2", BAD_TABLE);
+    provider.push("data/tables/orders.tbl", "file-t", "2", BAD_TABLE);
+    provider.push("data/tables/orders.tbl", "file-t", "2", BAD_TABLE);
     provider.push(
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         "file-t",
         "2",
         &good_table(&["order_id", "amount", "customer"]),
@@ -404,7 +408,7 @@ fn real_bootstrap_source_retries_failed_file_without_new_events() {
     assert_eq!(first.change_count, 1, "轮 1 确实消费了一个变更事件");
     assert_eq!(
         first.parse_failures,
-        vec!["tables/orders.tbl".to_string()],
+        vec!["data/tables/orders.tbl".to_string()],
         "轮 1 必须报告解析失败文件：{:?}",
         first.parse_failures
     );
@@ -415,7 +419,7 @@ fn real_bootstrap_source_retries_failed_file_without_new_events() {
     );
     assert_eq!(durable_checkpoint(&db_path, &binding), None);
     assert!(
-        field_present(&db_path, &binding, "field:orders.amount"),
+        field_present(&db_path, &binding, "field:data/tables/orders.tbl|amount"),
         "失败轮不得破坏旧图"
     );
     assert!(parse_failed_visible(orchestrator.runtime()));
@@ -440,7 +444,7 @@ fn real_bootstrap_source_retries_failed_file_without_new_events() {
         "重复失败轮的 durable 仍必须是「无水位」"
     );
     assert!(
-        !field_present(&db_path, &binding, "field:orders.customer"),
+        !field_present(&db_path, &binding, "field:data/tables/orders.tbl|customer"),
         "失败轮不得写入新字段"
     );
 
@@ -454,7 +458,7 @@ fn real_bootstrap_source_retries_failed_file_without_new_events() {
     let advanced = third.checkpoint.clone().expect("成功轮必须推进水位");
     assert_eq!(durable_checkpoint(&db_path, &binding), Some(advanced));
     assert!(
-        field_present(&db_path, &binding, "field:orders.customer"),
+        field_present(&db_path, &binding, "field:data/tables/orders.tbl|customer"),
         "修复后新字段必须入图"
     );
     assert!(
@@ -475,13 +479,13 @@ fn deferred_mode_real_bootstrap_keeps_retryable_until_fixed() {
 
     let transport = SnapshotTransport::new(vec![
         active_info("file-a", "proj/app/page_a.spg", "1", 900),
-        active_info("file-t", "proj/tables/orders.tbl", "2", 1000),
+        active_info("file-t", "proj/data/tables/orders.tbl", "2", 1000),
     ]);
     let provider = QueuedProvider::new();
-    provider.push("tables/orders.tbl", "file-t", "2", BAD_TABLE);
-    provider.push("tables/orders.tbl", "file-t", "2", BAD_TABLE);
+    provider.push("data/tables/orders.tbl", "file-t", "2", BAD_TABLE);
+    provider.push("data/tables/orders.tbl", "file-t", "2", BAD_TABLE);
     provider.push(
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         "file-t",
         "2",
         &good_table(&["order_id", "amount", "customer"]),
@@ -520,7 +524,11 @@ fn deferred_mode_real_bootstrap_keeps_retryable_until_fixed() {
     assert!(fixed.parse_failures.is_empty());
     let advanced = fixed.checkpoint.clone().expect("修复轮必须推进水位");
     assert_eq!(durable_checkpoint(&db_path, &binding), Some(advanced));
-    assert!(field_present(&db_path, &binding, "field:orders.customer"));
+    assert!(field_present(
+        &db_path,
+        &binding,
+        "field:data/tables/orders.tbl|customer"
+    ));
     assert!(!parse_failed_visible(orchestrator.runtime()));
 }
 
@@ -541,12 +549,12 @@ fn restart_after_failed_bootstrap_still_redelivers() {
         "app/page_a.spg",
         "file-a",
         "1",
-        &page_with_dwtable("Page A", "src_a", "$DATA:/tables/orders.tbl"),
+        &page_with_dwtable("Page A", "src_a", "$DATA:/orders.tbl"),
     );
     seed_file(
         &session_dir,
         &mut manifest,
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         "file-t",
         "1",
         &good_table(&["order_id", "amount"]),
@@ -560,13 +568,13 @@ fn restart_after_failed_bootstrap_still_redelivers() {
 
     let active_snapshot = vec![
         active_info("file-a", "proj/app/page_a.spg", "1", 900),
-        active_info("file-t", "proj/tables/orders.tbl", "2", 1000),
+        active_info("file-t", "proj/data/tables/orders.tbl", "2", 1000),
     ];
 
     // 第一次运行：坏内容，失败后退出（模拟进程重启）
     {
         let provider = QueuedProvider::new();
-        provider.push("tables/orders.tbl", "file-t", "2", BAD_TABLE);
+        provider.push("data/tables/orders.tbl", "file-t", "2", BAD_TABLE);
         let mut orchestrator = build_orchestrator(
             SessionManager::new(&root),
             &session_dir,
@@ -593,7 +601,7 @@ fn restart_after_failed_bootstrap_still_redelivers() {
     );
     let provider = QueuedProvider::new();
     provider.push(
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         "file-t",
         "2",
         &good_table(&["order_id", "amount", "customer"]),
@@ -615,7 +623,11 @@ fn restart_after_failed_bootstrap_still_redelivers() {
     );
     assert!(report.parse_failures.is_empty());
     assert!(report.checkpoint.is_some(), "修复轮必须推进水位");
-    assert!(field_present(&db_path, &binding, "field:orders.customer"));
+    assert!(field_present(
+        &db_path,
+        &binding,
+        "field:data/tables/orders.tbl|customer"
+    ));
     assert!(!parse_failed_visible(orchestrator.runtime()));
 }
 
@@ -637,17 +649,17 @@ fn sync_persist_failure_keeps_file_retryable_until_durable() {
 
     let transport = SnapshotTransport::new(vec![
         active_info("file-a", "proj/app/page_a.spg", "1", 900),
-        active_info("file-t", "proj/tables/orders.tbl", "2", 1000),
+        active_info("file-t", "proj/data/tables/orders.tbl", "2", 1000),
     ]);
     let provider = QueuedProvider::new();
     provider.push(
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         "file-t",
         "2",
         &good_table(&["order_id", "amount", "customer"]),
     );
     provider.push(
-        "tables/orders.tbl",
+        "data/tables/orders.tbl",
         "file-t",
         "2",
         &good_table(&["order_id", "amount", "customer"]),
@@ -680,14 +692,14 @@ fn sync_persist_failure_keeps_file_retryable_until_durable() {
         "注入的持久化失败必须让本轮以 Err 结束，而不是静默算成功"
     );
     assert!(
-        !field_present(&db_path, &binding, "field:orders.customer"),
+        !field_present(&db_path, &binding, "field:data/tables/orders.tbl|customer"),
         "持久化失败后 durable 图里不得出现新字段"
     );
     let manifest_after_failure = manager.read_manifest("s1").expect("read manifest");
     let record = manifest_after_failure
         .files
         .iter()
-        .find(|file| file.source_path == "tables/orders.tbl")
+        .find(|file| file.source_path == "data/tables/orders.tbl")
         .expect("manifest 必须仍有 orders.tbl 记录");
     assert!(
         record.needs_index_retry(),
@@ -705,7 +717,7 @@ fn sync_persist_failure_keeps_file_retryable_until_durable() {
     );
     assert!(second.checkpoint.is_some(), "本轮已真正落库，必须推进水位");
     assert!(
-        field_present(&db_path, &binding, "field:orders.customer"),
+        field_present(&db_path, &binding, "field:data/tables/orders.tbl|customer"),
         "重投后新字段必须进入 durable 图"
     );
     assert_eq!(
@@ -733,14 +745,14 @@ fn deferred_restart_before_persist_keeps_file_retryable() {
 
     let active_snapshot = vec![
         active_info("file-a", "proj/app/page_a.spg", "1", 900),
-        active_info("file-t", "proj/tables/orders.tbl", "2", 1000),
+        active_info("file-t", "proj/data/tables/orders.tbl", "2", 1000),
     ];
     let fixed_table = good_table(&["order_id", "amount", "customer"]);
 
     // 第一次运行：Deferred（默认策略：阈值未到，本轮不落盘），随后「进程重启」
     {
         let provider = QueuedProvider::new();
-        provider.push("tables/orders.tbl", "file-t", "2", &fixed_table);
+        provider.push("data/tables/orders.tbl", "file-t", "2", &fixed_table);
         let mut orchestrator = build_orchestrator(
             SessionManager::new(&root),
             &session_dir,
@@ -758,7 +770,7 @@ fn deferred_restart_before_persist_keeps_file_retryable() {
     }
 
     assert!(
-        !field_present(&db_path, &binding, "field:orders.customer"),
+        !field_present(&db_path, &binding, "field:data/tables/orders.tbl|customer"),
         "未落盘 ⇒ durable 图里不得有新字段"
     );
     assert_eq!(
@@ -772,7 +784,7 @@ fn deferred_restart_before_persist_keeps_file_retryable() {
         .read_manifest("s1")
         .expect("read manifest after restart");
     let provider = QueuedProvider::new();
-    provider.push("tables/orders.tbl", "file-t", "2", &fixed_table);
+    provider.push("data/tables/orders.tbl", "file-t", "2", &fixed_table);
     let mut orchestrator = build_orchestrator(
         SessionManager::new(&root),
         &session_dir,
@@ -790,7 +802,7 @@ fn deferred_restart_before_persist_keeps_file_retryable() {
         report.change_count
     );
     assert!(
-        field_present(&db_path, &binding, "field:orders.customer"),
+        field_present(&db_path, &binding, "field:data/tables/orders.tbl|customer"),
         "重投后新字段必须进入 durable 图"
     );
     assert!(report.checkpoint.is_some(), "落库成功必须推进水位");
@@ -806,7 +818,7 @@ fn unchanged_snapshot_after_success_is_not_redelivered() {
     // 远端快照与初始 manifest 完全一致（revision=1），且文件已成功入图
     let transport = SnapshotTransport::new(vec![
         active_info("file-a", "proj/app/page_a.spg", "1", 900),
-        active_info("file-t", "proj/tables/orders.tbl", "1", 950),
+        active_info("file-t", "proj/data/tables/orders.tbl", "1", 950),
     ]);
     let provider = QueuedProvider::new();
     let mut orchestrator = build_orchestrator(
@@ -861,13 +873,13 @@ fn bad_spg_fails_whole_round_and_recovers_after_fix() {
         .insert("app/page_a.spg".to_string(), "{ not valid json".to_string());
     // orders.tbl 也参与本轮重投（revision 2 ≠ manifest 的 1），必须可服务
     content.borrow_mut().insert(
-        "tables/orders.tbl".to_string(),
+        "data/tables/orders.tbl".to_string(),
         good_table(&["order_id", "amount"]),
     );
 
     let transport = SnapshotTransport::new(vec![
         active_info("file-a", "proj/app/page_a.spg", "2", 900),
-        active_info("file-t", "proj/tables/orders.tbl", "2", 1000),
+        active_info("file-t", "proj/data/tables/orders.tbl", "2", 1000),
     ]);
     let mut orchestrator = build_orchestrator(
         manager.clone(),
@@ -892,12 +904,12 @@ fn bad_spg_fails_whole_round_and_recovers_after_fix() {
         "整轮失败不得推进水位"
     );
     assert!(
-        field_present(&db_path, &binding, "field:orders.amount"),
+        field_present(&db_path, &binding, "field:data/tables/orders.tbl|amount"),
         "整轮失败不得破坏旧图"
     );
 
     // 轮 2：远端修好 ⇒ 正常入图并推进水位
-    let fixed = page_with_dwtable("Page A fixed", "src_a", "$DATA:/tables/orders.tbl");
+    let fixed = page_with_dwtable("Page A fixed", "src_a", "$DATA:/orders.tbl");
     content
         .borrow_mut()
         .insert("app/page_a.spg".to_string(), fixed);

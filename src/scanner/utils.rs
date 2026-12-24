@@ -1,7 +1,6 @@
 use crate::graph::{Edge, EdgeType, Node, NodeType};
 use crate::graph_store::GraphWriteStore;
 use anyhow::{Context, Result};
-use std::collections::{HashMap, HashSet};
 
 /// 向图存储写入**已完成身份构造**的节点。
 ///
@@ -384,61 +383,4 @@ pub fn resolve_reference_path_in(
         }
         _ => Ok(target),
     }
-}
-
-/// 让页面使用的数据库列名连到表里的列定义。
-///
-/// 表的列有两个名称：`name` 是显示名（多为中文），定义节点以它命名；`.spg` 页面写的是
-/// `dbfield`。两个名称不同时为后者建节点，连一条 `FieldAlias` 到定义节点。
-/// 数据库列名恰好是另一列的显示名，或几列共用一个数据库列名时，说不清指哪一列，不连。
-pub(super) fn add_column_aliases(
-    graph: &mut dyn GraphWriteStore,
-    path: &str,
-    model: &str,
-    columns: Option<&serde_json::Value>,
-    field_id: impl Fn(&str) -> Result<String>,
-) -> Result<()> {
-    let text = |column: &serde_json::Value, key: &str| {
-        let value = column.get(key).and_then(serde_json::Value::as_str);
-        value.unwrap_or_default().to_string()
-    };
-    let columns: Vec<(String, String)> = columns
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|column| (text(column, "name"), text(column, "dbfield")))
-        .filter(|(name, _)| !name.is_empty())
-        .collect();
-    let names: HashSet<&str> = columns.iter().map(|(name, _)| name.as_str()).collect();
-    let mut uses: HashMap<&str, usize> = HashMap::new();
-    for (_, dbfield) in &columns {
-        *uses.entry(dbfield).or_default() += 1;
-    }
-    for (name, dbfield) in &columns {
-        if dbfield.is_empty()
-            || dbfield.contains('|')
-            || names.contains(dbfield.as_str())
-            || uses.get(dbfield.as_str()) != Some(&1)
-        {
-            continue;
-        }
-        let used = field_id(dbfield)?;
-        add_identified_node(
-            graph,
-            used.clone(),
-            NodeType::Field,
-            path.to_string(),
-            dbfield.clone(),
-            Some(serde_json::json!({ "name": name, "dbfield": dbfield })),
-        )?;
-        add_edge_with_meta(
-            graph,
-            &used,
-            &field_id(name)?,
-            EdgeType::FieldAlias,
-            Some(format!("{model}.{dbfield}")),
-            None,
-        )?;
-    }
-    Ok(())
 }

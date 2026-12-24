@@ -116,31 +116,19 @@ fn expected_nodes(updated: bool) -> Vec<NodeFact> {
             b_component.into(),
         ),
         (
-            "field:orders.ORDER_NO".into(),
-            "Field".into(),
-            "db/orders.tbl".into(),
-            "ORDER_NO".into(),
-        ),
-        (
-            "field:orders.TAX_AMOUNT".into(),
-            "Field".into(),
-            "db/orders.tbl".into(),
-            "TAX_AMOUNT".into(),
-        ),
-        (
-            "field:orders.含税金额".into(),
+            "field:db/orders.tbl|TAX_AMOUNT".into(),
             "Field".into(),
             "db/orders.tbl".into(),
             "含税金额".into(),
         ),
         (
-            "field:orders.订单号".into(),
+            "field:db/orders.tbl|ORDER_NO".into(),
             "Field".into(),
             "db/orders.tbl".into(),
             "订单号".into(),
         ),
         (
-            "model:orders".into(),
+            "model:db/orders.tbl".into(),
             "Model".into(),
             "db/orders.tbl".into(),
             "orders".into(),
@@ -219,26 +207,14 @@ fn expected_edges() -> Vec<EdgeFact> {
             None,
         ),
         (
-            "field:orders.ORDER_NO".into(),
-            "field:orders.订单号".into(),
-            "FieldAlias".into(),
-            Some("orders.ORDER_NO".into()),
-        ),
-        (
-            "field:orders.TAX_AMOUNT".into(),
-            "field:orders.含税金额".into(),
-            "FieldAlias".into(),
-            Some("orders.TAX_AMOUNT".into()),
-        ),
-        (
-            "model:orders".into(),
-            "field:orders.订单号".into(),
+            "model:db/orders.tbl".into(),
+            "field:db/orders.tbl|ORDER_NO".into(),
             "Contains".into(),
             None,
         ),
         (
-            "model:orders".into(),
-            "field:orders.含税金额".into(),
+            "model:db/orders.tbl".into(),
+            "field:db/orders.tbl|TAX_AMOUNT".into(),
             "Contains".into(),
             None,
         ),
@@ -355,13 +331,13 @@ fn assert_source_gold(store: &GrafeoGraphStore, updated: bool) -> Result<()> {
         if updated { "B after source edit" } else { "B" }
     );
 
-    let model = node_meta(store, "model:orders")?;
+    let model = node_meta(store, "model:db/orders.tbl")?;
     assert_eq!(model["modelType"], "App");
-    let order_number = node_meta(store, "field:orders.订单号")?;
+    let order_number = node_meta(store, "field:db/orders.tbl|ORDER_NO")?;
     assert_eq!(order_number["dbfield"], "ORDER_NO");
     assert_eq!(order_number["dataType"], "C");
     assert_eq!(order_number["length"], 24);
-    let amount = node_meta(store, "field:orders.含税金额")?;
+    let amount = node_meta(store, "field:db/orders.tbl|TAX_AMOUNT")?;
     assert_eq!(amount["dbfield"], "TAX_AMOUNT");
     assert_eq!(amount["dataType"], "N");
     assert_eq!(amount["length"], 16);

@@ -413,21 +413,21 @@ pub(in crate::explain) fn explain_dataflow_graph(
     let mut diagnostics: Vec<crate::output::Diagnostic> = Vec::new();
     for dim in &dimensions {
         let dim_name = dim.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-        let _dbfield = dim.get("dbfield").and_then(|v| v.as_str());
+        let target_field = crate::graph_identity::defined_field_id(&node.id, dim);
         let input_field = dim.get("inputField").and_then(|v| v.as_str());
         let exp = dim.get("exp").and_then(|v| v.as_str());
 
         if let Some(input) = input_field {
             lineage.push(serde_json::json!({
-                "target_field": format!("field:{}.{}", node.name, dim_name),
-                "source_fields": [format!("field:{}.{}", node.name, input)],
+                "target_field": target_field,
+                "source_fields": [crate::graph_identity::field_node_id(&node.id, input)],
                 "source_expr": null,
                 "transform": "inputField mapping",
                 "via_node": node.id.clone(),
                 "confidence": "high",
                 "evidence": {
                     "source_file": node.path.clone(),
-                    "node_id": format!("field:{}.{}", node.name, dim_name),
+                    "node_id": target_field,
                     "edge_type": "Contains",
                     "raw_expr": null,
                     "json_path": format!("dimensions[].inputField for {}", dim_name),
@@ -457,7 +457,7 @@ pub(in crate::explain) fn explain_dataflow_graph(
                 diagnostics.push(diag);
             }
             lineage.push(serde_json::json!({
-                "target_field": format!("field:{}.{}", node.name, dim_name),
+                "target_field": target_field,
                 "source_fields": source_fields.iter().map(|s| format!("field:{}", s)).collect::<Vec<_>>(),
                 "source_expr": expr,
                 "transform": "expression calculation",
@@ -465,7 +465,7 @@ pub(in crate::explain) fn explain_dataflow_graph(
                 "confidence": if source_fields.is_empty() { "low" } else { "medium" },
                 "evidence": {
                     "source_file": node.path.clone(),
-                    "node_id": format!("field:{}.{}", node.name, dim_name),
+                    "node_id": target_field,
                     "edge_type": "Contains",
                     "raw_expr": expr,
                     "json_path": format!("dimensions[].exp for {}", dim_name),

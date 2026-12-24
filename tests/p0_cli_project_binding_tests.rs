@@ -125,7 +125,7 @@ fn grafeo_build_graph_saves_and_updates_a_non_empty_project() {
     // 失败的重建同样不留副本，已生效的图照常可查。
     std::fs::write(
         project_dir.join("bad.tbl"),
-        r#"{"properties":{"dbTableName":"t"},"dimensions":[{"name":"","dbfield":"x"}]}"#,
+        r#"{"properties":{"dbTableName":"t"},"dimensions":[{"name":""}]}"#,
     )
     .expect("write invalid table");
     assert!(

@@ -231,8 +231,8 @@ fn corrupt_tbl_preserves_previous_graph_and_reports_stale() -> anyhow::Result<()
     );
     assert!(model_present(&db_path));
 
-    // 修好之后的差异必须**恰好**是那个新增维度：多一个字段节点和它的数据库列名节点、
-    // 多一条 `model -Contains-> field` 边和一条 `FieldAlias` 边、模型自身的 meta 里多一条 dimension。
+    // 修好之后的差异必须**恰好**是那个新增维度：多一个字段节点、多一条
+    // `model -Contains-> field` 边、模型自身的 meta 里多一条 dimension。
     // 「边数变多了」不构成证据——多出来的可能是任何东西。
     let repaired = snapshot(&db_path);
     let mut expected = baseline.clone();
@@ -266,18 +266,6 @@ fn corrupt_tbl_preserves_previous_graph_and_reports_stale() -> anyhow::Result<()
     }));
     expected.edges.push(format!(
         "{MODEL_ID} -Contains-> {FIELD_CUSTOMER}\tfield_path=-\tmeta=null"
-    ));
-    // 新维度的数据库列名另有节点，连到它的定义
-    expected.nodes.push(node_snapshot(Node {
-        id: "field:orders.customer".to_string(),
-        node_type: NodeType::Field,
-        path: "data/orders.tbl".to_string(),
-        name: "customer".to_string(),
-        meta: Some(serde_json::json!({"name": "客户", "dbfield": "customer"})),
-        origin_file: None,
-    }));
-    expected.edges.push(format!(
-        "field:orders.customer -FieldAlias-> {FIELD_CUSTOMER}\tfield_path=orders.customer\tmeta=null"
     ));
     expected.nodes.sort();
     expected.edges.sort();

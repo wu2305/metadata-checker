@@ -5,9 +5,10 @@
 //! - 页面局部节点：`<kind>:<PAGE>|<local>`，`<PAGE>` 是归一化后的源文件相对路径，
 //!   `<local>` 是页面局部 id（如 `model1`、`model1.fieldName`、`sourceId`）。
 //!   **竖线即判据**：kind 前缀后带 `|` 的是页面局部节点，不带的是全局节点。
-//! - 物理表模型/字段保持全局：`model:<tableName>` / `field:<tableName>.<name>`
-//!   是 tbl 扫描的聚合产物，不归属单一页面；页面局部模型通过
-//!   DataflowInput/DataflowOutput/FieldAlias 边与物理表关联。
+//! - 表文件与列：`model:<表文件路径>` / `field:<表文件路径>|<数据库列名>`。路径以 `.tbl`
+//!   结尾，与页面路径不会混淆。数据库里的表是另一个对象：`model:db:<数据源>/<表名>`。
+//! - 没有绑定项目的旧图：`model:<文件名>` / `field:<文件名>.<显示名>`，不归属单一页面。
+//! - 页面局部模型通过 DataflowInput/DataflowOutput/FieldAlias 边与表关联。
 //! - 页面局部模型：页面 sources 里的 dataflow / dwtable / filter 作用域模型，
 //!   归属所在页面；同一局部名在两个页面是两个节点，互不塌陷。
 //! - `cond` / `comp` / `action` / `param` 的既有文法已带页面段，与本模块同一解析。
@@ -183,14 +184,10 @@ fn reject_absolute_path(path: &str) -> Result<(), IdentityError> {
 pub fn reject_reserved_separator(segment: &str, id: &str) -> Result<(), IdentityError> {
     // 第一个竖线是作用域分隔符；其后不允许再出现竖线，两侧段也都不得为空。
     let parts: Vec<&str> = segment.split('|').collect();
-    let invalid = match parts.as_slice() {
-        // 全局名：不得含分隔符
-        [local] => local.is_empty() || segment.contains('|'),
-        // 页面局部名：`<page>|<local>`，两段都非空
-        [page, local] => page.is_empty() || local.is_empty(),
-        _ => true,
-    };
-    if invalid {
+    if parts.iter().any(|part| part.is_empty()) {
+        return Err(IdentityError::EmptySegment { id: id.to_string() });
+    }
+    if parts.len() > 2 {
         return Err(IdentityError::ReservedSeparator {
             value: id.to_string(),
         });
@@ -214,6 +211,95 @@ pub fn global_node_id(kind: NodeIdKind, local: &str) -> Result<String, IdentityE
         });
     }
     Ok(format!("{}:{}", kind.as_str(), local))
+}
+
+/// 数据库里一张表的节点 id：`model:db:<数据源>/<库内 schema>.<表名>`，没有写明的部分略去。
+///
+/// 它与登记这张表的 `.tbl` 文件是两个对象，`db:` 使两者的 id 不会相同。
+pub fn database_table_id(
+    datasource: &str,
+    schema: &str,
+    table: &str,
+) -> Result<String, IdentityError> {
+    let mut local = "db:".to_string();
+    for (part, separator) in [(datasource, '/'), (schema, '.')] {
+        if !part.is_empty() {
+            local.push_str(part);
+            local.push(separator);
+        }
+    }
+    if table.is_empty() {
+        return Err(IdentityError::EmptySegment {
+            id: format!("model:{local}"),
+        });
+    }
+    local.push_str(table);
+    global_node_id(NodeIdKind::Model, &local)
+}
+
+/// 模型 id（`model:` 之后的部分）是不是表文件的路径。旧图的表是文件名，不带扩展名。
+fn is_table_file(local: &str) -> bool {
+    local.ends_with(".tbl") && !local.contains('|')
+}
+
+/// 表文件的列：`<表文件路径>|<列>`（`field:` 之后的部分）拆成两段。
+fn table_file_of(local: &str) -> Option<(&str, &str)> {
+    let (path, column) = local.split_once('|')?;
+    is_table_file(path).then_some((path, column))
+}
+
+/// 模型 `model_id` 的列 `column` 的节点 id：表文件的列用 `|` 隔开，其余用 `.`。
+pub fn field_node_id(model_id: &str, column: &str) -> String {
+    let local = model_id.strip_prefix("model:").unwrap_or(model_id);
+    let separator = if is_table_file(local) { '|' } else { '.' };
+    format!("field:{local}{separator}{column}")
+}
+
+/// 模型 `model_id` 中由 `definition`（`dimensions` 的一项）定义的列的节点 id。
+///
+/// 表文件和页面里的数据流以数据库列名标识列，旧图以显示名标识。
+pub fn defined_field_id(model_id: &str, definition: &serde_json::Value) -> Option<String> {
+    let text = |key: &str| {
+        let text = definition.get(key).and_then(serde_json::Value::as_str);
+        text.filter(|text| !text.is_empty())
+    };
+    let local = model_id.strip_prefix("model:").unwrap_or(model_id);
+    let by_file = is_table_file(local) || local.contains('|');
+    let column = match text("dbfield") {
+        Some(dbfield) if by_file => dbfield,
+        _ => text("name")?,
+    };
+    Some(field_node_id(model_id, column))
+}
+
+/// 列所属的模型 id 与列；[`field_node_id`] 的逆运算。
+pub fn split_field_id(field_id: &str) -> Option<(String, &str)> {
+    let local = field_id.strip_prefix("field:")?;
+    let (model, column) = match table_file_of(local) {
+        Some(parts) => parts,
+        // 页面路径里也有 `.`，要从局部名开始找
+        None => {
+            let start = local.find('|').map_or(0, |bar| bar + 1);
+            let dot = start + local[start..].find('.')?;
+            (&local[..dot], &local[dot + 1..])
+        }
+    };
+    Some((format!("model:{model}"), column))
+}
+
+/// 人写目标时用的短名，`local` 是 id 里 kind 之后的部分：表文件取文件名，页面局部名去掉页面段，字段再接 `.列`。
+pub fn short_name(local: &str) -> std::borrow::Cow<'_, str> {
+    let (path, column) = match table_file_of(local) {
+        Some((path, column)) => (path, Some(column)),
+        None if is_table_file(local) => (local, None),
+        None => return local.split_once('|').map_or(local, |(_, name)| name).into(),
+    };
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem = file.strip_suffix(".tbl").unwrap_or(file);
+    match column {
+        Some(column) => format!("{stem}.{column}").into(),
+        None => stem.into(),
+    }
 }
 
 /// 解析出的节点 id 三段。
@@ -282,6 +368,11 @@ pub fn id_shape_problem(id: &str) -> Option<&'static str> {
         }
         // 局部名（`|` 之后的部分；没有 `|` 时就是 kind 之后的全部）还要有各自的内部结构，
         // 否则 `field:orders.`（`.tbl` 里 name 为空的维度）会让所有无名维度塌成同一个节点
+        "field" if table_file_of(rest).is_some() => {
+            let path = table_file_of(rest).map_or(rest, |(path, _)| path);
+            normalized_path_problem(path)
+        }
+        "model" if is_table_file(rest) => normalized_path_problem(rest),
         "field" => {
             let local = rest.split_once('|').map_or(rest, |(_, local)| local);
             if has_inner_separator(local, b'.') {
@@ -426,8 +517,8 @@ pub enum TargetResolution {
 /// A1：旧 target 显式解析，覆盖 model 与 field 两类页面局部身份。
 ///
 /// `<kind>:<PAGE>|<local>` 精确查表（任意 kind 均可）；裸 `<kind>:<local>`
-/// 收集全部同局部名、同 node_type 的节点——scoped 节点取 `|` 后的局部名，
-/// 旧全局节点（物理表/物理字段或历史写入）取 `<kind>:` 后的整体。
+/// 收集全部短名相同、同 node_type 的节点（短名见 [`short_name`]）：表取文件名，
+/// scoped 节点取 `|` 后的局部名，旧全局节点取 `<kind>:` 后的整体。
 /// 跨 kind 同名互不干扰；cond/comp/action/param 的文法恒为 scoped，
 /// 裸名解析对它们未定义，返回 Missing。
 pub fn resolve_node_target(
@@ -456,6 +547,7 @@ pub fn resolve_node_target(
         _ => return Ok(TargetResolution::Missing),
     };
 
+    let mut exact = None;
     let mut candidates: Vec<crate::graph::Node> = Vec::new();
     for node in graph.iter_nodes()? {
         if node.node_type != node_type {
@@ -464,14 +556,17 @@ pub fn resolve_node_target(
         let Some(node_rest) = node.id.strip_prefix(&prefix) else {
             continue;
         };
-        let node_local = match node_rest.split_once('|') {
-            Some((_, local)) => local,
-            None => node_rest,
-        };
-        if node_local == rest {
+        if node.id == target {
+            exact = Some(node);
+        } else if short_name(node_rest) == rest {
             candidates.push(node);
         }
     }
+    // 完整的表文件路径只指一张表；旧的裸名即使与某个节点的 id 相同，也可能另有同名的局部节点
+    if is_table_file(rest) {
+        return Ok(exact.map_or(TargetResolution::Missing, TargetResolution::Unique));
+    }
+    candidates.extend(exact);
     candidates.sort_by(|a, b| a.id.cmp(&b.id));
     match candidates.pop() {
         None => Ok(TargetResolution::Missing),
@@ -486,6 +581,45 @@ pub fn resolve_node_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 目的：列的 id 能拆回所属模型和列，不受路径里的点影响；短名是人写目标时的写法。
+    #[test]
+    fn a_field_id_splits_back_into_its_model_and_column() {
+        let cases = [
+            (
+                "model:data/a.b/orders.tbl",
+                "field:data/a.b/orders.tbl|order.no",
+                "orders.order.no",
+            ),
+            (
+                "model:app/a.app/p.spg|model1",
+                "field:app/a.app/p.spg|model1.order.no",
+                "model1.order.no",
+            ),
+            ("model:orders", "field:orders.order.no", "orders.order.no"),
+        ];
+        for (model, field, name) in cases {
+            assert_eq!(field_node_id(model, "order.no"), field);
+            assert_eq!(split_field_id(field), Some((model.to_string(), "order.no")));
+            assert_eq!(short_name(&field["field:".len()..]), name);
+            assert_eq!(id_shape_problem(field), None);
+        }
+        assert_eq!(short_name("data/a.b/orders.tbl"), "orders");
+        assert_eq!(split_field_id("param:page|p"), None);
+        assert!(id_shape_problem("field:data/../orders.tbl|id").is_some());
+        assert!(id_shape_problem("model:/data/orders.tbl").is_some());
+    }
+
+    /// 目的：数据库表的 id 只含文件写明的部分；没有表名时报错。
+    #[test]
+    fn a_database_table_id_names_its_source() {
+        let id = |datasource, schema, table| database_table_id(datasource, schema, table);
+        assert_eq!(id("dw", "dbo", "t").unwrap(), "model:db:dw/dbo.t");
+        assert_eq!(id("dw", "", "t").unwrap(), "model:db:dw/t");
+        assert_eq!(id("", "", "t").unwrap(), "model:db:t");
+        assert!(id("dw", "dbo", "").is_err());
+        assert!(id("dw", "", "a|b").is_err());
+    }
 
     #[test]
     fn normalize_unifies_separators_and_dot_segments() {

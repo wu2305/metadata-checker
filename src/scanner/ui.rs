@@ -11,6 +11,7 @@ use crate::graph_write_guard::SchemaGuard;
 use crate::ui_sources::{
     ActionEffect, EmbeddedModel, LinkVia, MenuEntry, ModelTarget, Owner, PageKind, PassedParam,
     Purpose, Reference, SourceOrigin, Target, UiDocument, UiExpression, UiKind, UiLink, Visibility,
+    columns,
 };
 use anyhow::Result;
 use serde_json::{Map, Value, json};
@@ -173,7 +174,6 @@ impl Writer<'_, '_> {
             let page = self.id.clone();
             let mut meta = Map::from_iter([("source_id".to_string(), json!(source.id))]);
             if matches!(source.origin, SourceOrigin::Table(_)) {
-                // 表节点按文件名识别；同名表共用一个节点，靠路径区分引用的是哪一张
                 meta.insert("table_path".to_string(), json!(source.model.path));
             }
             let model = source.model.node_id();
@@ -201,15 +201,17 @@ impl Writer<'_, '_> {
             model.name.clone(),
             Some(meta),
         )?;
-        for field in &embedded.fields {
-            let Some(name) = field.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let field_id = model.field_node_id(name);
+        let definition = json!({ "dimensions": embedded.fields });
+        for (column, field) in columns(&definition, model.identity) {
+            let name = field
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty());
+            let field_id = model.field_node_id(&column);
             self.own(
                 field_id.clone(),
                 NodeType::Field,
-                name.to_string(),
+                name.unwrap_or(&column).to_string(),
                 Some(field.clone()),
             )?;
             self.edge(&model_id, &field_id, EdgeType::Contains, None, None)?;
@@ -407,7 +409,7 @@ impl Writer<'_, '_> {
     /// 被引用对象的节点 id；归属别的文件的对象先确保节点存在。
     fn write_target(&mut self, target: &Target) -> Result<String> {
         match target {
-            Target::Field { model, field } => {
+            Target::Field { model, field, .. } => {
                 let id = model.field_node_id(field);
                 if !self.owned.contains(&id) && !self.referenced.contains(&id) {
                     self.refer_model(model)?;
@@ -534,7 +536,7 @@ impl Writer<'_, '_> {
         target: &Target,
     ) -> Result<()> {
         let (model, field) = match target {
-            Target::Field { model, field } => (model, Some(field)),
+            Target::Field { model, field, .. } => (model, Some(field)),
             Target::Model(model) => (model, None),
             _ => return Ok(()),
         };

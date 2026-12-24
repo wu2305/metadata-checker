@@ -584,7 +584,7 @@ pub fn resolve_model_in_page(
         for node in nodes {
             if node.id.starts_with("model:") {
                 let node_bare = node.id.strip_prefix("model:").unwrap_or(&node.id);
-                if node_bare.eq_ignore_ascii_case(bare) {
+                if crate::graph_identity::short_name(node_bare).eq_ignore_ascii_case(bare) {
                     candidates.push((node, 60.0, "global model match".to_string()));
                 }
             }

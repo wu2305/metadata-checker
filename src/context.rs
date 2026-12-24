@@ -47,13 +47,10 @@ fn generate_next_queries(
         crate::graph::NodeType::Script => {}
         crate::graph::NodeType::Model | crate::graph::NodeType::Field => {
             if node_id.starts_with("field:") {
-                if let Some(model_part) = node_id
-                    .strip_prefix("field:")
-                    .and_then(|s| s.split('.').next())
-                {
+                if let Some((model_id, _)) = crate::graph_identity::split_field_id(node_id) {
                     queries.push(format_next_query(
                         "--query-model {} for model details",
-                        model_part,
+                        model_id.trim_start_matches("model:"),
                     ));
                 }
             } else if let Some(model_name) = node_id.strip_prefix("model:") {
@@ -564,14 +561,12 @@ pub fn build_context_output(
             .and_then(|m| m.get("source_input_field"))
             .and_then(|v| v.as_str())
         {
-            let model_name = node
-                .id
-                .strip_prefix("field:")
-                .and_then(|s| s.split('.').next())
-                .unwrap_or("");
+            let model_id = crate::graph_identity::split_field_id(&node.id)
+                .map(|(model_id, _)| model_id)
+                .unwrap_or_default();
             lineage.push(json!({
                 "target_field": node.id,
-                "source_fields": [format!("field:{}.{}", model_name, input_field)],
+                "source_fields": [crate::graph_identity::field_node_id(&model_id, input_field)],
                 "source_expr": null,
                 "transform": "inputField mapping",
                 "via_node": null,
