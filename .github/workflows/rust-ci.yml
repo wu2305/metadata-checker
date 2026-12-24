@@ -3,7 +3,7 @@
 # 与 CNB 的对应关系：
 #   - CNB 在 `**` push 与 pull_request 上跑，main push 再跑一遍 rust-ci；
 #     这里改为 pull_request + main push，分支 push 由 PR 事件覆盖，避免同一提交跑两遍。
-#   - 工具链固定为 1.95.0（与 .cnb/images/browser-wasm-ci.Dockerfile 的 RUST_TOOLCHAIN 一致），
+#   - 工具链固定为 1.100.0（与 .cnb/images/browser-wasm-ci.Dockerfile 的 RUST_TOOLCHAIN 一致），
 #     这样 rustfmt 输出与本地/CNB 一致，升级工具链时只改 RUST_TOOLCHAIN 一处。
 #   - 覆盖率沿用 cargo-llvm-cov 0.8.7 + `--test-threads=1`；CNB 的 `testing:coverage`
 #     平台徽章是 CNB 专有的，这里只上传 lcov.info 并把汇总写进 job summary。
@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 env:
-  RUST_TOOLCHAIN: 1.95.0
+  RUST_TOOLCHAIN: 1.100.0
   CARGO_LLVM_COV_VERSION: 0.8.7
   CARGO_TERM_COLOR: always
   # 仓库有上百个集成测试二进制，dev profile 默认带完整 debuginfo，本地实测 target 超过 29GB，

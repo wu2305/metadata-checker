@@ -106,7 +106,7 @@ Remote-SSH 直连时可以直接点 `vscode` 那一条。
 
 - 仓库在 `/workspace`，已经 checkout 到启动时指定的分支，`origin` 指向 CNB 仓库，
   凭据已配好，可以直接 `git fetch` / `git pull`。
-- 工具链来自 CI 镜像（`.cnb/images/browser-wasm-ci.Dockerfile`）：rust 1.95.0、
+- 工具链来自 CI 镜像（`.cnb/images/browser-wasm-ci.Dockerfile`）：rust 1.100.0、
   `cargo-llvm-cov`、`wasm-bindgen`、`bencher`、node。
 - `.cnb.yml` 里声明为 volume 的目录跨环境重启保留，因此依赖缓存是热的：
   `/usr/local/cargo/registry`、`/usr/local/cargo/git`、`./target/cnb/workspace`。
