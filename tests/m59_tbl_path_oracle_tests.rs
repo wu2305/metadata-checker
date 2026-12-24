@@ -62,9 +62,8 @@ fn rebuild_or_refresh(project: &Path, db: &Path, binding: &ProjectBinding) -> Ve
     }
 }
 
-/// 当前实现的显式复现入口；修复同名路径绑定后移除 ignore。
+/// 目的：数据流引用同名表时，刷新前后都绑定到声明的那个路径。
 #[test]
-#[ignore = "known M59 TBL path-resolution gap; opt in to diagnose"]
 fn dataflow_model_table_resolves_exact_declared_path_after_refresh() {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
