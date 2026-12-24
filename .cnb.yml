@@ -11,7 +11,7 @@
       - Cargo.toml
       - Cargo.lock
 
-# 编译产物的缓存卷写成 `rust<版本号去掉点>:<路径>`。换工具链后旧产物用不上，而常用的卷不会被清理，
+# 编译产物的缓存卷写成 `rust<版本号去掉点>:<路径>:copy-on-write`（写了组名就必须写类型）。换工具链后旧产物用不上，而常用的卷不会被清理，
 # 留在原卷里只会越积越大；换一个组名就从空卷开始，旧卷闲置后由系统清理。
 # 组名要与 .cnb/images/browser-wasm-ci.Dockerfile 的 RUST_TOOLCHAIN 一起改。
 
@@ -44,7 +44,7 @@
     volumes:
       - /usr/local/cargo/registry
       - /usr/local/cargo/git
-      - rust1100:./target/cnb/coverage
+      - rust1100:./target/cnb/coverage:copy-on-write
   env:
     CARGO_TARGET_DIR: target/cnb/coverage
     # 上百个测试程序带完整调试信息时 target 超过 29GB；覆盖率不依赖它，与 rust-ci.yml 一致。
@@ -110,7 +110,7 @@
     volumes:
       - /usr/local/cargo/registry
       - /usr/local/cargo/git
-      - rust1100:./target/cnb/browser-offscreen
+      - rust1100:./target/cnb/browser-offscreen:copy-on-write
   env:
     CARGO_TARGET_DIR: target/cnb/browser-offscreen
   stages:
@@ -174,7 +174,7 @@
     volumes:
       - /usr/local/cargo/registry
       - /usr/local/cargo/git
-      - rust1100:./target/criterion-ci
+      - rust1100:./target/criterion-ci:copy-on-write
   imports:
     - https://cnb.cool/wu2305/metadata-checker-keys/-/blob/main/bencher.yml
   stages:
@@ -202,7 +202,7 @@
     volumes:
       - /usr/local/cargo/registry
       - /usr/local/cargo/git
-      - rust1100:./target/criterion-ci
+      - rust1100:./target/criterion-ci:copy-on-write
   imports:
     - https://cnb.cool/wu2305/metadata-checker-keys/-/blob/main/bencher.yml
     - https://cnb.cool/wu2305/metadata-checker-keys/-/blob/main/real-fixture.yml
@@ -439,7 +439,7 @@
     volumes:
       - /usr/local/cargo/registry
       - /usr/local/cargo/git
-      - rust1100:./target/cnb/workspace
+      - rust1100:./target/cnb/workspace:copy-on-write
   services:
     # 默认 10 分钟检测不到 http/ssh 心跳就关环境；远程 SSH 里两次操作之间
     # 很容易超过 10 分钟，放宽到 1 小时避免会话被回收。
@@ -727,7 +727,7 @@
       - /usr/local/cargo/registry
       - /usr/local/cargo/git
       # 同 `.rust_ci`：只挂 coverage 目标目录，不挂整个 ./target。
-      - rust1100:./target/cnb/coverage
+      - rust1100:./target/cnb/coverage:copy-on-write
   env:
     CARGO_TARGET_DIR: target/cnb/coverage
     # 上百个测试程序带完整调试信息时 target 超过 29GB；覆盖率不依赖它，与 rust-ci.yml 一致。
@@ -856,7 +856,7 @@
     volumes:
       - /usr/local/cargo/registry
       - /usr/local/cargo/git
-      - rust1100:./target/cnb/m58-ai-eval-build
+      - rust1100:./target/cnb/m58-ai-eval-build:copy-on-write
       - ./target/m58-ai-eval
   env:
     CARGO_TARGET_DIR: target/cnb/m58-ai-eval-build
@@ -931,7 +931,7 @@
     volumes:
       - /usr/local/cargo/registry
       - /usr/local/cargo/git
-      - rust1100:./target/cnb/kimi-harness-build
+      - rust1100:./target/cnb/kimi-harness-build:copy-on-write
       - ./target/kimi-harness-smoke
   env:
     CARGO_TARGET_DIR: target/cnb/kimi-harness-build
