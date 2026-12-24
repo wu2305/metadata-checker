@@ -6,7 +6,7 @@ use crate::graph_store::GraphWriteStore;
 use crate::graph_write_guard::SchemaGuard;
 #[cfg(feature = "cli-local")]
 use crate::ui_sources::UiProject;
-use crate::ui_sources::{FlowInput, ModelTarget, TableIdentity, columns, flow_inputs};
+use crate::ui_sources::{FlowInput, ModelTarget, TableIdentity, columns, flow, flow_inputs};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 
@@ -83,6 +83,13 @@ pub(super) fn process_table_file(
         && let Some(obj) = model_meta.as_object_mut()
     {
         obj.insert("dimensions".to_string(), dims.clone());
+    }
+    let settings = match identity {
+        PageIdentityMode::InProject(_) => table_settings(&value),
+        PageIdentityMode::LegacyGlobal => serde_json::Map::new(),
+    };
+    if !settings.is_empty() {
+        model_meta["settings"] = serde_json::json!(settings);
     }
     add_identified_node(
         graph,
@@ -348,6 +355,9 @@ pub(super) fn process_table_file(
                 if unlanded {
                     obj.insert("landed".to_string(), serde_json::json!(false));
                 }
+                if !settings.is_empty() {
+                    obj.insert("settings".to_string(), serde_json::json!(settings));
+                }
                 obj.insert(
                     "internalDeps".to_string(),
                     serde_json::to_value(&internal_deps).unwrap_or(serde_json::Value::Null),
@@ -427,6 +437,12 @@ pub(super) fn process_table_file(
         )?;
     }
 
+    if let PageIdentityMode::InProject(project) = identity {
+        let original = parse_table_metadata(rel_path, content)?;
+        let logic = flow::parse(project, &own.path, &own, &original, "")?;
+        node_ids.extend(super::flow::write_flow_logic(graph, &own, &logic)?);
+    }
+
     // FileState.node_ids 落库口径要求跨后端字节一致：HashSet 枚举序依赖
     // 随机种子、逐次运行都不同，统一排序后返回。
     let mut node_ids: Vec<String> = node_ids.into_iter().collect();
@@ -474,6 +490,55 @@ fn input_tables<'v>(
         .collect()
 }
 
+/// 表怎样装载、按什么更新、有哪些检查规则：文件里的写法原样保留，没有设置的略去。
+fn table_settings(value: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    const PROPERTIES: [&str; 20] = [
+        "checkErrorStateField",
+        "dataReadonly",
+        "extractDataEnabled",
+        "extractMethod",
+        "extractTargetMode",
+        "includeFields",
+        "incrementSortField",
+        "lastUpdateTime",
+        "lastUpdateUser",
+        "md5Field",
+        "mergeData",
+        "mergeIgnoreFields",
+        "periodFieldEnd",
+        "periodFieldStart",
+        "periodType",
+        "primaryKeys",
+        "rollbackEnabled",
+        "scriptName",
+        "slowChangeMethod",
+        "sorts",
+    ];
+    let property = |key: &'static str| Some((key, value.pointer("/properties")?.get(key)?));
+    let is_set = |value: &serde_json::Value| match value {
+        serde_json::Value::Null | serde_json::Value::Bool(false) => false,
+        serde_json::Value::String(text) => !text.is_empty(),
+        serde_json::Value::Array(entries) => !entries.is_empty(),
+        _ => true,
+    };
+    let mut settings: serde_json::Map<_, _> = PROPERTIES
+        .into_iter()
+        .filter_map(property)
+        .filter(|(_, value)| is_set(value))
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect();
+    for key in ["auditRules", "hierarchies"] {
+        let entries = value.get(key).and_then(|entries| entries.as_array());
+        // 删除的规则仍留在文件里
+        let kept = |entry: &&serde_json::Value| entry.get("deleted") != Some(&true.into());
+        let entries: Vec<_> = entries.into_iter().flatten().filter(kept).collect();
+        if !entries.is_empty() {
+            settings.insert(key.to_string(), serde_json::json!(entries));
+        }
+    }
+    settings
+}
+
 /// 指不到表文件的输入，以及查过的表文件（含不存在的）。
 #[cfg(feature = "cli-local")]
 pub(super) fn report_inputs(
@@ -497,6 +562,16 @@ pub(super) fn report_inputs(
             diags.record_unresolved_reference(location, problem);
         }
     }
+    let logic = flow::parse(project, &own.path, &own, &value, "")?;
+    for unresolved in logic.unresolved {
+        let location = crate::output::Location {
+            source_file: Some(rel_path.to_string()),
+            node_id: Some(own.node_id()),
+            json_path: Some(unresolved.json_path),
+        };
+        diags.record_unresolved_reference(location, unresolved.detail);
+    }
+    diags.referenced_files.extend(logic.consulted);
     Ok(())
 }
 

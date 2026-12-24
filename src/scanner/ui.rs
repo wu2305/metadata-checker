@@ -227,6 +227,8 @@ impl Writer<'_, '_> {
                 None,
             )?;
         }
+        let written = super::flow::write_flow_logic(self.graph, model, &embedded.logic)?;
+        self.owned.extend(written);
         Ok(())
     }
 

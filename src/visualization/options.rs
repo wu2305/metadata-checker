@@ -46,6 +46,8 @@ pub enum NodeKind {
     Diagnostic,
     /// 脚本文件（后端 `.action.ts` / 前端 `custom.ts`）
     Script,
+    /// 数据流的加工步骤
+    Step,
 }
 
 impl std::fmt::Display for NodeKind {
@@ -59,6 +61,7 @@ impl std::fmt::Display for NodeKind {
             NodeKind::Condition => write!(f, "Condition"),
             NodeKind::Diagnostic => write!(f, "Diagnostic"),
             NodeKind::Script => write!(f, "Script"),
+            NodeKind::Step => write!(f, "Step"),
         }
     }
 }

@@ -77,6 +77,7 @@ pub(super) fn classify_importance(
         }
         NodeType::Condition => "condition".to_string(),
         NodeType::Script => "script".to_string(),
+        NodeType::Step => "dataflow_step".to_string(),
         NodeType::Ui => "entrypoint".to_string(),
     }
 }

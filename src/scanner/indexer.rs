@@ -12,6 +12,7 @@ use super::{
     process_tbl_file_from_string, process_ui_document,
 };
 use crate::graph::{EdgeType, FileState, GraphDB, Node, NodeType};
+use crate::graph_identity::NodeIdKind;
 use crate::graph_store::{
     GraphReadStore, GraphStoreError, GraphStoreResult, GraphWriteStore, IndexCommit, IndexReport,
     IndexStateStore,
@@ -62,7 +63,9 @@ pub struct IndexPlan {
 ///   动作记录顺序与名称；数据库列名连到列定义；提交动作只写提交范围里的输入。
 /// - 11：表按文件路径、列按数据库列名标识，每列一个节点；数据库里的表是单独的节点；
 ///   指不到表文件的路径和表里没有的列改记诊断。只影响绑定项目的图。
-const SCANNER_SEMANTICS_VERSION: u32 = 11;
+/// - 12：数据流的每个步骤、过滤、关联、公式都有节点，输出列连到来源列或公式，列连到维表；
+///   表自己的公式、过滤、默认值与装载设置入图。只影响绑定项目的图。
+const SCANNER_SEMANTICS_VERSION: u32 = 12;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
@@ -176,6 +179,15 @@ fn ledger_from_parsed_content(
     let table = is_tbl
         .then(|| ModelTarget::table(logical_path, project.identity()))
         .transpose()?;
+    // 表的加工步骤、条件和参数
+    let logic_prefixes: Vec<String> = table
+        .iter()
+        .filter(|table| table.identity == TableIdentity::File)
+        .flat_map(|table| {
+            [NodeIdKind::Step, NodeIdKind::Cond, NodeIdKind::Param]
+                .map(|kind| table.owned_node_id(kind, ""))
+        })
+        .collect();
     let table = table.map(|table| (table.node_id(), table.field_node_id("")));
 
     // 3. 判定 Definition vs Reference
@@ -192,12 +204,16 @@ fn ledger_from_parsed_content(
                 | NodeType::Component
                 | NodeType::Condition
                 | NodeType::Action => node.path == logical_path,
-                NodeType::Model | NodeType::Field => is_page_local(&node.id),
+                NodeType::Model | NodeType::Field | NodeType::Step => is_page_local(&node.id),
                 // 页面从不定义脚本：脚本节点只由脚本文件自己的处理产出
                 NodeType::Script => false,
             }
         } else if let Some((model_id, field_prefix)) = &table {
-            node.id == *model_id || node.id.starts_with(field_prefix)
+            node.id == *model_id
+                || node.id.starts_with(field_prefix)
+                || logic_prefixes
+                    .iter()
+                    .any(|prefix| node.id.starts_with(prefix))
         } else {
             node.path == logical_path
         };

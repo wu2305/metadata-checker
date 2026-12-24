@@ -405,6 +405,7 @@ impl Default for BoundedCausalPathFinder {
                 EdgeType::FieldAlias,
                 EdgeType::FieldWrite,
                 EdgeType::Triggers,
+                EdgeType::DerivesFrom,
             ],
         }
     }

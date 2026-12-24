@@ -6,11 +6,12 @@
 mod grid;
 
 use super::expression;
+use super::flow;
 use super::project::items;
 use super::{
     ActionEffect, EmbeddedModel, LinkVia, ModelFields, ModelTarget, Owner, PageKind, PassedParam,
-    Purpose, Reference, SourceOrigin, Target, UiAction, UiComponent, UiDocument, UiExpression,
-    UiKind, UiLink, UiParam, UiProject, UiSource, text,
+    Purpose, Reference, SourceOrigin, TableIdentity, Target, UiAction, UiComponent, UiDocument,
+    UiExpression, UiKind, UiLink, UiParam, UiProject, UiSource, text,
 };
 use crate::graph_identity::{NodeIdKind, page_local_node_id};
 use crate::scanner::ReferenceUnresolved;
@@ -296,7 +297,7 @@ impl Parser<'_, '_> {
         if let Some(content) = source.get("content").filter(|content| content.is_object()) {
             let target = ModelTarget::embedded(&self.document.path, id, self.project.identity())?;
             let fields = Arc::new(ModelFields::new(target, content.clone()));
-            let embedded = self.read_embedded(content, json_path);
+            let embedded = self.read_embedded(&fields.target, content, json_path)?;
             self.document.sources.push(UiSource {
                 id: id.to_string(),
                 model: fields.target.clone(),
@@ -320,7 +321,12 @@ impl Parser<'_, '_> {
         Ok(fields)
     }
 
-    fn read_embedded(&mut self, content: &Value, json_path: &str) -> EmbeddedModel {
+    fn read_embedded(
+        &mut self,
+        own: &ModelTarget,
+        content: &Value,
+        json_path: &str,
+    ) -> Result<EmbeddedModel> {
         let definition = crate::tbl_single::with_all_fields(content.clone());
         let mut inputs = Vec::new();
         for input in super::flow_inputs(content) {
@@ -329,10 +335,19 @@ impl Parser<'_, '_> {
                 inputs.push((input.reference.to_string(), table.target.clone()));
             }
         }
-        EmbeddedModel {
+        let content_path = format!("{json_path}.content");
+        let path = &self.document.path;
+        // 没有绑定项目的旧图不收数据逻辑
+        let mut logic = match own.identity {
+            TableIdentity::File => flow::parse(self.project, path, own, content, &content_path)?,
+            TableIdentity::Name => flow::FlowLogic::default(),
+        };
+        self.document.unresolved.append(&mut logic.unresolved);
+        Ok(EmbeddedModel {
             fields: items(&definition, "dimensions").cloned().collect(),
             inputs,
-        }
+            logic,
+        })
     }
 
     /// 解析并读取一张物理表；解析不到或读不出来都报告，不中断整个页面。
@@ -1311,8 +1326,19 @@ fn is_structured_filter(value: &Value) -> bool {
     value.get("leftExp").is_some() || value.get("clauses").is_some()
 }
 
+/// 条件右边的值在表达式里的写法；以 `=` 开头的文字是表达式。
+pub(super) fn literal(value: &Value) -> String {
+    match value {
+        Value::String(text) => match text.strip_prefix('=') {
+            Some(expression) => expression.to_string(),
+            None => format!("'{}'", text.replace('\'', "''")),
+        },
+        other => other.to_string(),
+    }
+}
+
 /// 把一项过滤写成一条表达式；停用或为空时没有内容。`exp` 优先于结构化写法。
-fn filter_text(filter: &Value) -> Option<String> {
+pub(super) fn filter_text(filter: &Value) -> Option<String> {
     if !is_enabled(filter) {
         return None;
     }
@@ -1321,13 +1347,23 @@ fn filter_text(filter: &Value) -> Option<String> {
     }
     if let Some(left) = text(filter, "leftExp") {
         let operator = text(filter, "operator").unwrap_or("=");
+        let operator = operator.trim();
+        // `is null`、`is not null` 没有右边的值
+        if operator.to_ascii_lowercase().starts_with("is ") {
+            return Some(format!("{left} {operator}"));
+        }
         let right = match (text(filter, "rightExp"), filter.get("rightValue")) {
             (Some(right), _) => right.to_string(),
-            (None, Some(Value::String(right))) => match right.strip_prefix('=') {
-                Some(right) => right.to_string(),
-                None => format!("'{}'", right.replace('\'', "''")),
-            },
-            (None, Some(right)) if !right.is_null() => right.to_string(),
+            (None, Some(Value::Array(values))) => {
+                let operator = match operator {
+                    "=" | "==" => "in",
+                    "!=" | "!==" | "<>" => "not in",
+                    other => other,
+                };
+                let values: Vec<String> = values.iter().map(literal).collect();
+                return Some(format!("{left} {operator} ({})", values.join(", ")));
+            }
+            (None, Some(right)) if !right.is_null() => literal(right),
             _ => "NULL".to_string(),
         };
         return Some(format!("{left} {operator} {right}"));

@@ -22,6 +22,8 @@ pub struct ModelFields {
     columns: HashMap<String, String>,
     /// 显示名到列的标识。
     display_names: HashMap<String, String>,
+    /// 定义里声明的参数名。
+    params: Vec<String>,
     /// 列标识到显示名；没有显示名的列不在其中。
     names: HashMap<String, String>,
     /// 小写 `dbfield` 到维表引用，写法相对模型所在的文件。
@@ -50,7 +52,11 @@ impl ModelFields {
                 dimension_tables.insert(column.to_lowercase(), reference.to_string());
             }
         }
+        let params = items(&fields, "parameters")
+            .filter_map(|param| Some(param.get("name")?.as_str()?.to_string()))
+            .collect();
         Self {
+            params,
             target: Arc::new(target),
             columns,
             display_names,
@@ -68,6 +74,21 @@ impl ModelFields {
     pub fn column_or_display_name(&self, written: &str) -> Option<&str> {
         self.column(written)
             .or_else(|| self.display_names.get(written).map(String::as_str))
+    }
+
+    pub fn declares_param(&self, name: &str) -> bool {
+        self.params.iter().any(|param| param == name)
+    }
+
+    /// 按显示名找列，找不到再按物理列名：表自己的公式和数据流里写的是显示名。
+    /// 都不区分大小写，只有大小写不同的列以写法完全一致的为准。
+    pub fn column_named(&self, name: &str) -> Option<&str> {
+        let exact = self.display_names.get(name).map(String::as_str);
+        exact.or_else(|| self.column(name)).or_else(|| {
+            let mut names = self.names.iter();
+            let found = names.find(|(_, known)| known.to_lowercase() == name.to_lowercase())?;
+            Some(found.0.as_str())
+        })
     }
 
     /// 列标识对应的显示名；没有登记显示名时就是标识本身。

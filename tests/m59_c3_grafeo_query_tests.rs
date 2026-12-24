@@ -200,11 +200,14 @@ fn verb_outputs(graph: &dyn GraphReadStore, project: &Path) -> Vec<(String, serd
     let mut models = Vec::new();
     for node in &nodes {
         // explain / context 覆盖全部节点——每类边的投影都从邻接视图走一遍。
-        out.push((
-            format!("explain|{}", node.id),
-            metadata_checker::explain::build_explain_output(graph, &node.id)
-                .expect("explain output"),
-        ));
+        // 加工步骤只供 `--gql` 查询，`--explain` 不解读
+        if node.node_type != NodeType::Step {
+            out.push((
+                format!("explain|{}", node.id),
+                metadata_checker::explain::build_explain_output(graph, &node.id)
+                    .expect("explain output"),
+            ));
+        }
         out.push((
             format!("context|{}", node.id),
             metadata_checker::context::build_context_output(graph, &node.id, 2, "normal")

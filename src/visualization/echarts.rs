@@ -130,6 +130,7 @@ impl EChartsRenderer {
                     NodeKind::Condition => 16,
                     NodeKind::Diagnostic => 12,
                     NodeKind::Script => 16,
+                    NodeKind::Step => 16,
                 };
 
                 let symbol_size = match node.depth {
@@ -282,6 +283,7 @@ impl EChartsRenderer {
             NodeKind::Condition => serde_json::json!({ "color": "#3ba272" }),
             NodeKind::Diagnostic => serde_json::json!({ "color": "#fc8452" }),
             NodeKind::Script => serde_json::json!({ "color": "#9a60b4" }),
+            NodeKind::Step => serde_json::json!({ "color": "#ea7ccc" }),
         }
     }
 

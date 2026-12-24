@@ -47,6 +47,8 @@ pub enum NodeIdKind {
     Action,
     Param,
     Page,
+    /// 数据流里的一个加工步骤。
+    Step,
 }
 
 impl NodeIdKind {
@@ -59,6 +61,7 @@ impl NodeIdKind {
             NodeIdKind::Action => "action",
             NodeIdKind::Param => "param",
             NodeIdKind::Page => "page",
+            NodeIdKind::Step => "step",
         }
     }
 
@@ -71,6 +74,7 @@ impl NodeIdKind {
             "action" => Some(NodeIdKind::Action),
             "param" => Some(NodeIdKind::Param),
             "page" => Some(NodeIdKind::Page),
+            "step" => Some(NodeIdKind::Step),
             _ => None,
         }
     }
@@ -359,6 +363,9 @@ pub fn id_shape_problem(id: &str) -> Option<&'static str> {
         "page" | "ui" | "user" | "system" | "script" if pipes != 0 => {
             Some("该类型的 id 不应含 `|`")
         }
+        "step" if pipes != 1 => {
+            Some("应为 `<表文件路径>|<步骤 id>` 或 `<页面>|<数据源 id>.<步骤 id>`")
+        }
         "comp" if pipes != 1 => Some("应为 `<页面>|<组件 id>` 两段"),
         "action" if pipes != 2 => Some("应为 `<页面>|<组件 id>|<动作 id>` 三段"),
         "cond" if pipes != 1 => Some("应为 `<页面>|<条件局部名>` 两段"),
@@ -395,7 +402,7 @@ pub fn id_shape_problem(id: &str) -> Option<&'static str> {
         // `custom.ts`），编译副本 `<名>.action` 不是节点；否则按路径做的链接匹配不上
         "script" => script_path_problem(rest),
         "ui" => ui_path_problem(rest),
-        "page" | "user" | "system" | "comp" | "action" | "model" | "param" => None,
+        "page" | "user" | "system" | "comp" | "action" | "model" | "param" | "step" => None,
         _ => Some("未知的 kind 前缀"),
     }
 }

@@ -340,6 +340,11 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
                 Str,
                 "Page name, on a dataflow embedded in a page.",
             ),
+            opt(
+                "settings",
+                Object,
+                "Table file: how the table is loaded, updated and checked, with the file's own names: primaryKeys, extractDataEnabled, extractMethod (Merge, ...), mergeData, mergeIgnoreFields, incrementSortField, periodType, slowChangeMethod, lastUpdateTime and lastUpdateUser (columns filled on every change), sorts, hierarchies, auditRules, ...",
+            ),
             opt("aliasMap", Object, "Dataflow: alias to table mapping."),
             opt(
                 "internalDeps",
@@ -378,6 +383,8 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             "field:<path of the .tbl file>|* and field:<page path>|<source id>.* (stand for all columns; target of loadData-style writes)",
             "field:<model>.<display name> (only in a redb graph scanned without a project binding; see the Model notes)",
             "param:<page path>|<param name>",
+            "param:<path of the .tbl file>|<param name> (a parameter a table or dataflow declares)",
+            "param:<page path>|<source id>.<param name> (a parameter of a dataflow defined in a page)",
             "param:<page name>/<param name> (legacy link parameter; not emitted by the current scanner)",
             "user:<namespace>.<name> (the part after $; the namespace is usually user, but =$project.name gives user:project.name)",
             "system:<name>",
@@ -411,6 +418,12 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
                 Bool,
                 "On a page parameter: true when the page declares it. False means another page passes a parameter that a dashboard or report does not have; absent when it is not known.",
             ),
+            opt(
+                "defaultValue",
+                Any,
+                "On a parameter of a table or dataflow: the value used when none is passed; may hold ${...}.",
+            ),
+            opt("desc", Any, "Description, as written in the file."),
             opt("length", Number, "Declared length; null on some dimensions copied from a page-embedded dataflow.").nullable(),
             opt("description", Str, "Field description."),
             opt("inputField", Str, "Dataflow: upstream input field."),
@@ -553,30 +566,44 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             "cond:<dashboard or report path>|<component id>#<property path>#<n> (any other expression on a component, for example kpi1#measure#0, or main#C5.filters#1 on a cell)",
             "cond:<dashboard or report path>|<component id>#<action id>.<property path>#<n> (expression inside an action)",
             "cond:<dashboard or report path>|<source id>#customFields.<column>#0 (custom field defined on a source)",
+            "cond:<path of the .tbl file>|<step id>#<filter, join, update.set, update.where or column.<dbfield>>#<n> (expression in a dataflow step; n counts from 0)",
+            "cond:<path of the .tbl file>|$table#<column.<dbfield>, default.<dbfield> or dataFilter>#0 (expression of the table itself)",
+            "cond:<page path>|<source id>.<step id>#... (the same in a dataflow defined in a page, dashboard or report)",
+            "cond:<page path>|<source id>#<customFields.<column> or params.<param>>#0 (custom field, or value passed to a parameter, of a page source)",
             "cond:<dashboard or report path>|$page#<property path>#<n> (expression that belongs to no component)",
         ],
-        path_meaning: "The page path the condition lives in.",
+        path_meaning: "The page or table file the condition lives in.",
         meta_keys: &[
             req(
                 "condition_type",
                 Str,
-                "What kind of expression this is: FieldExp, VisibleCondition, SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro.",
+                "What kind of expression this is: FieldExp, VisibleCondition, SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro. In tables and dataflows: StepFilter, JoinCondition, ComputedColumn, AggregateColumn, SplitColumn, PivotColumn, UnpivotColumn (the columns or fixed values it takes, one per new row), UpdateAssignment, UpdateCondition, TableColumnExp, TableFilter and ColumnDefault. On page sources: CustomFieldExp and SourceParam.",
             ),
             req(
                 "effect_type",
                 Str,
-                "What the expression controls (for example Compute, Show, Filter, Sort, Style, Display).",
+                "What the expression controls (for example Compute, Show, Filter, Join, Write, Default, Sort, Style, Display).",
             ),
             req("subject_type", Str, "Type of the owner."),
             req("raw_expr", Str, "The expression as written."),
             req(
                 "normalized_expr",
                 Str,
-                "The expression after symbol normalisation. On dashboards and reports: source ids replaced by table names and column names by field names.",
+                "The expression after symbol normalisation. On dashboards and reports: source ids replaced by table names and column names by field names. In tables and dataflows: names replaced by [table].[column] when they stand for one table column.",
             ),
-            req("json_path", Str, "Location inside the page JSON."),
+            req("json_path", Str, "Location inside the page or table JSON."),
             req("owner_type", Str, "Type of the owner."),
-            req("owner_id", Str, "Id of the owner within the page."),
+            req("owner_id", Str, "Id of the owner within the page or table."),
+            opt("step", Str, "Dataflow: alias of the step the expression is in."),
+            opt(
+                "column",
+                Str,
+                "Tables and dataflows: display name of the column the expression computes or fills.",
+            ),
+            opt("join_type", Str, "JoinCondition: LeftJoin, InnerJoin, AntiJoin (rows of the left input without a match), SemiJoin, FullJoin."),
+            opt("left", Str, "JoinCondition: alias of the left input."),
+            opt("right", Str, "JoinCondition: alias of the right input."),
+            opt("split", Object, "SplitColumn: how the source column is cut into parts."),
             req(
                 "referenced_symbols",
                 Array,
@@ -657,6 +684,58 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
         meta_open: false,
         notes: "Written only for a graph bound to a project (--project-ref). The scan lists scripts and who calls them, but does not read what a script does; a script with no further edges is not known to be free of side effects.",
     },
+    NodeTypeSchema {
+        node_type: NodeType::Step,
+        summary: "One step of a dataflow: it reads a table, or joins, filters, computes, groups, stacks or updates what its inputs deliver.",
+        id_prefixes: &["step"],
+        id_formats: &[
+            "step:<path of the .tbl file>|<step id>",
+            "step:<page path>|<source id>.<step id> (a dataflow defined in a page, dashboard or report)",
+        ],
+        path_meaning: "The file that defines the dataflow.",
+        meta_keys: &[
+            req(
+                "step_type",
+                Str,
+                "ModelTable (reads a table file), DbTable (reads a database table), Sql, FileInput, Script, Select (computes and cleans columns), Join, Union, Agg (groups), Distinct (keeps one row per key), RowToCol (turns kinds of rows into columns), ColToRow (turns columns into rows), Update, Output (the result).",
+            ),
+            req(
+                "order",
+                Number,
+                "Position in the dataflow, from 1; every input comes before the step that uses it.",
+            ),
+            opt("comment", Str, "Comment the author wrote on the step."),
+            opt(
+                "joins",
+                Array,
+                "Join: array of {type, left, right}, in order; left and right are step names. The conditions are the JoinCondition nodes.",
+            ),
+            opt("union_type", Any, "Union: how the branches are combined, as written."),
+            opt("group_by", Array, "Agg and RowToCol: names of the grouping columns."),
+            opt("distinct_by", Array, "Distinct: columns that must differ between rows."),
+            opt(
+                "keep_first_by",
+                Array,
+                "Distinct: sort order (column and asc or desc) that decides which of the duplicate rows stays: the first one.",
+            ),
+            opt("sql", Str, "Sql: the statement."),
+            opt("datasource", Str, "Sql: data source the statement runs on."),
+            opt("file_name", Str, "FileInput: name of the file."),
+            opt("script_name", Str, "Script: name of the script; see LinksScript on the model."),
+            opt(
+                "changes",
+                Array,
+                "Changes to columns that are not formulas, in the file's own form: Refactor (rename, type), Trim, DeleteSpechars, SubString, RemoveField, ...",
+            ),
+            opt(
+                "unused",
+                Bool,
+                "Only present, and true, on a step the Output does not use; it has no effect on the result.",
+            ),
+        ],
+        meta_open: false,
+        notes: "The node's name is the step's alias, which expressions use as [alias].[column]. To read a dataflow: MATCH (m)-[:Contains]->(s) for the steps, sort by order in meta, and follow (c)-[:DependsOn]->(s) back to the filters, joins and formulas (Condition nodes) of a step. The filter of a step applies to its output. For one column, start from DerivesFrom instead. The columns inside a dataflow are not nodes, only its output columns are. Written only for a graph bound to a project (--project-ref).",
+    },
 ];
 
 // ---------------------------------------------------------------- 边
@@ -675,6 +754,8 @@ const TBL: &str = "scanner/tbl.rs::process_tbl_file_from_string";
 const SCRIPT: &str = "scanner/script.rs::process_script_links";
 /// 看板、报表、门户写图的总入口。
 const UI: &str = "scanner/ui.rs::process_ui_document";
+/// 表与数据流的数据逻辑写图的总入口。
+const FLOW: &str = "scanner/flow.rs::write_flow_logic";
 
 /// 由组件产生的边共有的来源键。
 const ACTOR_KEYS_COMPONENT: &[MetaKeySchema] = &[
@@ -725,18 +806,23 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
     },
     EdgeTypeSchema {
         edge_type: EdgeType::Contains,
-        summary: "Structural containment: page contains component, component contains component, model contains field.",
+        summary: "Structural containment: page contains component, component contains component, model contains field, dataflow contains step.",
         emitted: true,
         endpoints: &[
             pair(NodeType::Page, NodeType::Component),
             pair(NodeType::Ui, NodeType::Component),
             pair(NodeType::Component, NodeType::Component),
             pair(NodeType::Model, NodeType::Field),
+            pair(NodeType::Model, NodeType::Step),
         ],
         field_path: FieldPathUse::Never,
         field_path_meaning: "Not set.",
         meta_keys: NO_META,
         producers: &[
+            producer(
+                FLOW,
+                "A table file, or a dataflow defined in a page, dashboard or report: model -> each parameter it declares, and each step of its dataflow.",
+            ),
             producer(
                 SPG,
                 "Second pass over the page's components: page -> every component, and parent component -> nested component (one Component parent each).",
@@ -1023,11 +1109,12 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
     },
     EdgeTypeSchema {
         edge_type: EdgeType::PassesParam,
-        summary: "A link action passes a value into a parameter of the target page.",
+        summary: "A value is passed into a parameter: by a link action to the target page, or by a page source to the table or dataflow it reads.",
         emitted: true,
         endpoints: &[
             pair(NodeType::Action, NodeType::Field),
             pair(NodeType::Component, NodeType::Field),
+            pair(NodeType::Condition, NodeType::Field),
         ],
         field_path: FieldPathUse::Always,
         field_path_meaning: "The value expression being passed (for example =model1.fieldA), not a model.field path.",
@@ -1053,8 +1140,12 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 UI,
                 "The same for a link action on a dashboard or report, and for the query string of an iframe that embeds a scanned page.",
             ),
+            producer(
+                "scanner/spg/source_logic.rs::write_source_logic",
+                "A page source that sets a parameter of its table or dataflow: Condition (condition_type SourceParam, the value) -> param:<table path>|<param> or param:<page path>|<source id>.<param>. The Condition's DependsOn edges name the components and page parameters the value comes from.",
+            ),
         ],
-        absent_when: "Only link actions that carry parameters and whose target resolves produce it.",
+        absent_when: "Only link actions that carry parameters and whose target resolves produce it. A parameter the table does not declare is a SCANNER_UNRESOLVED_REFERENCE occurrence. On dashboards and reports the parameters of a source are not read.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::ActionSetsParam,
@@ -1236,10 +1327,11 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             pair(NodeType::Condition, NodeType::Condition),
             pair(NodeType::Condition, NodeType::Field),
             pair(NodeType::Condition, NodeType::Model),
+            pair(NodeType::Condition, NodeType::Step),
             pair(NodeType::Condition, NodeType::Ui),
         ],
         field_path: FieldPathUse::Always,
-        field_path_meaning: "For operation = DependsOn: the referenced symbol (for example comp:input2.value, param:param1, $user.id; model:model1.INCOME on a dashboard expression, as written there). For operation = Conditions: the json_path of the condition.",
+        field_path_meaning: "For operation = DependsOn: the referenced symbol (for example comp:input2.value, param:param1, $user.id; model:model1.INCOME on a dashboard expression, as written there). On an expression of a table or dataflow the symbol is the name as written there ([alias].[column], joined with dots). For operation = Conditions: the json_path of the condition.",
         meta_keys: &[
             opt("actor_kind", Str, "component | condition."),
             opt("actor_id", Str, "Component id or condition id."),
@@ -1294,6 +1386,10 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 "Every Condition node: Condition -> its owner (component, action or model source), operation Conditions.",
             ),
             producer(
+                FLOW,
+                "Every filter, join and formula of a table or dataflow: Condition -> the step or table it belongs to (operation Conditions), and -> what each name in it stands for (operation DependsOn). A name is followed back through the steps: to the table column it was read from, or to the Condition that computed it on the way, or to a step whose content is not visible column by column (Sql, Script, FileInput, DbTable).",
+            ),
+            producer(
                 SPG,
                 "Every symbol a Condition references (component, param, model, user, system): Condition -> that symbol, operation DependsOn.",
             ),
@@ -1338,7 +1434,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 "A dataflow defined inside a dashboard or report: each node's moduleTablePath whose table file was scanned.",
             ),
         ],
-        absent_when: "A path that leads to no scanned .tbl file produces no edge; the scan records it as SCANNER_UNRESOLVED_REFERENCE. Model-level only: field-level lineage is not stored (see FieldAlias and the --explain verb).",
+        absent_when: "A path that leads to no scanned .tbl file produces no edge; the scan records it as SCANNER_UNRESOLVED_REFERENCE. Model-level only; for columns see DerivesFrom, for the steps in between see DataflowInternal.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::DataflowOutput,
@@ -1444,14 +1540,59 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
     },
     EdgeTypeSchema {
         edge_type: EdgeType::DataflowInternal,
-        summary: "Declared in the enum, never written by the scanner. Dataflow internals live in the Model node's meta (nodeFields, internalDeps, ...).",
-        emitted: false,
-        endpoints: &[],
-        field_path: FieldPathUse::Never,
-        field_path_meaning: "Not applicable.",
+        summary: "What a dataflow step takes as input: another step of the same dataflow, a table file, or a table in a database (Step -> its input).",
+        emitted: true,
+        endpoints: &[
+            pair(NodeType::Step, NodeType::Step),
+            pair(NodeType::Step, NodeType::Model),
+        ],
+        field_path: FieldPathUse::Sometimes,
+        field_path_meaning: "For a table: its path or name as written. Absent between steps.",
+        meta_keys: &[req(
+            "position",
+            Number,
+            "Position among the inputs, from 1. A LeftJoin keeps all rows of its left input; read which one that is from joins on the Step.",
+        )],
+        producers: &[producer(FLOW, "Every step of every dataflow.")],
+        absent_when: "A step that reads nothing from the project (Sql, FileInput) has none. A table path that leads to no scanned file gives no edge; it is a SCANNER_UNRESOLVED_REFERENCE occurrence.",
+    },
+    EdgeTypeSchema {
+        edge_type: EdgeType::DerivesFrom,
+        summary: "Where the value of a dataflow's output column comes from (output column -> source). It skips the steps in between.",
+        emitted: true,
+        endpoints: &[
+            pair(NodeType::Field, NodeType::Field),
+            pair(NodeType::Field, NodeType::Condition),
+            pair(NodeType::Field, NodeType::Step),
+        ],
+        field_path: FieldPathUse::Always,
+        field_path_meaning: "<step alias>.<column> at which the value enters the dataflow or is computed. It tells two reads of the same table apart. For a table's own formula: the column name.",
         meta_keys: NO_META,
-        producers: &[],
-        absent_when: "Always absent; do not query it.",
+        producers: &[
+            producer(
+                FLOW,
+                "Column -> table column: the value is passed on unchanged (it may be renamed, cleaned or converted on the way, see changes on the Step). Column -> Condition: a formula, aggregation, split or pivot computes it; the Condition's DependsOn edges lead on. Column -> Step: it comes out of an Sql, Script, FileInput or DbTable step.",
+            ),
+            producer(
+                "scanner/spg/source_logic.rs::write_source_logic",
+                "A custom field of a page source -> the Condition that computes it.",
+            ),
+        ],
+        absent_when: "A column stored in a database table without a dataflow has none. A column with several edges is filled from several places: the branches of a Union, or joined inputs. A broken column gives none and is a SCANNER_UNRESOLVED_REFERENCE occurrence.",
+    },
+    EdgeTypeSchema {
+        edge_type: EdgeType::DimensionTable,
+        summary: "The column holds keys of this dimension table (column -> table). An expression such as [customer].[phone] looks the phone up there.",
+        emitted: true,
+        endpoints: &[pair(NodeType::Field, NodeType::Model)],
+        field_path: FieldPathUse::Always,
+        field_path_meaning: "Path of the dimension table as written.",
+        meta_keys: NO_META,
+        producers: &[producer(
+            FLOW,
+            "Every column of a table file or dataflow with a dimensionPath whose table file was scanned.",
+        )],
+        absent_when: "The column names no dimension table, or its path leads to no scanned file (a SCANNER_UNRESOLVED_REFERENCE occurrence).",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::ExecutesScript,

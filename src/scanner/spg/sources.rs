@@ -5,6 +5,7 @@
 
 use super::PageIdentityMode;
 use crate::superpage::{SpgSource, SuperPageMetadata};
+use crate::ui_sources::flow::{self, FlowLogic};
 use crate::ui_sources::{ModelFields, ModelTarget, TableIdentity, flow_inputs};
 use anyhow::Result;
 use std::collections::{BTreeSet, HashMap};
@@ -23,6 +24,8 @@ pub(super) struct EmbeddedFlow {
     columns: ModelFields,
     /// 源文件里的写法，与它指向的表。
     pub(super) inputs: Vec<(String, ModelTarget)>,
+    /// 加工步骤、公式和列的来源；没有绑定项目时为空。
+    pub(super) logic: FlowLogic,
 }
 
 /// 没有落到表或列上的引用。
@@ -94,9 +97,24 @@ impl PageSources {
             }
         }
         let target = ModelTarget::embedded(page, &source.id, identity.tables())?;
-        let columns = ModelFields::new(target, content.clone());
-        self.flows
-            .insert(source.id.clone(), EmbeddedFlow { columns, inputs });
+        let mut logic = FlowLogic::default();
+        if let PageIdentityMode::InProject(project) = identity {
+            let json_path = format!("{json_path}.content");
+            logic = flow::parse(project, page, &target, content, &json_path)?;
+            let unresolved = logic.unresolved.iter().map(|problem| UnresolvedTable {
+                source: source.id.clone(),
+                json_path: problem.json_path.clone(),
+                detail: problem.detail.clone(),
+            });
+            self.unresolved.extend(unresolved);
+            self.consulted.extend(logic.consulted.iter().cloned());
+        }
+        let flow = EmbeddedFlow {
+            columns: ModelFields::new(target, content.clone()),
+            inputs,
+            logic,
+        };
+        self.flows.insert(source.id.clone(), flow);
         Ok(())
     }
 
@@ -143,17 +161,20 @@ impl PageSources {
         self.flows.get(source)
     }
 
+    /// 数据源背后的表或数据流；读不到时为空。
+    pub(super) fn fields_of(&self, source: &str) -> Option<&ModelFields> {
+        match (self.tables.get(source), self.flows.get(source)) {
+            (Some(table), _) => table.columns.as_deref(),
+            (None, flow) => flow.map(|flow| &flow.columns),
+        }
+    }
+
     /// `written` 是引用里写的列名。
     pub(super) fn column(&self, source: &str, written: &str) -> Column<'_> {
         if matches!(written, "*" | "totalRowCount__") || written.starts_with('$') {
             return Column::Computed;
         }
-        let columns = match (self.tables.get(source), self.flows.get(source)) {
-            (Some(table), _) => table.columns.as_deref(),
-            (None, Some(flow)) => Some(&flow.columns),
-            (None, None) => None,
-        };
-        let Some(columns) = columns else {
+        let Some(columns) = self.fields_of(source) else {
             return Column::Unlisted;
         };
         columns
