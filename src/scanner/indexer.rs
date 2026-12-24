@@ -261,7 +261,7 @@ fn ledger_from_parsed_content(
 /// 事实——`scan_store_body` 的 ownership 分支据此跳过 legacy 幽灵占位清理
 /// 与孤儿参数清理（见那里的注释）。
 ///
-/// 无事务边界（grafeo）：`edge + storage` 特性集下没有 `begin_transaction`，
+/// 无事务边界（grafeo）：写图是逐条提交的，没有包进引擎事务，
 /// 写图途中崩溃会留下半新的图而账本未动；候选文件不会生效，正在使用的图库不受影响。
 ///
 /// 这里**没有**自动收敛保证，边界要写清楚：`file_states` 是在重建之后才随
@@ -272,7 +272,7 @@ fn ledger_from_parsed_content(
 /// `origin_file` 的孤儿 GC 不在本包范围（P2-4）。
 fn apply_ownership_changes(
     store: &mut dyn IndexScanStore,
-    ledgers: &mut BTreeMap<String, FileContributionLedger>,
+    mut ledgers: BTreeMap<String, FileContributionLedger>,
     updates: &[ParsedGraphUpdate],
     deleted: &[DeletedFile],
     catalog: &PageCatalog,
@@ -297,13 +297,7 @@ fn apply_ownership_changes(
     for (logical_path, _) in deleted {
         ledgers.remove(logical_path);
     }
-    let conflicts = crate::ownership::rebuild_graph_from_ledgers(store, ledgers)?;
-    // 账本回写必须在图重建之后：重建失败时账本保持旧值，不会出现「账本新、
-    // 图旧」。但**不要**把这里读成「下一轮会自动修好」：见函数文档的无事务边界
-    // 一节——源文件不再变脏时下一轮是 no-op，图可能一直停在半新状态，直到
-    // 源文件再次变脏或强制重建。redb 有事务、grafeo 没有，这条差异本包不动；
-    // 崩溃恢复与补偿留给 P2-4。
-    store.replace_ownership_ledgers(ledgers.clone())?;
+    let conflicts = crate::ownership::rebuild_graph_from_ledgers(store, &ledgers)?;
     let node_ids = updates
         .iter()
         .map(|update| {
@@ -320,6 +314,12 @@ fn apply_ownership_changes(
             (update.logical_path.clone(), node_ids)
         })
         .collect();
+    // 账本回写必须在图重建之后：重建失败时账本保持旧值，不会出现「账本新、
+    // 图旧」。但**不要**把这里读成「下一轮会自动修好」：见函数文档的无事务边界
+    // 一节——源文件不再变脏时下一轮是 no-op，图可能一直停在半新状态，直到
+    // 源文件再次变脏或强制重建。redb 有事务、grafeo 没有，这条差异本包不动；
+    // 崩溃恢复与补偿留给 P2-4。
+    store.replace_ownership_ledgers(ledgers)?;
     Ok((node_ids, conflicts))
 }
 
@@ -1042,6 +1042,7 @@ impl Drop for CandidateFile {
             // 析构里无法上抛错误；删不掉只会多留一份没有指针引用的文件，不影响读取。
             let _ = std::fs::remove_file(&self.path);
             let _ = std::fs::remove_file(crate::grafeo_generation::manifest_path(&self.path));
+            let _ = std::fs::remove_file(crate::graph_grafeo::pre_upgrade_path(&self.path));
         }
     }
 }
@@ -1084,6 +1085,7 @@ impl ScanBackend {
         if let Some(source) = source {
             copy_grafeo_database(&source, &candidate_path)?;
         }
+        let candidate_backup = crate::graph_grafeo::pre_upgrade_path(&candidate_path);
         let store = match (project_binding, ownership_enabled) {
             (Some(binding), true) => {
                 crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(&candidate_path, binding)
@@ -1100,6 +1102,11 @@ impl ScanBackend {
                 "GRAPH_PROJECT_BINDING_REQUIRED: ownership scanning requires a project binding"
             ),
         };
+        // 旧格式的图库在打开时由引擎换成新格式，并留下一份原文件。这里打开的是副本，
+        // 原图库还在原处，不需要再留。
+        if candidate_backup.exists() {
+            std::fs::remove_file(&candidate_backup)?;
+        }
         Ok(Self::GrafeoCandidate {
             store,
             pointer,
@@ -1143,7 +1150,7 @@ impl ScanBackend {
     ///
     /// 按值消费 `self`：候选库必须先关闭、把内容全部落进库文件，指针才能指向它。
     /// 反过来的话，进程在两步之间退出会留下一个「已生效、内容却还在 WAL 里」的库，
-    /// 而只读查询和下一轮的整库复制都不看 WAL。
+    /// 而下一轮的整库复制不带 WAL。
     #[cfg(feature = "grafeo-store")]
     fn publish_generation(
         self,
@@ -1520,7 +1527,7 @@ impl ProjectIndexer {
 
     /// `apply_incremental_changes` 的实现。`preflight` 决定是否先干跑校验：
     ///
-    /// L0 写入校验：Grafeo 直写没有事务，批删与真实写入一旦开始就无法回滚；违规若在中途
+    /// L0 写入校验：Grafeo 逐条提交，批删与真实写入一旦开始就无法回滚；违规若在中途
     /// 才暴露，会留下半份图，而 FileState 没更新、重试清不干净（例如修复后产出的节点变少，
     /// 失败那次的残留节点永远不会被清掉）。所以默认先把整批经 [`SchemaGuard`] 写进
     /// [`DryRunSink`] 干跑，全部通过才批删并真实写入；违规时图与 FileState 原样不动。
@@ -1897,7 +1904,7 @@ impl ProjectIndexer {
                 // 或换成了不带账本的后端）。此时若按 `unwrap_or_default()`
                 // 当成空账本往下走，本轮的「全量重建」会拿一份空账本把整张图
                 // 派生为空——静默清库。宁可显式报错。
-                let mut ledgers = store
+                let ledgers = store
                     .ownership_ledgers()
                     .ok_or_else(|| {
                         anyhow!(
@@ -1907,7 +1914,7 @@ impl ProjectIndexer {
                     .clone();
                 let (parsed_nodes, conflicts) = apply_ownership_changes(
                     store,
-                    &mut ledgers,
+                    ledgers,
                     &updates,
                     &plan.deleted,
                     &catalog,
@@ -2311,7 +2318,7 @@ impl ProjectIndexer {
         let (parsed_nodes, removed_edge_keys, dirty_edges) = if ownership_enabled {
             // 与 `scan_store_body` 同一道判据：ownership 开启而没有账本是状态
             // 异常，按空账本往下走会把候选图重建为空（见那边的注释）。
-            let mut ledgers = graph
+            let ledgers = graph
                 .ownership_ledgers()
                 .ok_or_else(|| {
                     anyhow!(
@@ -2326,7 +2333,7 @@ impl ProjectIndexer {
             // 所以这里的后端恒为 redb。
             let (parsed_nodes, conflicts) = apply_ownership_changes(
                 &mut graph,
-                &mut ledgers,
+                ledgers,
                 &updates,
                 &plan.deleted,
                 &catalog,
@@ -2603,10 +2610,10 @@ mod tests {
     #[test]
     fn grafeo_scanner_commit_gate_rejects_direct_active_persist() {
         let path = std::env::temp_dir().join(format!(
-            "metadata-checker-grafeo-gate-{}",
+            "metadata-checker-grafeo-gate-{}.grafeo",
             std::process::id()
         ));
-        std::fs::create_dir_all(&path).expect("create temp path");
+        let _ = std::fs::remove_file(&path);
         let store = crate::graph_grafeo::GrafeoGraphStore::open(&path).expect("open Grafeo");
         let mut backend = ScanBackend::Grafeo(store);
         let commit = IndexCommit {
@@ -2626,7 +2633,7 @@ mod tests {
         assert!(message.contains("GRAPH_COMMIT_UNAVAILABLE"));
         assert!(message.contains("candidate staging"));
         drop(backend);
-        let _ = std::fs::remove_dir_all(&path);
+        let _ = std::fs::remove_file(&path);
     }
     #[cfg(feature = "grafeo-store")]
     #[test]

@@ -39,7 +39,7 @@ permissions:
   contents: read
 
 env:
-  RUST_TOOLCHAIN: 1.95.0
+  RUST_TOOLCHAIN: 1.100.0
   CARGO_TERM_COLOR: always
   BENCH_DIR: target/browser-offscreen-bench
 

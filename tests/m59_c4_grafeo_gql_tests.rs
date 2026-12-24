@@ -161,28 +161,21 @@ fn gql_multi_hop_traversal() {
     assert_eq!(table.rows, vec![vec![json!("订单")]]);
 }
 
-/// 聚合、布尔、列表的 JSON 形态；浮点单独验。
-///
-/// 浮点不和 `count()` 放进同一条 RETURN：grafeo 0.5.43 在聚合之后的投影里会把
-/// 浮点字面量当作 `Int64(位模式)` 返回（`count(n) AS total, 1.5 AS ratio` 得到
-/// 4609434218613702656，即 1.5 的 IEEE 位模式）。这是引擎缺陷，不在本层修；
-/// 图里的属性全是字符串，浮点只会来自 LLM 自己写的字面量或 `avg()` 之类的计算。
+/// 聚合、布尔、小数、列表的 JSON 形态：小数是数字，不是文本。
 #[test]
 fn gql_value_shapes_are_plain_json() {
     let store = seeded_store();
     let table = store
         .query_gql_read_only(
-            "MATCH (n:Node) RETURN count(n) AS total, true AS flag, [1, 2] AS items",
+            "MATCH (n:Node) RETURN count(n) AS total, 1.5 AS ratio, true AS flag, [1, 2] AS items",
             100,
         )
         .expect("query");
-    assert_eq!(table.columns, vec!["total", "flag", "items"]);
-    assert_eq!(table.rows, vec![vec![json!(3), json!(true), json!([1, 2])]]);
-
-    let floats = store
-        .query_gql_read_only("RETURN 1.5 AS ratio", 100)
-        .expect("float query");
-    assert_eq!(floats.rows, vec![vec![json!(1.5)]]);
+    assert_eq!(table.columns, vec!["total", "ratio", "flag", "items"]);
+    assert_eq!(
+        table.rows,
+        vec![vec![json!(3), json!(1.5), json!(true), json!([1, 2])]]
+    );
 }
 
 /// 结果超出 `max_rows` 时截断并显式标记，总行数照实报告。
@@ -587,7 +580,10 @@ mod cli {
             "[:Reads|Triggers]",
             "CONTAINS",
             "=~",
+            "CONTAINS()",
             "NOT (n)--()",
+            "NOT EXISTS { MATCH (n)--() }",
+            "*1..5",
             "IndexState",
         ] {
             assert!(help.contains(needle), "--help 应提到 {needle}");
@@ -622,12 +618,33 @@ mod cli {
 
         // 帮助里声明不支持的写法确实失败（并以 GQL_QUERY_* 报错，而不是静默返回）。
         for unsupported in [
-            "MATCH (n:Node) WHERE n.id =~ 'page.*' RETURN n.id",
+            "MATCH (n:Node) WHERE CONTAINS(n.id, 'page') RETURN n.id",
             "MATCH (n:Node) WHERE NOT (n)--() RETURN n.id",
+            "MATCH (a:Node)-[:Reads*]->(b:Node) RETURN b.id",
         ] {
             let rejected = run_gql_json(&db, &[], unsupported);
             assert_eq!(rejected["ok"], serde_json::json!(false), "{unsupported}");
         }
+
+        // 声明支持的写法给出正确的结果，而不只是不报错。
+        let with_prefix = count("MATCH (n:Node) WHERE n.id STARTS WITH 'page' RETURN count(n)");
+        assert!(with_prefix > 0);
+        assert_eq!(
+            count("MATCH (n:Node) WHERE n.id =~ 'page.*' RETURN count(n)"),
+            with_prefix
+        );
+        assert_eq!(
+            count("MATCH (n:Node) WHERE n.id =~ 'page' RETURN count(n)"),
+            0,
+            "正则要匹配整个值"
+        );
+        let nodes = count("MATCH (n:Node) RETURN count(n)");
+        let linked = count("MATCH (n:Node)--() RETURN count(DISTINCT n)");
+        assert_eq!(
+            count("MATCH (n:Node) WHERE NOT EXISTS { MATCH (n)--() } RETURN count(n)"),
+            nodes - linked
+        );
+        assert!(count("MATCH (a:Node)-[:Reads*1..5]->(b:Node) RETURN count(b)") >= reads);
 
         // meta 键清单：Action 的 meta 含文档里列出的键。
         let meta = run_gql_json(

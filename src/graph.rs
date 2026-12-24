@@ -71,8 +71,8 @@ pub struct Node {
     pub origin_file: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-/// 图边
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+/// 图边；全部字段相同才是同一条事实
 pub struct Edge {
     pub from: String,
     pub to: String,
@@ -83,6 +83,9 @@ pub struct Edge {
     #[serde(default)]
     pub origin_file: Option<String>,
 }
+
+/// 边（或边的引用）的集合，按整条内容去重。
+pub(crate) type EdgeSet<T> = std::collections::HashSet<T, foldhash::fast::RandomState>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 /// 文件状态（用于增量更新）
