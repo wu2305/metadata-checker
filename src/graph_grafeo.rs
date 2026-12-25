@@ -6,7 +6,7 @@
 //! 要 287.75s，同一批数据走直写 API 是 4.71s；而无属性索引的
 //! `MATCH (n) WHERE n.id = $id` 建边在实验窗口内根本跑不完（全标签扫描）。
 //! 所以本实现自持「稳定字符串 id → `NodeId`」映射，建边时直接用 `NodeId`，
-//! 并在打开时建好 `id` 属性索引供后续查询层使用。
+//! 图库里不留 `id` 属性索引，原因见 `attach_writable`。
 //!
 //! 存取路径之外，C4 另开一个**只读** GQL 入口 `query_gql_read_only`，让 LLM 直接
 //! 查询图而不经由我们手写的查询语言。它不影响上面的结论——写入与点查仍是直写 API，
@@ -55,7 +55,7 @@ use std::path::{Path, PathBuf};
 /// 标签一旦写死就会与 `node_type` 属性分叉，所以类型只存属性。
 const LABEL_NODE: &str = "Node";
 
-/// 稳定字符串 id（建属性索引的那一个）
+/// 稳定字符串 id
 const PROP_ID: &str = "id";
 /// 节点类型（`NodeType` 的 serde 变体名）
 const PROP_NODE_TYPE: &str = "node_type";
@@ -266,9 +266,8 @@ fn reject_unbound_markers(markers: &[Option<String>; 4]) -> GraphStoreResult<()>
 fn run_gql_read_only(db: &GrafeoDB, query: &str, max_rows: usize) -> Result<GqlRows, GqlError> {
     check_gql_read_only_shape(query)?;
     let session = db.session_with_role(Role::ReadOnly);
-    let result = session
-        .execute(query)
-        .map_err(|err| classify_gql_error(&err))?;
+    let result =
+        crate::gql_known_end::execute(&session, query).map_err(|err| classify_gql_error(&err))?;
     let total_rows = result.row_count();
     let rows = result
         .rows()
@@ -1161,11 +1160,14 @@ impl GrafeoGraphStore {
         run_gql_read_only(&self.db, query, max_rows)
     }
 
-    /// 建好 `id` 属性索引再包装成 store：没有它，按 id 定位的查询就要扫描全部节点。
-    /// 索引随图库落盘，只读打开时直接可用。
+    /// 去掉旧图库里的 `id` 属性索引再包装成 store。
+    ///
+    /// 引擎只把索引的定义落盘，内容要在每次打开后第一次用到时由全部节点重建；命令行一次
+    /// 只执行一条查询，重建（约 0.1 秒）比不用索引、直接扫 `id` 列（1–2 毫秒）慢得多。
+    /// 索引只影响怎么找，不影响找到什么，去掉它不改变任何查询的答案。
     fn attach_writable(db: GrafeoDB) -> GraphStoreResult<Self> {
-        db.create_property_index(PROP_ID)
-            .map_err(write_failed("建 id 索引"))?;
+        db.drop_property_index(PROP_ID)
+            .map_err(write_failed("去掉 id 索引"))?;
         Ok(Self::attach(db))
     }
 
