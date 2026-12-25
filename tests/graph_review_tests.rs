@@ -170,6 +170,29 @@ fn a_missing_join_alias_is_not_a_column_match() {
     }
 }
 
+/// 扫描器已经拒绝的失效别名，解释器也不能按相同的列名重新推出血缘。
+#[test]
+fn explain_does_not_guess_a_rejected_input() {
+    let p = Project::new("unresolved");
+    p.write("a.tbl", table("id"));
+    p.write("b.tbl", table("id"));
+    let mut out = table("id");
+    out["dataFlow"] = json!({"nodes":{
+        "a":feed("a.tbl","A","id"),"b":feed("b.tbl","B","id"),
+        "j":{"type":"Join","alias":"joined","inputNodes":["a","b"],
+        "fields":[{"name":"id","dbfield":"ID","inputField":"id","inputNode":"gone"}]}
+    }});
+    p.write("out.tbl", out);
+    assert!(p.build(DB).contains(UNRESOLVED));
+    let result = p.run(DB, &["--explain", "field:out.tbl|ID"]);
+    assert_eq!(result["details"]["lineage"], json!([]));
+    assert!(
+        result["diagnostics"]
+            .to_string()
+            .contains("LINEAGE_SOURCE_MISSING")
+    );
+}
+
 /// M4：改名后并集的两条来源，解释和 GQL 要一致。
 #[test]
 fn explain_sees_both_renamed_union_inputs() {
@@ -258,6 +281,12 @@ fn a_page_can_reference_an_unreadable_table() {
 fn generation_cleanup_is_private_to_its_database() {
     let p = Project::new("cleanup");
     let other = "sales.grafeo.candidate-copy.grafeo";
+    // 文件名完全符合候选格式，且超过一天，但无归属记录。
+    let backup = p.0.join("sales.grafeo.candidate-1-2.grafeo");
+    let file = std::fs::File::create(&backup).expect("backup");
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(172800))
+        .expect("old backup");
+    drop(file);
     p.write("src.tbl", table("id"));
     p.build(other);
     let query = "MATCH (n:Node) RETURN n.id ORDER BY n.id";
@@ -267,6 +296,14 @@ fn generation_cleanup_is_private_to_its_database() {
         p.build(DB);
     }
     assert_eq!(p.rows(other, query), before);
+    assert!(backup.is_file());
+    // 反向也要成立：清理包含分隔串的库时，只删除它自己的历史代。
+    let original = p.rows(DB, query);
+    for name in ["four", "five", "six", "seven"] {
+        p.write("src.tbl", table(name));
+        p.build(other);
+    }
+    assert_eq!(p.rows(DB, query), original);
 }
 
 /// B2：只有合成标记，查询图时不能留下任何 URL 凭据或参数。
@@ -277,7 +314,8 @@ fn web_api_settings_do_not_persist_credentials() {
     p.write("page.spg",page(json!({"id":"model1","modelType":"dwtable","path":"src.tbl"}),json!({
         "id":"button1","type":"button","actions":[
             {"id":"a1","actionType":"webAPI","url":"https://user:DummySecret@example.invalid/a?key=DummyQuery",
-             "params":[{"name":"key","value":"DummyParam"}]},
+             "params":[{"name":"key","value":"DummyParam"}],
+             "headers":{"Authorization":"DummyHeader"}},
             {"id":"a2","actionType":"webAPI","url":"https://example.invalid/b#DummyFragment","enabled":"false"}
         ]})));
     let report = p.build(DB);
@@ -286,6 +324,7 @@ fn web_api_settings_do_not_persist_credentials() {
         "MATCH (n:Node) WHERE n.id STARTS WITH 'action:page.spg|' RETURN n.meta",
     );
     assert_eq!(rows.as_array().expect("actions").len(), 2);
+    assert!(rows.to_string().contains("https://example.invalid/a"));
     for text in [
         report,
         rows.to_string(),
@@ -307,7 +346,10 @@ fn filter_dependencies_include_expressions_on_the_right() {
             json!({"id":"model1","modelType":"dwtable","path":"src.tbl","filter":{"clauses":[
                 {"leftExp":"model1.amount","operator":">","rightExp":"model1.threshold"},
                 {"leftExp":"model1.amount","operator":">","rightValue":"=model1.threshold"},
-                {"leftExp":"model1.amount","operator":">","rightValue":"model1.threshold"}
+                {"leftExp":"model1.amount","operator":">","rightValue":"model1.threshold"},
+                {"leftExp":"model1.amount","operator":"in","rightValue":[42,"=model1.threshold"]},
+                {"leftExp":"model1.amount","operator":"is null","rightExp":"model1.threshold"},
+                {"enabled":false,"leftExp":"model1.amount","operator":">","rightExp":"model1.threshold"}
             ]}}),
             json!({"id":"text1","type":"text"}),
         ),
@@ -318,7 +360,8 @@ fn filter_dependencies_include_expressions_on_the_right() {
         rows,
         json!([
             ["cond:page.spg|model1#filter#0#clause"],
-            ["cond:page.spg|model1#filter#1#clause"]
+            ["cond:page.spg|model1#filter#1#clause"],
+            ["cond:page.spg|model1#filter#3#clause"]
         ])
     );
 }
@@ -342,4 +385,37 @@ fn different_checkouts_with_old_files_get_a_warning() {
         ],
     );
     assert!(result["warnings"].to_string().contains("--build-graph"));
+}
+
+/// 用仓库里的两个独立检查器在样例项目副本上核对随机增量与损坏。原生 CLI 测试不依赖 Python。
+#[cfg(target_os = "linux")]
+#[test]
+fn sample_project_survives_updates_and_corruption() {
+    if let Err(err) = Command::new("python3").arg("--version").output() {
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        eprintln!("未安装 python3，跳过仓库脚本");
+        return;
+    }
+    for script in ["tools/graph-update-check.py", "tools/graph-damage-check.py"] {
+        let output = Command::new("python3")
+            .args([
+                script,
+                "--binary",
+                env!("CARGO_BIN_EXE_metadata-checker"),
+                "--project-dir",
+                "tests/fixtures/test_project",
+                "--rounds",
+                "3",
+                "--seed",
+                "1",
+            ])
+            .output()
+            .expect("run graph checks");
+        assert!(
+            output.status.success(),
+            "{script}\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

@@ -482,9 +482,14 @@ pub(in crate::explain) fn explain_field_graph(
     }
 
     let det_count = determined_by.len();
+    let mut has_steps = false;
     if let Some(ref model) = parent_model
         && let Some(model_neighbors) = graph.get_node_edges(&model.id).ok().flatten()
     {
+        has_steps = model_neighbors.outgoing.iter().any(|view| {
+            view.edge.edge_type == crate::graph::EdgeType::Contains
+                && view.node.node_type == crate::graph::NodeType::Step
+        });
         let field_name = node.name.as_str();
         for edge_view in &model_neighbors.incoming {
             let source = &edge_view.node;
@@ -599,7 +604,9 @@ pub(in crate::explain) fn explain_field_graph(
             }
         }));
     }
+    // 有步骤的图已逐列回溯过，缺边可能正是别名失效；旧图的同名推断不能补回猜测。
     let has_origins = !lineage.is_empty();
+    let infer_inputs = !has_steps && !has_origins;
     let field_meta = node.meta.as_ref();
     let source_input_field = field_meta
         .and_then(|m| m.get("source_input_field"))
@@ -617,7 +624,7 @@ pub(in crate::explain) fn explain_field_graph(
         })
         .unwrap_or_default();
 
-    if !has_origins && let Some(input_field) = source_input_field {
+    if infer_inputs && let Some(input_field) = source_input_field {
         let via_model = parent_model
             .as_ref()
             .map(|m| m.id.clone())
@@ -675,7 +682,7 @@ pub(in crate::explain) fn explain_field_graph(
         }));
     }
 
-    if !has_origins && !produced_by.is_empty() {
+    if infer_inputs && !produced_by.is_empty() {
         for producer in &produced_by {
             let producer_id = producer.get("id").and_then(|v| v.as_str()).unwrap_or("?");
             let producer_node = graph.get_node(producer_id).ok().flatten();
@@ -805,8 +812,9 @@ pub(in crate::explain) fn explain_field_graph(
         }));
     }
 
-    // Chain DataFlow lineage: if no direct source, try to trace through DataFlow inputs
-    if lineage.is_empty()
+    // 只有没有步骤的旧图需要按列名追溯。
+    if infer_inputs
+        && lineage.is_empty()
         && let Some(ref model) = parent_model
     {
         // Check if parent is a DataFlow with input models
