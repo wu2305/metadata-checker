@@ -32,7 +32,7 @@ cli-local = [
 # 不并入 `cli-local` 而单列：`--no-default-features --features cli-local`
 # 就是「不带 grafeo」的对照构建，用来量体积与性能差；browser-wasm 也因此
 # 天然不链接 grafeo。
-grafeo-store = ["dep:grafeo"]
+grafeo-store = ["dep:grafeo", "dep:grafeo-adapters"]
 telemetry = [
     "dep:tracing",
     "dep:tracing-subscriber",
@@ -101,6 +101,8 @@ grafeo = { version = "0.6.4", default-features = false, features = [
     "edge",
     "storage",
 ], optional = true }
+# 引擎自带的 GQL 解析器（grafeo 不转出），改写查询时用它核对；版本要与 grafeo 一致。
+grafeo-adapters = { version = "0.6.4", default-features = false, features = ["gql"], optional = true }
 fs2 = { version = "0.4.3", optional = true }
 # 建图的时间大半花在大量小块内存的申请和释放上，换掉系统分配器能省约三分之一。
 mimalloc = { version = "0.1", default-features = false, optional = true }
