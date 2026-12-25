@@ -287,7 +287,7 @@ fn explain_sees_both_renamed_union_inputs() {
     assert_eq!(sources, ["field:a.tbl|ID", "field:b.tbl|ID"]);
 }
 
-/// 并集映射按平台存成大写，隐藏行不参与匹配；上游别名只有唯一可见行时才能回退。
+/// 并集只认首个非空输入的限定名，大小写不敏感；隐藏行不入表，同键由后写入的行覆盖。
 #[test]
 fn union_rows_use_visible_case_insensitive_unambiguous_mappings() {
     let p = Project::new("union-map");
@@ -324,17 +324,110 @@ fn union_rows_use_visible_case_insensitive_unambiguous_mappings() {
     ]);
     for (alias, rows) in [
         ("A", json!([second, first])),
-        ("earlier", json!([hidden, first])),
+        ("a", json!([hidden, first])),
+        ("A", json!([{"values":["id","id"]}, first])),
     ] {
         let report = scan(alias, rows);
         assert_eq!(p.rows(DB, ORIGINS), expected, "{report}");
     }
-    let left = json!({"values":["id","code"],"visible":true});
-    let right = json!({"values":["amount","id"],"visible":true});
-    for rows in [json!([left, right]), json!([right, left]), json!([hidden])] {
-        let report = scan("earlier", rows);
+    let right_only = json!({"values":[null,"id"]});
+    let report = scan("B", json!([second, right_only]));
+    assert_eq!(
+        p.rows(DB, ORIGINS),
+        json!([["field:out.tbl|K", "field:b.tbl|id"]]),
+        "{report}"
+    );
+    for (alias, rows) in [
+        ("earlier", json!([first])),
+        ("B", json!([second])),
+        ("A", json!([{"visible":false,"values":["id","code"]}])),
+        ("A", json!([{"values":["id"]}])),
+    ] {
+        let report = scan(alias, rows);
         assert_eq!(p.rows(DB, ORIGINS), json!([]), "{report}");
         assert!(report.contains(UNRESOLVED), "{report}");
+    }
+}
+
+/// 旧格式没有映射表，每个输入独立按名称取列；缺少此列的输入补空值。
+#[test]
+fn legacy_union_reads_every_matching_branch() {
+    let p = Project::new("legacy-union");
+    for (file, name) in [("a.tbl", "id"), ("b.tbl", "ID"), ("c.tbl", "other")] {
+        p.write(file, table(name));
+    }
+    for order in [["a", "b", "c"], ["c", "b", "a"]] {
+        p.write(
+            "out.tbl",
+            json!({"dimensions":[{"name":"key","dbfield":"K"}],"dataFlow":{"nodes":{
+                "a":feed("a.tbl","A","id"),"b":feed("b.tbl","B","ID"),"c":feed("c.tbl","C","other"),
+                "u":{"type":"Union","alias":"U","inputNodes":order,
+                     "fields":[{"name":"key","dbfield":"K","inputNode":"A","inputField":"id"}]}
+            }}}),
+        );
+        let report = p.build(DB);
+        assert_eq!(
+            p.rows(DB, ORIGINS),
+            json!([
+                ["field:out.tbl|K", "field:a.tbl|ID"],
+                ["field:out.tbl|K", "field:b.tbl|ID"]
+            ]),
+            "{report}"
+        );
+        assert!(!report.contains(UNRESOLVED), "{report}");
+    }
+}
+
+/// Join 的旧格式把步骤写在 inputField 里，方括号内的点不能再拆开。
+#[test]
+fn legacy_join_uses_the_qualified_input_field() {
+    let p = Project::new("legacy-join");
+    p.write("a.tbl", table("id"));
+    p.write("b.tbl", table("id"));
+    for (alias, input, separate) in [
+        ("B", "B.id", None),
+        ("B.side", "[B.side].[id]", None),
+        ("B", "id", Some("b")),
+    ] {
+        p.write("out.tbl",json!({"dimensions":[{"name":"key","dbfield":"K"}],"dataFlow":{"nodes":{
+            "a":feed("a.tbl","A","id"),"b":feed("b.tbl",alias,"id"),
+            "j":{"type":"Join","alias":"joined","inputNodes":["a","b"],
+                 "fields":[{"name":"key","dbfield":"K","inputField":input,"inputNode":separate}]}
+        }}}));
+        let report = p.build(DB);
+        assert_eq!(
+            p.rows(DB, ORIGINS),
+            json!([["field:out.tbl|K", "field:b.tbl|ID"]]),
+            "{report}"
+        );
+    }
+}
+
+/// 没有写 inputField 的普通字段沿用列名。明确失效的字段不能借空字段清单被透传。
+#[test]
+fn omitted_input_names_and_rejected_fields_are_distinct() {
+    let p = Project::new("invalid-field");
+    p.write("a.tbl", table("id"));
+    for (invalid, original, present) in [
+        (false, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let mut out = table("id");
+        out["dataFlow"] = json!({"nodes":{
+            "a":feed("a.tbl","A","id"),
+            "s":{"type":"Select","alias":"S","inputNodes":["a"],
+                 "fields":[{"name":"id","dbfield":"ID","invalid":invalid,"isOriginalFieldInvalid":original}]}
+        }});
+        p.write("out.tbl", out);
+        let report = p.build(DB);
+        let expected = if present {
+            json!([["field:out.tbl|ID", "field:a.tbl|ID"]])
+        } else {
+            json!([])
+        };
+        assert_eq!(p.rows(DB, ORIGINS), expected, "{report}");
+        assert_eq!(report.contains(UNRESOLVED), !present, "{report}");
     }
 }
 

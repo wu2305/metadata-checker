@@ -462,10 +462,12 @@ fn web_api_messages_follow_the_action_defaults_and_switches() {
         json!([button(json!([
             {"id":"a1","actionType":"webAPI","url":"/a","successMsg":"ok","errorMsg":"off"},
             {"id":"a2","actionType":"webAPI","url":"/b","successMsg":"off","errorMsg":"failed",
-              "showSuccessMsg":false,"showErrorMsg":true,"successCondition":"1=1"}
+              "showSuccessMsg":false,"showErrorMsg":true,"successCondition":"1=1","closeWhenSuccess":false}
         ]))]),
     );
     let settings = |id: &str| project.meta(&action(id))["settings"].clone();
+    assert_eq!(settings("a1")["closeWhenSuccess"], true);
+    assert_eq!(settings("a2")["closeWhenSuccess"], false);
     assert_eq!(settings("a1")["successMsg"], "ok");
     assert_eq!(settings("a1").get("errorMsg"), None);
     assert_eq!(settings("a2").get("successMsg"), None);
