@@ -440,64 +440,35 @@ pub fn scan_conditions(spg: &SuperPageMetadata, source_file: Option<&str>) -> Ve
     if let Some(sources) = spg.raw.get("sources").and_then(|v| v.as_array()) {
         for (src_idx, src) in sources.iter().enumerate() {
             let src_id = src.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let base_path = format!("sources[{}]", src_idx);
-
-            if let Some(filter) = src.get("filter") {
-                if let Some(clauses) = filter.get("clauses").and_then(|v| v.as_array()) {
-                    for (clause_idx, clause) in clauses.iter().enumerate() {
-                        let clause_path = format!("{}.filter.clauses[{}]", base_path, clause_idx);
-                        let owner_type = OwnerType::ModelSource;
-                        let subject_type = owner_type_to_subject_type(&owner_type);
-
-                        if let Some(exp) = clause.get("exp").and_then(|v| v.as_str()) {
-                            let parse_result = parse_expression_ast(exp);
-                            let refs = ref_context.symbols(&parse_result.refs);
-                            records.push(ConditionRecord {
-                                condition_id: format!("{}#filter#{}#exp", src_id, clause_idx),
-                                condition_type: ConditionType::SourceFilterExp,
-                                effect_type: EffectType::Filter,
-                                subject_type: subject_type.clone(),
-                                raw_expr: exp.to_string(),
-                                normalized_expr: exp.trim().to_string(),
-                                source_file: source_file.map(|s| s.to_string()),
-                                json_path: format!("{}.exp", clause_path),
-                                owner_type: owner_type.clone(),
-                                owner_id: src_id.to_string(),
-                                referenced_symbols: refs,
-                                diagnostics: parse_result
-                                    .diagnostics
-                                    .iter()
-                                    .map(ConditionDiagnostic::from)
-                                    .collect(),
-                            });
-                        }
-
-                        if let Some(left_exp) = clause.get("leftExp").and_then(|v| v.as_str())
-                            && let Some(combined) = crate::ui_sources::source_clause_text(clause)
-                        {
-                            let parse_result = parse_expression_ast(left_exp);
-                            let refs = ref_context.symbols(&parse_result.refs);
-                            records.push(ConditionRecord {
-                                condition_id: format!("{}#filter#{}#clause", src_id, clause_idx),
-                                condition_type: ConditionType::SourceFilterClause,
-                                effect_type: EffectType::Filter,
-                                subject_type: subject_type.clone(),
-                                raw_expr: combined.clone(),
-                                normalized_expr: combined.trim().to_string(),
-                                source_file: source_file.map(|s| s.to_string()),
-                                json_path: format!("{}.leftExp", clause_path),
-                                owner_type: owner_type.clone(),
-                                owner_id: src_id.to_string(),
-                                referenced_symbols: refs,
-                                diagnostics: parse_result
-                                    .diagnostics
-                                    .iter()
-                                    .map(ConditionDiagnostic::from)
-                                    .collect(),
-                            });
-                        }
-                    }
+            for clause in crate::ui_sources::source_clauses(src, src_idx) {
+                let owner_type = OwnerType::ModelSource;
+                let json_path = clause.operands[0].0.clone();
+                let (kind, condition_type) = if json_path.ends_with(".exp") {
+                    ("exp", ConditionType::SourceFilterExp)
+                } else {
+                    ("clause", ConditionType::SourceFilterClause)
+                };
+                let mut refs = Vec::new();
+                let mut diagnostics = Vec::new();
+                for (_, expression) in clause.operands {
+                    let parsed = parse_expression_ast(expression);
+                    refs.extend(ref_context.symbols(&parsed.refs));
+                    diagnostics.extend(parsed.diagnostics.iter().map(ConditionDiagnostic::from));
                 }
+                records.push(ConditionRecord {
+                    condition_id: format!("{src_id}#filter#{}#{kind}", clause.index),
+                    condition_type,
+                    effect_type: EffectType::Filter,
+                    subject_type: owner_type_to_subject_type(&owner_type),
+                    normalized_expr: clause.text.trim().to_string(),
+                    raw_expr: clause.text,
+                    source_file: source_file.map(str::to_string),
+                    json_path,
+                    owner_type,
+                    owner_id: src_id.to_string(),
+                    referenced_symbols: refs,
+                    diagnostics,
+                });
             }
         }
     }

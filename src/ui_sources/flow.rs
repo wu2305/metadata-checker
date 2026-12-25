@@ -1107,7 +1107,7 @@ impl Resolver<'_, '_> {
             // 没有列清单的步骤原样输出它的输入
             let mut inputs = node.inputs.iter().flatten();
             return match inputs.next() {
-                Some(input) if node.fields.is_empty() => {
+                Some(input) if node.fields.is_empty() && inputs.next().is_none() => {
                     self.trace_into(*input, column, visited, origins)
                 }
                 _ => Err(format!("step {} has no column {column}", node.alias)),
@@ -1143,10 +1143,24 @@ impl Resolver<'_, '_> {
             });
             return Ok(());
         }
-        let named = text(field, "inputNode").and_then(|alias| {
-            let mut inputs = node.inputs.iter();
-            inputs.position(|input| input.is_some_and(|input| self.nodes[input].alias == alias))
-        });
+        // 与平台的 `convertInputField` 一致：先按「步骤.列」找，步骤名对不上时退回按列名找。
+        // 有的文件写的是更上游的步骤名。列名同时出现在几个输入里时下面会报错，不按输入顺序猜。
+        let named = match text(field, "inputNode") {
+            Some(alias) => {
+                let mut matches = node.inputs.iter().enumerate().filter(|(_, input)| {
+                    input.is_some_and(|input| self.nodes[input].alias == alias)
+                });
+                let first = matches.next();
+                if matches.next().is_some() {
+                    return Err(format!(
+                        "step {} has multiple inputs named {alias}",
+                        node.alias
+                    ));
+                }
+                first.map(|(at, _)| at)
+            }
+            None => None,
+        };
         if node.kind == "Union"
             && let Some(row) = union_row(node.value, named, input)
         {
@@ -1161,8 +1175,20 @@ impl Resolver<'_, '_> {
         let source = match named {
             Some(named) => node.inputs[named],
             None => {
-                let mut inputs = node.inputs.iter().flatten().copied();
-                inputs.find(|other| self.nodes[*other].field(input).is_some())
+                let mut inputs = node
+                    .inputs
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(|other| self.nodes[*other].field(input).is_some());
+                let first = inputs.next();
+                if inputs.next().is_some() {
+                    return Err(format!(
+                        "multiple inputs of step {} have column {input}",
+                        node.alias
+                    ));
+                }
+                first
             }
         };
         match source {

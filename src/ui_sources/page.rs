@@ -1345,20 +1345,63 @@ fn is_alternative(filter: &Value) -> bool {
     filter.get("matchAll") == Some(&Value::Bool(false))
 }
 
-/// 页面数据源的一项结构化过滤写成的表达式。右边没有值的比较，平台查询时不使用它，没有内容。
-pub(crate) fn source_clause_text(clause: &Value) -> Option<String> {
-    let operator = text(clause, "operator").unwrap_or_default().trim();
-    let is_empty = match clause.get("rightValue") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(value)) => value.is_empty(),
-        Some(Value::Array(values)) => values.is_empty(),
-        Some(_) => false,
-    };
-    let needs_value = !operator.to_ascii_lowercase().starts_with("is ");
-    if needs_value && is_empty && text(clause, "rightExp").is_none() {
-        return None;
-    }
-    filter_text(clause)
+/// 生效的过滤项。条件展示与依赖收集共用操作数，路径指到实际写下表达式的位置。
+pub(crate) struct SourceClause<'a> {
+    pub index: usize,
+    pub text: String,
+    pub operands: Vec<(String, &'a str)>,
+}
+
+pub(crate) fn source_clauses<'a>(
+    source: &'a Value,
+    index: usize,
+) -> impl Iterator<Item = SourceClause<'a>> {
+    let filter = source.get("filter").unwrap_or(&Value::Null);
+    items(filter, "clauses")
+        .enumerate()
+        .filter_map(move |(at, clause)| {
+            if !is_enabled(filter) || !is_enabled(clause) {
+                return None;
+            }
+            let base = format!("sources[{index}].filter.clauses[{at}]");
+            if let Some(raw) = text(clause, "exp") {
+                return Some(SourceClause {
+                    index: at,
+                    text: raw.to_string(),
+                    operands: vec![(format!("{base}.exp"), raw)],
+                });
+            }
+            let left = text(clause, "leftExp")?;
+            let mut operands = vec![(format!("{base}.leftExp"), left)];
+            let operator = text(clause, "operator").unwrap_or("=").trim();
+            if !operator.to_ascii_lowercase().starts_with("is ") {
+                let mut value = |path: String, item: &'a Value| {
+                    if let Some(raw) = item.as_str().and_then(|s| s.strip_prefix('=')) {
+                        operands.push((path, raw));
+                    }
+                };
+                match (text(clause, "rightExp"), clause.get("rightValue")) {
+                    (Some(raw), _) => operands.push((format!("{base}.rightExp"), raw)),
+                    (None, Some(Value::Array(list))) if !list.is_empty() => {
+                        for (i, item) in list.iter().enumerate() {
+                            value(format!("{base}.rightValue[{i}]"), item);
+                        }
+                    }
+                    (None, Some(item))
+                        if !item.is_null() && !item.is_array() && item.as_str() != Some("") =>
+                    {
+                        value(format!("{base}.rightValue"), item)
+                    }
+                    // 没有右值的比较不执行。
+                    _ => return None,
+                }
+            }
+            Some(SourceClause {
+                index: at,
+                text: filter_text(clause)?,
+                operands,
+            })
+        })
 }
 
 /// 把一项过滤写成一条表达式；停用或为空时没有内容。`exp` 优先于结构化写法。

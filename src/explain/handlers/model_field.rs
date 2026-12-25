@@ -4,7 +4,7 @@ use crate::graph::{
     find_consumed_by_dataflows, find_dataflow_inputs, find_dataflow_outputs, find_produced_by,
     find_readers, find_writers,
 };
-use crate::graph_identity::{defined_field_id, field_node_id, split_field_id};
+use crate::graph_identity::{defined_fields, field_node_id, split_field_id};
 use crate::graph_store::GraphReadStore;
 use crate::output::schema::format_next_query;
 use anyhow::Result;
@@ -397,13 +397,13 @@ fn field_read_key(edge: &crate::graph::Edge) -> FieldReadKey<'_> {
 pub(in crate::explain) fn explain_field_graph(
     graph: &dyn GraphReadStore,
     node: &crate::graph::Node,
-    _outgoing: Vec<(crate::graph::Node, crate::graph::Edge)>,
+    outgoing: Vec<(crate::graph::Node, crate::graph::Edge)>,
     incoming: Vec<(crate::graph::Node, crate::graph::Edge)>,
     human: bool,
 ) -> Result<Value> {
     // 参数节点走独立分支
     if node.id.starts_with("param:") {
-        return explain_param_graph(graph, node, _outgoing, incoming, human);
+        return explain_param_graph(graph, node, outgoing, incoming, human);
     }
 
     let parent_model = incoming.iter().find_map(|(source, edge)| {
@@ -482,9 +482,14 @@ pub(in crate::explain) fn explain_field_graph(
     }
 
     let det_count = determined_by.len();
+    let mut has_steps = false;
     if let Some(ref model) = parent_model
         && let Some(model_neighbors) = graph.get_node_edges(&model.id).ok().flatten()
     {
+        has_steps = model_neighbors.outgoing.iter().any(|view| {
+            view.edge.edge_type == crate::graph::EdgeType::Contains
+                && view.node.node_type == crate::graph::NodeType::Step
+        });
         let field_name = node.name.as_str();
         for edge_view in &model_neighbors.incoming {
             let source = &edge_view.node;
@@ -553,6 +558,55 @@ pub(in crate::explain) fn explain_field_graph(
     let mut lineage: Vec<serde_json::Value> = Vec::new();
     let mut diagnostics: Vec<crate::output::Diagnostic> = Vec::new();
 
+    // 文件图直接记录了每个分支的来源，改名不改变来源，不能再用输出列名去猜输入列。
+    for (origin, edge) in &outgoing {
+        if edge.edge_type != crate::graph::EdgeType::DerivesFrom {
+            continue;
+        }
+        let mut fields = Vec::new();
+        let mut formula = None;
+        let mut location = None;
+        match origin.node_type {
+            crate::graph::NodeType::Field => fields.push(origin.id.clone()),
+            crate::graph::NodeType::Condition => {
+                if let Some(meta) = &origin.meta {
+                    formula = meta.get("raw_expr").and_then(Value::as_str);
+                    location = meta.get("json_path").and_then(Value::as_str);
+                }
+                if let Some(edges) = graph.get_node_edges(&origin.id)? {
+                    for dep in edges.outgoing {
+                        if dep.edge.edge_type == crate::graph::EdgeType::DependsOn
+                            && dep.node.node_type == crate::graph::NodeType::Field
+                        {
+                            fields.push(dep.node.id);
+                        }
+                    }
+                    fields.sort();
+                    fields.dedup();
+                }
+            }
+            // 脚本步骤的输出没有可证明的输入列，保留步骤本身作为证据。
+            _ => {}
+        }
+        lineage.push(serde_json::json!({
+            "target_field": node.id,
+            "source_fields": fields,
+            "source_expr": formula,
+            "transform": "DataFlow chain (DerivesFrom)",
+            "via_node": origin.id,
+            "confidence": "high",
+            "evidence": {
+                "source_file": edge.origin_file.as_deref().unwrap_or(&node.path),
+                "node_id": origin.id,
+                "edge_type": "DerivesFrom",
+                "raw_expr": formula.or(edge.field_path.as_deref()),
+                "json_path": location
+            }
+        }));
+    }
+    // 有步骤的图已逐列回溯过，缺边可能正是别名失效；旧图的同名推断不能补回猜测。
+    let has_origins = !lineage.is_empty();
+    let infer_inputs = !has_steps && !has_origins;
     let field_meta = node.meta.as_ref();
     let source_input_field = field_meta
         .and_then(|m| m.get("source_input_field"))
@@ -570,7 +624,7 @@ pub(in crate::explain) fn explain_field_graph(
         })
         .unwrap_or_default();
 
-    if let Some(input_field) = source_input_field {
+    if infer_inputs && let Some(input_field) = source_input_field {
         let via_model = parent_model
             .as_ref()
             .map(|m| m.id.clone())
@@ -592,7 +646,7 @@ pub(in crate::explain) fn explain_field_graph(
         }));
     }
 
-    if let Some(expr) = source_expr {
+    if !has_origins && let Some(expr) = source_expr {
         let mut source_fields: Vec<String> = Vec::new();
         for model_ref in &source_expr_models {
             source_fields.push(format!("model:{}", model_ref));
@@ -628,7 +682,7 @@ pub(in crate::explain) fn explain_field_graph(
         }));
     }
 
-    if !produced_by.is_empty() {
+    if infer_inputs && !produced_by.is_empty() {
         for producer in &produced_by {
             let producer_id = producer.get("id").and_then(|v| v.as_str()).unwrap_or("?");
             let producer_node = graph.get_node(producer_id).ok().flatten();
@@ -758,8 +812,9 @@ pub(in crate::explain) fn explain_field_graph(
         }));
     }
 
-    // Chain DataFlow lineage: if no direct source, try to trace through DataFlow inputs
-    if lineage.is_empty()
+    // 只有没有步骤的旧图需要按列名追溯。
+    if infer_inputs
+        && lineage.is_empty()
         && let Some(ref model) = parent_model
     {
         // Check if parent is a DataFlow with input models
@@ -767,20 +822,12 @@ pub(in crate::explain) fn explain_field_graph(
         let field_name = node.name.as_str();
         let own_column = split_field_id(&node.id).map_or(field_name, |(_, column)| column);
         for (input_model, _edge) in dataflow_inputs {
-            let input_dims: Vec<serde_json::Value> = input_model
-                .meta
-                .as_ref()
-                .and_then(|m| m.get("dimensions"))
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
             let mut matched_input_field = false;
-            for dim in &input_dims {
+            for (source_field, dim) in defined_fields(&input_model) {
                 let dim_name = dim.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let dbfield = dim.get("dbfield").and_then(|v| v.as_str()).unwrap_or("");
                 if dim_name == field_name || dbfield == field_name {
                     matched_input_field = true;
-                    let source_field = defined_field_id(&input_model.id, dim);
                     lineage.push(serde_json::json!({
                         "target_field": node.id,
                         "source_fields": [source_field],
@@ -824,18 +871,10 @@ pub(in crate::explain) fn explain_field_graph(
         // Check if parent is produced by a DataFlow (physical table case)
         let producers = find_produced_by(graph, &model.id).unwrap_or_default();
         for (producer, _edge) in producers {
-            let producer_dims: Vec<serde_json::Value> = producer
-                .meta
-                .as_ref()
-                .and_then(|m| m.get("dimensions"))
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            for dim in &producer_dims {
+            for (source_field, dim) in defined_fields(&producer) {
                 let dim_name = dim.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let dbfield = dim.get("dbfield").and_then(|v| v.as_str()).unwrap_or("");
                 if dim_name == field_name || dbfield == field_name {
-                    let source_field = defined_field_id(&producer.id, dim);
                     lineage.push(serde_json::json!({
                         "target_field": node.id,
                         "source_fields": [source_field],

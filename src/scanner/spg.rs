@@ -2526,7 +2526,7 @@ pub fn process_spg_file_in_catalog(
             .transpose()
             .with_context(|| format!("{page_key}: condition {}", cond.condition_id))?;
         let symbols: Vec<String> = match &targets {
-            Some(targets) => targets.iter().map(|target| target.symbol()).collect(),
+            Some(targets) => targets.iter().map(|(target, _)| target.symbol()).collect(),
             None => cond.referenced_symbols.clone(),
         };
         let cond_node_id = format!("cond:{}|{}", rel_path.replace(r"\", "/"), cond.condition_id);

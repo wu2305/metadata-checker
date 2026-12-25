@@ -13,7 +13,7 @@ mod page;
 mod portal;
 mod project;
 
-pub(crate) use page::source_clause_text;
+pub(crate) use page::source_clauses;
 pub use project::{ModelFields, TableUnresolved, UiProject};
 
 use crate::graph_identity::{self, NodeIdKind, page_local_node_id};

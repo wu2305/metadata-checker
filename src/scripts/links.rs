@@ -242,14 +242,17 @@ impl<'a> ScriptProject<'a> {
             return Ok(());
         }
         if path.contains("${") {
-            let detail = format!("url path is computed at run time: {}", without_user(path));
+            let detail = format!(
+                "url path is computed at run time: {}",
+                super::public_api_url(path)
+            );
             links.report(action, "url", detail);
             return Ok(());
         }
         if has_uri_scheme(path) || path.starts_with("//") {
             let detail = format!(
                 "url names a host; whether that host serves this project is not in the metadata: {}",
-                without_user(path)
+                super::public_api_url(path)
             );
             links.report(action, "url", detail);
             return Ok(());
@@ -524,14 +527,4 @@ fn query_method(query: &str) -> Option<String> {
         .filter_map(|pair| pair.split_once('='))
         .find(|(name, value)| *name == "method" && !value.is_empty())
         .map(|(_, value)| value.to_string())
-}
-
-/// 去掉地址里的 `用户:口令@`。
-fn without_user(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("//") else {
-        return url.to_string();
-    };
-    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let host = host.rsplit('@').next().unwrap_or(host);
-    format!("{scheme}//{host}{path}")
 }

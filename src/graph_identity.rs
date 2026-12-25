@@ -259,6 +259,24 @@ pub fn field_node_id(model_id: &str, column: &str) -> String {
     format!("field:{local}{separator}{column}")
 }
 
+/// 解释整张模型时，按扫描器实际分配的列标识查找，避免重复物理名覆盖首列。
+pub(crate) fn defined_fields(model: &crate::graph::Node) -> Vec<(String, &serde_json::Value)> {
+    use crate::ui_sources::TableIdentity;
+    let Some(meta) = model.meta.as_ref() else {
+        return Vec::new();
+    };
+    let local = model.id.strip_prefix("model:").unwrap_or(&model.id);
+    let identity = if is_table_file(local) || local.contains('|') {
+        TableIdentity::File
+    } else {
+        TableIdentity::Name
+    };
+    crate::ui_sources::columns(meta, identity)
+        .into_iter()
+        .map(|(column, dim)| (field_node_id(&model.id, &column), dim))
+        .collect()
+}
+
 /// 模型 `model_id` 中由 `definition`（`dimensions` 的一项）定义的列的节点 id。
 ///
 /// 表文件和页面里的数据流以数据库列名标识列，旧图以显示名标识。

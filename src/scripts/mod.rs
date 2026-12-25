@@ -78,3 +78,14 @@ impl ScriptCall {
 pub fn script_node_id(path: &str) -> String {
     format!("script:{path}")
 }
+
+/// 诊断与动作设置共用的地址：去掉查询串、片段和主机前的用户信息。
+pub(crate) fn public_api_url(url: &str) -> String {
+    let url = url.split(['?', '#']).next().unwrap_or_default().trim();
+    let Some((scheme, rest)) = url.split_once("//") else {
+        return url.to_string();
+    };
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = host.rsplit('@').next().unwrap_or(host);
+    format!("{scheme}//{host}{path}")
+}

@@ -71,7 +71,8 @@ pub struct IndexPlan {
 /// - 14：开关没有打开的条件、校验和设置不入图；禁用条件与显示条件分开；关闭弹窗指向弹窗；
 ///   更新与删除的数据范围、“或”过滤、控件标题、弹窗名称、提示文字、由接口等写入的参数入图；
 ///   绝对路径按项目标识解析；读不懂的文件跳过并记诊断。只影响绑定项目的图。
-const SCANNER_SEMANTICS_VERSION: u32 = 14;
+/// - 15：重算恢复或删除的坏文件的引用者，统一路径、列身份与输入别名，补全过滤依赖并清理接口地址。
+const SCANNER_SEMANTICS_VERSION: u32 = 15;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
@@ -401,6 +402,9 @@ struct FileScanDiagnostics {
     /// `#[serde(default)]` 让它们照常反序列化为 0（不需要 schema 版本升级）。
     #[serde(default)]
     parse_failed: usize,
+    /// 仅失败时写。若之前有依赖或诊断，复原时还需重建本文件自己的引用清单与诊断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_on_restore: Option<bool>,
     sample_unrecognized_location: Option<crate::output::Location>,
     sample_duplicate_location: Option<crate::output::Location>,
     /// 旧库 entry 没有以下两个字段，`#[serde(default)]` 读作 0 / None。
@@ -440,6 +444,7 @@ impl FileScanDiagnostics {
             unrecognized_container_key: counts.unrecognized_container_key,
             duplicate_component_id: counts.duplicate_component_id,
             parse_failed: counts.parse_failed,
+            refresh_on_restore: None,
             unresolved_reference: counts.unresolved_reference,
             sample_unresolved_reference_location: counts
                 .sample_unresolved_reference_location
@@ -539,16 +544,32 @@ fn per_file_scan_diagnostic_entry(
 /// 与 `per_file_scan_diagnostic_entry` 共用同一张 `scanner_entries` 表、同一条
 /// 「按 logical_path 覆盖」语义——所以下一轮解析成功时上面那个函数写的全零 entry
 /// 会自动把这条抹掉，不需要额外的清理路径。
-fn parse_failure_diagnostic_entry(failure: &ParseFailure) -> Result<(String, Vec<u8>)> {
+fn parse_failure_diagnostic_entry(
+    failure: &ParseFailure,
+    previous: Option<&[u8]>,
+) -> Result<(String, Vec<u8>)> {
     let counts =
         crate::scanner::spg::ScanDiagnostics::parse_failure(&failure.logical_path, &failure.reason);
-    let bytes =
-        serde_json::to_vec(&FileScanDiagnostics::from_scan(&counts)).with_context(|| {
-            format!(
-                "Failed to serialize parse failure diagnostics for {}",
-                failure.logical_path
+    let mut state = FileScanDiagnostics::from_scan(&counts);
+    if let Some(old) =
+        previous.and_then(|bytes| serde_json::from_slice::<FileScanDiagnostics>(bytes).ok())
+    {
+        state.refresh_on_restore = if old.parse_failed > 0 {
+            old.refresh_on_restore
+        } else {
+            Some(
+                !old.referenced_files.is_empty()
+                    || !old.occurrences.is_empty()
+                    || old.lacks_occurrences(),
             )
-        })?;
+        };
+    }
+    let bytes = serde_json::to_vec(&state).with_context(|| {
+        format!(
+            "Failed to serialize parse failure diagnostics for {}",
+            failure.logical_path
+        )
+    })?;
     Ok((failure.logical_path.clone(), bytes))
 }
 
@@ -560,7 +581,7 @@ fn logical_path_of(path: &Path, project_dir: &Path) -> String {
     path.strip_prefix(project_dir)
         .unwrap_or(path)
         .to_string_lossy()
-        .to_string()
+        .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 /// M59 codex 复审返修：把已落库的 per-file scanner 诊断与**当前文件集**对账，
@@ -578,12 +599,12 @@ fn logical_path_of(path: &Path, project_dir: &Path) -> String {
 ///    下来的 `FileState` 相同 ⇒ 文件不脏 ⇒ 不重新解析 ⇒ 覆盖机制不触发。
 ///    修好了，警告却还在。
 ///
-/// 第 2 类直接删 entry 而不重新解析，依据是本模块自己维持的不变量：
+/// 未绑定的图或没有依赖和诊断的独立表，第 2 类直接删 entry 而不重新解析，依据是：
 /// `FileState.file_hash` **只**从 `updates` 里写入，而 `updates` 只含解析成功的
 /// 文件。所以「hash 与已存 `FileState` 相同」本身就等价于「这份字节解析得通」。
 /// 反过来若强制重新解析，会把一个内容未变的文件推进 apply 路径、连带删除并重建
 /// 它的节点——在 §2.1 的跨文件边缺陷尚未修复前，那等于为了清一条警告去触发
-/// 一次真实的丢边。
+/// 一次真实的丢边。绑定的图由账本重建，恢复与删除都会通知引用者。
 ///
 /// **解码不出来的 entry 一律不碰**，哪怕它的路径已经不存在。损坏有它自己的响亮
 /// 信号（`runtime` 的 `SCANNER_DIAGNOSTICS_REFRESH_FAILED`）；本函数只做生命周期
@@ -638,15 +659,46 @@ fn extend_dirty_with_referrers(
     files: &[PathBuf],
     project_dir: &Path,
     discovered: &HashSet<String>,
+    ownership_enabled: bool,
 ) {
-    // `referenced_files` 里是正斜杠路径；Windows 上 `logical_path_of` 带平台分隔符，
-    // 比较前统一成正斜杠（与 `PageCatalog` 同一口径）。
+    // FileState 只记上次成功的内容。失败时引用者已经按坏文件重算过，即使原样恢复，
+    // 也必须通知它们。独立表的内容和账本没变，不应计作脏文件。
+    let mut candidates = Vec::new();
+    let mut failed = BTreeMap::new();
+    for (path, bytes) in entries {
+        let Ok(entry) = serde_json::from_slice::<FileScanDiagnostics>(bytes) else {
+            continue;
+        };
+        if ownership_enabled && entry.parse_failed > 0 {
+            failed.insert(path.as_str(), entry.refresh_on_restore.unwrap_or(false));
+        }
+        if !entry.referenced_files.is_empty() && discovered.contains(path) {
+            candidates.push((path, entry.referenced_files));
+        }
+    }
+    if !failed.is_empty() {
+        for (path, _, _) in &plan.dirty {
+            failed.remove(path.as_str());
+        }
+        for (path, _) in &plan.deleted {
+            failed.remove(path.as_str());
+        }
+        for (&path, &needs_refresh) in &failed {
+            if discovered.contains(path) && (needs_refresh || !path.ends_with(".tbl")) {
+                plan.dirty
+                    .push((path.to_string(), project_dir.join(path), None));
+            }
+        }
+    }
+    // 包含从未成功建过 FileState 的删除，以及哈希与上次成功时相同的恢复。
+    extend_dirty_with_ui_documents(plan, files, project_dir, !failed.is_empty());
     let is_table = |rel: &str| rel.ends_with(".tbl");
     let (changed_tables, mut changed_targets): (HashSet<String>, HashSet<String>) = plan
         .dirty
         .iter()
         .map(|(rel, _, _)| rel.replace('\\', "/"))
         .chain(plan.deleted.iter().map(|(rel, _)| rel.replace('\\', "/")))
+        .chain(failed.keys().map(|path| path.replace('\\', "/")))
         .filter(|rel| {
             is_table(rel) || rel.ends_with(".spg") || ScriptKind::from_path(rel).is_some()
         })
@@ -654,15 +706,6 @@ fn extend_dirty_with_referrers(
     if changed_targets.is_empty() && changed_tables.is_empty() {
         return;
     }
-    // 只解码一次，下面按轮扫描。
-    let candidates: Vec<(&String, Vec<String>)> = entries
-        .iter()
-        .filter(|(path, _)| discovered.contains(path.as_str()))
-        .filter_map(|(path, bytes)| {
-            let entry = serde_json::from_slice::<FileScanDiagnostics>(bytes).ok()?;
-            (!entry.referenced_files.is_empty()).then_some((path, entry.referenced_files))
-        })
-        .collect();
     // 不动点：被补进来的引用者本身也会被重解析，它的 Page 节点随旧节点一起被批删，
     // 指向它的边（引用者的引用者所有）同样要靠重解析补回，所以要传递闭包。
     //
@@ -715,8 +758,13 @@ fn extend_dirty_with_referrers(
 /// 它们的图内容取决于被引用的文件：表的列名对应关系、目标页面在不在、文件夹里有哪些页面。
 /// 被引用文件重写时，指向它的边也会随旧节点一起删掉。逐个反查引用者要另存一份依赖清单，
 /// 而这类文件数量少、解析快，整批重做更简单，也不会漏。
-fn extend_dirty_with_ui_documents(plan: &mut IndexPlan, files: &[PathBuf], project_dir: &Path) {
-    if plan.dirty.is_empty() && plan.deleted.is_empty() {
+fn extend_dirty_with_ui_documents(
+    plan: &mut IndexPlan,
+    files: &[PathBuf],
+    project_dir: &Path,
+    recovered_or_removed: bool,
+) {
+    if !recovered_or_removed && plan.dirty.is_empty() && plan.deleted.is_empty() {
         return;
     }
     let already_dirty: HashSet<&str> = plan.dirty.iter().map(|(rel, _, _)| rel.as_str()).collect();
@@ -782,6 +830,7 @@ fn read_contributions(
     failures: Vec<ParseFailure>,
     catalog: &PageCatalog,
     project: &UiProject<'_>,
+    previous: &[ScannerEntry],
 ) -> Result<FileContributions> {
     let scripts = ScriptProject::new(project);
     let mut read = FileContributions {
@@ -809,9 +858,18 @@ fn read_contributions(
             }
         }
     }
-    for failure in &read.failures {
-        let entry = parse_failure_diagnostic_entry(failure)?;
-        read.scanner_entries.push(entry);
+    if !read.failures.is_empty() {
+        let old: HashMap<_, _> = previous
+            .iter()
+            .map(|(path, data)| (path.as_str(), data.as_slice()))
+            .collect();
+        for failure in &read.failures {
+            let entry = parse_failure_diagnostic_entry(
+                failure,
+                old.get(failure.logical_path.as_str()).copied(),
+            )?;
+            read.scanner_entries.push(entry);
+        }
     }
     Ok(read)
 }
@@ -1173,20 +1231,6 @@ fn unix_millis(time: SystemTime) -> u64 {
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// 文件最后一次变动的时刻。改名替换、恢复修改时间都会更新 `ctime`，所以有它时一并看。
-#[cfg(feature = "grafeo-store")]
-fn changed_at(metadata: &std::fs::Metadata) -> std::io::Result<u64> {
-    let modified = unix_millis(metadata.modified()?);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let changed = metadata.ctime() * 1000 + metadata.ctime_nsec() / 1_000_000;
-        return Ok(modified.max(u64::try_from(changed).unwrap_or_default()));
-    }
-    #[cfg(not(unix))]
-    Ok(modified)
-}
-
 impl ScanBackend {
     #[cfg(feature = "grafeo-store")]
     fn open_grafeo_candidate(
@@ -1380,9 +1424,8 @@ impl ScanBackend {
                         pointer.path().display()
                     )
                 })?;
-                let db_name = candidate.name.split(".candidate-").next();
                 crate::grafeo_generation::remove_superseded_generations(
-                    db_name.unwrap_or_default(),
+                    &pointer,
                     &candidate.path,
                     next.generation,
                 );
@@ -2015,8 +2058,8 @@ impl ProjectIndexer {
             &files,
             project_dir,
             &discovered,
+            ownership_enabled,
         );
-        extend_dirty_with_ui_documents(&mut plan, &files, project_dir);
         // 旧语义版本留下的无文件 Page 占位：升级后的第一次扫描一并清掉。
         // ownership 路径由账本整体重建，不会留占位。
         let legacy_ghost_stubs = if ownership_enabled {
@@ -2059,7 +2102,13 @@ impl ProjectIndexer {
                 scanner_entries,
             } = if ownership_enabled {
                 let project = project_context(&files, project_dir, &provider, project_binding)?;
-                read_contributions(updates, parse_failures, &catalog, &project)?
+                read_contributions(
+                    updates,
+                    parse_failures,
+                    &catalog,
+                    &project,
+                    &scanner_entries_before,
+                )?
             } else {
                 let mut scanner_entries = Vec::new();
                 for update in &updates {
@@ -2068,7 +2117,7 @@ impl ProjectIndexer {
                     )?);
                 }
                 for failure in &parse_failures {
-                    scanner_entries.push(parse_failure_diagnostic_entry(failure)?);
+                    scanner_entries.push(parse_failure_diagnostic_entry(failure, None)?);
                 }
                 FileContributions {
                     updates,
@@ -2331,38 +2380,17 @@ impl ProjectIndexer {
 
     /// 当前生效的图是否由 `project_dir` 现在的内容建成。
     ///
-    /// 每次查询都要问一遍，所以先只看文件清单和变动时刻，有疑问才读内容；读内容得出的
-    /// 结论是准确的，只碰过时间戳的文件不算改动。
+    /// 工作树可能被替换为更早创建的副本。即便路径相同、时间都早于建图，
+    /// 也不能据此确认内容相同。与无变化构建复用带扫描语义版本的内容指纹。
     #[cfg(feature = "grafeo-store")]
     pub fn is_graph_current(project_dir: &Path, db_path: &Path) -> Result<bool> {
         use crate::grafeo_generation::{
-            ActivePointer, active_candidate_with_manifest, source_files_digest, source_paths_digest,
+            ActivePointer, active_candidate_with_manifest, source_files_digest,
         };
-        // 文件系统的时间比系统时钟粗，留出余量；多算进来的文件由内容判定
-        const CLOCK_MARGIN_MILLIS: u64 = 1_000;
-
         let pointer = ActivePointer::for_database(db_path);
         let (_, manifest) =
             active_candidate_with_manifest(&pointer).map_err(|err| anyhow!("{err}"))?;
         let files = Self::discover_sources(project_dir, true)?;
-        let paths: Vec<String> = files
-            .iter()
-            .map(|path| logical_path_of(path, project_dir))
-            .collect();
-        let paths_digest = source_paths_digest(paths.iter().map(String::as_str))
-            .map_err(|err| anyhow!("{err}"))?;
-        if manifest.source_paths_digest == Some(paths_digest)
-            && let Some(read_at) = manifest.sources_read_at
-        {
-            let mut is_untouched = true;
-            for path in &files {
-                let changed_at = changed_at(&std::fs::metadata(path)?)?;
-                is_untouched &= changed_at + CLOCK_MARGIN_MILLIS < read_at;
-            }
-            if is_untouched {
-                return Ok(true);
-            }
-        }
         let current = Self::content_fingerprints(&files, project_dir)?;
         let digest = source_files_digest(
             current
@@ -2510,8 +2538,8 @@ impl ProjectIndexer {
             &files,
             project_dir,
             &discovered,
+            ownership_enabled,
         );
-        extend_dirty_with_ui_documents(&mut plan, &files, project_dir);
         // 与 scan 同一套：旧语义版本留下的无文件占位随升级后的第一轮清掉。
         let legacy_ghost_stubs = if ownership_enabled {
             Vec::new()
@@ -2545,7 +2573,13 @@ impl ProjectIndexer {
             scanner_entries,
         } = if ownership_enabled {
             let project = project_context(&files, project_dir, &provider, project_binding)?;
-            read_contributions(updates, parse_failures, &catalog, &project)?
+            read_contributions(
+                updates,
+                parse_failures,
+                &catalog,
+                &project,
+                &scanner_entries_before,
+            )?
         } else {
             let mut scanner_entries = Vec::new();
             for update in &updates {
@@ -2554,7 +2588,7 @@ impl ProjectIndexer {
                 )?);
             }
             for failure in &parse_failures {
-                scanner_entries.push(parse_failure_diagnostic_entry(failure)?);
+                scanner_entries.push(parse_failure_diagnostic_entry(failure, None)?);
             }
             FileContributions {
                 updates,

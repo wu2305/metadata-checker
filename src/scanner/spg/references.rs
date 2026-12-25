@@ -74,31 +74,43 @@ pub(super) fn condition_targets(
     condition: &ConditionRecord,
     references: &PageReferences,
     sources: &[SourceExpression],
-) -> Result<Vec<ReferenceTarget>> {
-    let mut targets: Vec<ReferenceTarget> = Vec::new();
+) -> Result<Vec<(ReferenceTarget, String)>> {
+    let mut targets: Vec<(ReferenceTarget, String)> = Vec::new();
     if condition.raw_expr.trim().is_empty() {
         return Ok(targets);
     }
     let path = &condition.json_path;
     let not_read = || format!("the expression at {path} was not searched for references");
-    let mut add = |target: &ReferenceTarget| {
-        if !targets.contains(target) {
-            targets.push(target.clone());
+    let mut add = |target: &ReferenceTarget, location: &str| {
+        if !targets.iter().any(|(known, _)| known == target) {
+            targets.push((target.clone(), location.to_string()));
         }
     };
     if condition.owner_type == OwnerType::ModelSource {
-        let mut sources = sources.iter();
-        let found = sources.find(|expression| expression.json_path == *path);
-        // `raw_expr` 是「左值 运算符 右值」，以空格开头说明没有写左值，自然没有引用
-        if found.is_none() && !condition.raw_expr.starts_with(' ') {
-            anyhow::bail!(not_read());
+        // 同一过滤项可能有多个操作数。按完整的项路径归组，不能把相邻过滤项合并。
+        let clause = path.strip_suffix(".leftExp");
+        let mut read = false;
+        for expression in sources {
+            let location = &expression.json_path;
+            if location == path
+                || clause.is_some_and(|base| {
+                    location
+                        .strip_prefix(base)
+                        .is_some_and(|suffix| suffix.starts_with(".right"))
+                })
+            {
+                read |= location == path;
+                for (_, target) in &expression.references {
+                    add(target, location);
+                }
+            }
         }
-        for (_, target) in found.iter().flat_map(|found| &found.references) {
-            add(target);
+        if !read {
+            anyhow::bail!(not_read());
         }
     } else {
         for reference in references.at(path).with_context(not_read)? {
-            add(&reference.target);
+            add(&reference.target, path);
         }
     }
     Ok(targets)
@@ -109,10 +121,10 @@ pub(super) fn link_condition(
     graph: &mut dyn GraphWriteStore,
     condition_id: &str,
     condition: &ConditionRecord,
-    targets: &[ReferenceTarget],
+    targets: &[(ReferenceTarget, String)],
     scope: &PageScope<'_>,
 ) -> Result<()> {
-    for target in targets {
+    for (target, location) in targets {
         let symbol = target.symbol();
         let mut meta = json!({
             "reason": format!(
@@ -123,7 +135,7 @@ pub(super) fn link_condition(
             "actor_id": condition.condition_id,
             "operation": "DependsOn",
             "source_expr": condition.raw_expr,
-            "json_path": condition.json_path,
+            "json_path": location,
         });
         let nodes = match target {
             ReferenceTarget::Model { source, field } => {
