@@ -70,6 +70,8 @@ fn root_scoped_prefixes_resolve_outside_app_directories() {
 /// 应用可以按目录分组，也可以嵌套。当前应用取最内层，跨模块引用锚定项目根。
 #[test]
 fn nested_apps_have_independent_application_and_project_roots() {
+    use metadata_checker::ui_sources::{TableIdentity, UiProject};
+    let project = UiProject::new([], [], TableIdentity::File, |_| Ok(vec![]));
     let current = "sales/app/group/outer.app/inner.app/child/page.spg";
     for (reference, expected) in [
         (
@@ -87,6 +89,11 @@ fn nested_apps_have_independent_application_and_project_roots() {
         ("$ANA:/dash.spg", "sales/ana/dash.spg"),
         ("$data:/record.spg", "sales/data/tables/record.spg"),
     ] {
+        assert_eq!(
+            project.resolve_path(current, reference).expect("path"),
+            expected,
+            "{reference}"
+        );
         assert_eq!(
             resolve_reference_target(current, reference),
             Ok(expected.to_string()),

@@ -162,13 +162,11 @@ impl std::fmt::Display for ReferenceUnresolved {
     }
 }
 
-/// 在 `rel_path` 的各段里找 `app/<name>.app`，返回 `(app 目录之前的段数, .app 目录所在下标)`。
-///
-/// 只认「父段恰为 `app` 且本段以 `.app` 结尾」，这样无论扫描根是 `projects/xiaoshouyi`
-/// 还是更上一层都能定位到当前应用。
+/// 与 MetaUtils.getParentAppPath 一致，当前应用是最近一层 .app 目录。
+/// 应用可以放在分组目录里，子应用也可以嵌套在父应用里。
 pub(crate) fn locate_app_dir(segments: &[&str]) -> Option<usize> {
-    (1..segments.len())
-        .find(|&index| segments[index - 1] == "app" && segments[index].ends_with(".app"))
+    let (_, folders) = segments.split_last()?;
+    folders.iter().rposition(|part| part.ends_with(".app"))
 }
 
 /// 文件内容本身说不通，不是扫描器的错误；绑定项目的扫描跳过这个文件并报告。
@@ -185,7 +183,7 @@ impl std::error::Error for ContentProblem {}
 
 /// 推断项目根（根下并列 `app/`、`ana/`、`data/`）在 `rel_path` 里的位置，返回根之前的段。
 ///
-/// 在某个 `app/<name>.app` 之下时，根就是 `app` 之前的段；否则找第一个 `ana` / `data` 目录段
+/// 在应用里时，从最外层应用向上找项目的 `app` 目录；否则找第一个 `ana` / `data` 目录段
 /// （它们是根的同级目录，不是文件）。都找不到就无从推断，调用方按 `NoAppRoot` 处理，
 /// 不去猜一个根——猜错会造出磁盘上不存在的页面路径。
 pub(crate) fn locate_project_root<'a>(
@@ -193,7 +191,13 @@ pub(crate) fn locate_project_root<'a>(
     app_dir: Option<usize>,
 ) -> Option<&'a [&'a str]> {
     if let Some(index) = app_dir {
-        return Some(&segments[..index - 1]);
+        let outer = segments[..index]
+            .iter()
+            .position(|part| part.ends_with(".app"))
+            .unwrap_or(index);
+        if let Some(module) = segments[..outer].iter().rposition(|part| *part == "app") {
+            return Some(&segments[..module]);
+        }
     }
     let directory_count = segments.len().saturating_sub(1);
     (0..directory_count)
@@ -207,7 +211,7 @@ pub(crate) fn locate_project_root<'a>(
 /// - `$TAPP:/X` → 当前应用目录（`<root>/app/<当前>.app/`）下的 `X`
 /// - `$APP:/X` → `<root>/app/` 下的 `X`（跨应用引用，`X` 以 `<别的>.app/` 开头）
 /// - `$ANA:/X` → `<root>/ana/` 下的 `X`
-/// - `$DATA:/X` → `<root>/data/` 下的 `X`
+/// - `$DATA:/X` → `<root>/data/tables/` 下的 `X`
 /// - 无前缀 → 相对当前文件所在目录，`..` 与 `.` 归一
 ///
 /// 其余（`/` 开头的绝对路径、`$ICON:` 等未知前缀）一律返回 [`ReferenceUnresolved`]。
@@ -223,11 +227,11 @@ pub fn resolve_reference_target(
         // `$APP:` / `$ANA:` / `$DATA:` 以项目根为锚，不要求当前文件在某个应用之下；
         // `$TAPP:` 才必须有当前应用。
         let root_segments = locate_project_root(&segments, app_dir);
-        let base = match (prefix, app_dir, root_segments) {
+        let base = match (prefix.to_ascii_uppercase().as_str(), app_dir, root_segments) {
             ("$TAPP:", Some(index), _) => segments[..=index].join("/"),
             ("$APP:", _, Some(root)) => join_root_sibling(root, "app"),
             ("$ANA:", _, Some(root)) => join_root_sibling(root, "ana"),
-            ("$DATA:", _, Some(root)) => join_root_sibling(root, "data"),
+            ("$DATA:", _, Some(root)) => join_root_sibling(root, "data/tables"),
             ("$TAPP:", None, _) => return Err(ReferenceUnresolved::NoAppRoot { prefix: "$TAPP:" }),
             ("$APP:", _, None) => return Err(ReferenceUnresolved::NoAppRoot { prefix: "$APP:" }),
             ("$ANA:", _, None) => return Err(ReferenceUnresolved::NoAppRoot { prefix: "$ANA:" }),

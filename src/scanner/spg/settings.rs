@@ -139,6 +139,8 @@ impl<'v> PageSettings<'v> {
                     settings.remove(message);
                 }
             }
+            // 成功时默认关闭所在弹窗，和是否显示成功提示无关。
+            settings.entry("closeWhenSuccess").or_insert(json!(true));
             if let Some(url) = action.get("url").and_then(Value::as_str) {
                 settings.insert(
                     "url".to_string(),
