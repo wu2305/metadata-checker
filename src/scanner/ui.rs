@@ -576,11 +576,13 @@ impl Writer<'_, '_> {
             LinkVia::Action {
                 component,
                 action,
+                reference,
                 params,
             } => {
                 let actor = self.action_actor(component, action)?;
                 let mut meta = actor.meta("ActionNavigates", format!("Action opens '{name}'"));
                 meta.insert("target_model".to_string(), json!(name));
+                meta.insert("reference".to_string(), json!(reference));
                 let from = &actor.node_id;
                 self.edge(
                     from,

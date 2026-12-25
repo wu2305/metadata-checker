@@ -72,7 +72,8 @@ pub struct IndexPlan {
 ///   更新与删除的数据范围、“或”过滤、控件标题、弹窗名称、提示文字、由接口等写入的参数入图；
 ///   绝对路径按项目标识解析；读不懂的文件跳过并记诊断。只影响绑定项目的图。
 /// - 15：重算恢复或删除的坏文件的引用者，统一路径、列身份与输入别名，补全过滤依赖并清理接口地址。
-const SCANNER_SEMANTICS_VERSION: u32 = 15;
+/// - 16：看板和报表的跳转边带上文件里写的原始引用（`reference`）。
+const SCANNER_SEMANTICS_VERSION: u32 = 16;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
