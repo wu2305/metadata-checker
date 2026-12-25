@@ -59,6 +59,12 @@ impl Project {
         answer["rows"].clone()
     }
 
+    /// 只查当前生效的图，不触发扫描。
+    fn warns_before_rebuild(&self, dir: &str) -> bool {
+        let result = self.run(DB, &["--project-dir", dir, "--gql", ORIGINS]);
+        result["warnings"].to_string().contains("--build-graph")
+    }
+
     fn broken_source(&self) {
         self.write("src.tbl", json!({}));
         std::fs::write(self.0.join("project/src.tbl"), "{").expect("broken source");
@@ -107,7 +113,9 @@ fn restoring_the_original_bytes_restores_downstream_lineage() {
     p.broken_source();
     assert!(p.build(DB).contains(PARSE));
     p.write("src.tbl", table("id"));
+    assert!(p.warns_before_rebuild("project"), "上次失败时已重算引用者");
     assert!(!p.build(DB).contains(PARSE));
+    assert!(!p.warns_before_rebuild("project"));
     p.build("fresh.grafeo");
     assert_eq!(p.rows("fresh.grafeo", ORIGINS), expected);
     assert_eq!(p.rows(DB, ORIGINS), expected);
@@ -126,6 +134,10 @@ fn deleting_an_initially_broken_table_invalidates_dependents() {
     );
     assert!(p.build(DB).contains(PARSE));
     std::fs::remove_file(p.0.join("project/src.tbl")).expect("remove fixture");
+    assert!(
+        p.warns_before_rebuild("project"),
+        "首次解析失败的文件没有成功指纹"
+    );
     assert!(p.build("fresh.grafeo").contains(UNRESOLVED));
     let report = p.build(DB);
     assert!(report.contains(UNRESOLVED) && !report.contains(PARSE));
@@ -136,6 +148,30 @@ fn deleting_an_initially_broken_table_invalidates_dependents() {
         ),
         json!([])
     );
+}
+
+/// 项目绑定不变、字节完全相同，扫描根目录的旧别名不应让绝对路径继续命中。
+#[test]
+fn changing_the_project_folder_invalidates_absolute_references() {
+    let p = Project::new("relocate");
+    p.write("src.tbl", table("id"));
+    let mut out = table("id");
+    out["dataFlow"] = json!({"nodes":{"n":feed("/project/src.tbl","source","id")}});
+    p.write("out.tbl", out);
+    p.build(DB);
+    assert_eq!(
+        p.rows(DB, ORIGINS),
+        json!([["field:out.tbl|ID", "field:src.tbl|ID"]])
+    );
+    std::fs::rename(p.0.join("project"), p.0.join("other")).expect("rename");
+    let args = ["--project-dir", "other", "--build-graph"];
+    p.run("fresh.grafeo", &args);
+    assert_eq!(p.rows("fresh.grafeo", ORIGINS), json!([]));
+    assert!(p.warns_before_rebuild("other"));
+    let report = p.run(DB, &args);
+    assert!(report.to_string().contains(UNRESOLVED), "{report}");
+    assert_eq!(p.rows(DB, ORIGINS), p.rows("fresh.grafeo", ORIGINS));
+    assert!(!p.warns_before_rebuild("other"));
 }
 
 /// M3：失效的输入别名不能被第一个同名列替代。
@@ -249,6 +285,57 @@ fn explain_sees_both_renamed_union_inputs() {
         .collect();
     sources.sort_unstable();
     assert_eq!(sources, ["field:a.tbl|ID", "field:b.tbl|ID"]);
+}
+
+/// 并集映射按平台存成大写，隐藏行不参与匹配；上游别名只有唯一可见行时才能回退。
+#[test]
+fn union_rows_use_visible_case_insensitive_unambiguous_mappings() {
+    let p = Project::new("union-map");
+    for (file, fields) in [("a.tbl", ["id", "amount"]), ("b.tbl", ["code", "id"])] {
+        p.write(
+            file,
+            json!({"dimensions":fields.map(|name|json!({"name":name,"dbfield":name}))}),
+        );
+    }
+    let branch = |file: &str, alias: &str, fields: [&str; 2]| {
+        json!({
+            "type":"ModelTable","moduleTablePath":file,"alias":alias,
+            "fields":fields.map(|name|json!({"name":name,"dbfield":name,"inputField":name}))
+        })
+    };
+    let scan = |alias: &str, rows: Value| {
+        p.write(
+            "out.tbl",
+            json!({"dimensions":[{"name":"key","dbfield":"K"}],"dataFlow":{"nodes":{
+                "a":branch("a.tbl","A",["id","amount"]),
+                "b":branch("b.tbl","B",["code","id"]),
+                "u":{"type":"Union","alias":"U","inputNodes":["a","b"],"unionMapArray":rows,
+                     "fields":[{"name":"key","dbfield":"K","inputNode":alias,"inputField":"id"}]}
+            }}}),
+        );
+        p.build(DB)
+    };
+    let first = json!({"values":["ID","CODE"],"visible":true});
+    let second = json!({"values":["AMOUNT","ID"],"visible":true});
+    let hidden = json!({"values":["amount","id"],"visible":false});
+    let expected = json!([
+        ["field:out.tbl|K", "field:a.tbl|id"],
+        ["field:out.tbl|K", "field:b.tbl|code"]
+    ]);
+    for (alias, rows) in [
+        ("A", json!([second, first])),
+        ("earlier", json!([hidden, first])),
+    ] {
+        let report = scan(alias, rows);
+        assert_eq!(p.rows(DB, ORIGINS), expected, "{report}");
+    }
+    let left = json!({"values":["id","code"],"visible":true});
+    let right = json!({"values":["amount","id"],"visible":true});
+    for rows in [json!([left, right]), json!([right, left]), json!([hidden])] {
+        let report = scan("earlier", rows);
+        assert_eq!(p.rows(DB, ORIGINS), json!([]), "{report}");
+        assert!(report.contains(UNRESOLVED), "{report}");
+    }
 }
 
 /// M5：使用本机分隔符发现子目录时，账本和对象 id 也必须对应。

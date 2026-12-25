@@ -353,6 +353,16 @@ fn web_api_calls_link_to_the_script_and_function() {
             "/demo/app/shop.app/API/save.action?x=${p}&method=list",
             "list",
         ),
+        (
+            "fragment",
+            "/demo/app/shop.app/API/save.action#tab?method=list",
+            "execute",
+        ),
+        (
+            "query-fragment",
+            "/demo/app/shop.app/API/save.action?method=list#tab",
+            "list",
+        ),
         ("no-extension", "/demo/app/shop.app/API/save", "execute"),
         ("encoded", encoded, "execute"),
     ] {
