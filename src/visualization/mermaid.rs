@@ -157,6 +157,7 @@ impl MermaidRenderer {
             NodeKind::Condition => format!("{}{{\"{}\"}}", id, label),
             NodeKind::Diagnostic => format!("{}[\"{}\"]", id, label),
             NodeKind::Script => format!("{}[/\"{}\"/]", id, label),
+            NodeKind::Step => format!("{}([\"{}\"])", id, label),
             NodeKind::Component => format!("{}[\"{}\"]", id, label),
         }
     }

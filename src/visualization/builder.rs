@@ -766,6 +766,8 @@ impl VisualGraphBuilder {
             NodeKind::Action
         } else if node_id.starts_with("script:") || node_id.starts_with("Script") {
             NodeKind::Script
+        } else if node_id.starts_with("step:") {
+            NodeKind::Step
         } else if edge_type
             .as_ref()
             .map(|s| s.contains("Condition"))
@@ -786,6 +788,7 @@ impl VisualGraphBuilder {
             "field" => NodeKind::Field,
             "action" => NodeKind::Action,
             "script" => NodeKind::Script,
+            "step" => NodeKind::Step,
             "condition" => NodeKind::Condition,
             _ => NodeKind::Component,
         }

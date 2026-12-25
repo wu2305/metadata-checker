@@ -293,7 +293,7 @@ fn intent_edge_weights(intent: TraversalIntent, edge_type: &EdgeType) -> (f64, f
         TraversalIntent::ValueSource => match edge_type {
             EdgeType::Reads => (1.0, 0.25),
             EdgeType::FieldAlias => (0.9, 0.9),
-            EdgeType::DependsOn => (0.9, 0.25),
+            EdgeType::DependsOn | EdgeType::DerivesFrom => (0.9, 0.25),
             EdgeType::DataflowInput
             | EdgeType::DataflowInternal
             | EdgeType::DataflowOutput
@@ -304,7 +304,7 @@ fn intent_edge_weights(intent: TraversalIntent, edge_type: &EdgeType) -> (f64, f
         TraversalIntent::Availability => match edge_type {
             EdgeType::Reads => (1.0, 0.25),
             EdgeType::FieldAlias => (0.85, 0.85),
-            EdgeType::DependsOn => (0.9, 0.25),
+            EdgeType::DependsOn | EdgeType::DerivesFrom => (0.9, 0.25),
             EdgeType::DataflowInput
             | EdgeType::DataflowInternal
             | EdgeType::DataflowOutput
@@ -357,7 +357,9 @@ fn intent_edge_weights(intent: TraversalIntent, edge_type: &EdgeType) -> (f64, f
             | EdgeType::ActionLoadsData
             | EdgeType::DependsOn
             | EdgeType::ExecutesScript
-            | EdgeType::LinksScript => (0.5, 0.5),
+            | EdgeType::LinksScript
+            | EdgeType::DerivesFrom
+            | EdgeType::DimensionTable => (0.5, 0.5),
             EdgeType::UiToTable => (0.0, 0.0),
         },
     }

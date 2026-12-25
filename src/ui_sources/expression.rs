@@ -12,6 +12,9 @@ const KEYWORDS: [&str; 17] = [
     "BETWEEN", "TRUE", "FALSE", "DISTINCT", "AS",
 ];
 
+/// 写成单词的比较符，后面跟着要比较的值。不能当关键字：列也可以叫这些名字。
+const WORD_OPERATORS: [&str; 3] = ["CONTAINS", "STARTSWITH", "ENDSWITH"];
+
 /// 词法单元；关心的只有名称，其余只用来判断名称的上下文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
@@ -52,7 +55,13 @@ pub fn names(expression: &str) -> Result<Vec<NameUse>, String> {
             let is_keyword = KEYWORDS
                 .iter()
                 .any(|keyword| keyword.eq_ignore_ascii_case(word));
-            if tokens.get(index) == Some(&Token::Symbol('(')) || (is_bare && is_keyword) {
+            let is_operator = WORD_OPERATORS
+                .iter()
+                .any(|operator| operator.eq_ignore_ascii_case(word))
+                && matches!(tokens.get(index), Some(Token::Literal | Token::Name(..)));
+            if tokens.get(index) == Some(&Token::Symbol('('))
+                || (is_bare && (is_keyword || is_operator))
+            {
                 continue;
             }
         }

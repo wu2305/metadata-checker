@@ -71,6 +71,7 @@ A data model: a table file (.tbl, which may hold a dataflow), a source of one pa
   - `landed` (bool): Only present, and false, on an un-landed dataflow: a .tbl dataflow with an empty dbTableName, which fetches data on the fly and has no stored table (and no OutputsTo edge).
   - `dimensions` (array): Array of all field definitions, dimensions first and then measures (name, dbfield, dataType, isDimension, length).
   - `embeddedIn` (string): Page name, on a dataflow embedded in a page.
+  - `settings` (object): Table file: how the table is loaded, updated and checked, with the file's own names: primaryKeys, extractDataEnabled, extractMethod (Merge, ...), mergeData, mergeIgnoreFields, incrementSortField, periodType, slowChangeMethod, lastUpdateTime and lastUpdateUser (columns filled on every change), sorts, hierarchies, auditRules, ...
   - `aliasMap` (object): Dataflow: alias to table mapping.
   - `internalDeps` (object): Dataflow: dependencies between internal nodes.
   - `nodeFields` (object): Dataflow: fields per internal node.
@@ -85,7 +86,7 @@ A data model: a table file (.tbl, which may hold a dataflow), a source of one pa
 
 A table field, or a non-table symbol: a page parameter, a user property or a system variable.
 
-- id: field:<path of the .tbl file>|<dbfield> (a column of a table; name holds the display name) | field:<page path>|<source id>.<dbfield> (a column used through, or defined by, a source of one page) | field:<path of the .tbl file>|* and field:<page path>|<source id>.* (stand for all columns; target of loadData-style writes) | field:<model>.<display name> (only in a redb graph scanned without a project binding; see the Model notes) | param:<page path>|<param name> | param:<page name>/<param name> (legacy link parameter; not emitted by the current scanner) | user:<namespace>.<name> (the part after $; the namespace is usually user, but =$project.name gives user:project.name) | system:<name>
+- id: field:<path of the .tbl file>|<dbfield> (a column of a table; name holds the display name) | field:<page path>|<source id>.<dbfield> (a column used through, or defined by, a source of one page) | field:<path of the .tbl file>|* and field:<page path>|<source id>.* (stand for all columns; target of loadData-style writes) | field:<model>.<display name> (only in a redb graph scanned without a project binding; see the Model notes) | param:<page path>|<param name> | param:<path of the .tbl file>|<param name> (a parameter a table or dataflow declares) | param:<page path>|<source id>.<param name> (a parameter of a dataflow defined in a page) | param:<page name>/<param name> (legacy link parameter; not emitted by the current scanner) | user:<namespace>.<name> (the part after $; the namespace is usually user, but =$project.name gives user:project.name) | system:<name>
 - path: The path of the model the field belongs to (the .tbl path for field:, or the .spg path for a field of a dataflow embedded in a page), the page path for param:, and 'system' for user: and system:.
 - meta keys (open: other keys can occur):
   - `kind` (string): param | user_property | system_var on non-table symbols; implicit on the model's totalRowCount__ field.
@@ -95,6 +96,8 @@ A table field, or a non-table symbol: a page parameter, a user property or a sys
   - `isDimension` (bool): Whether the field is a dimension; false on a measure.
   - `param_id` (string): On a declared page parameter: the internal id (param1) that expressions on the page use for it. The node is named by the parameter's name, which is what other pages pass.
   - `declared` (bool): On a page parameter: true when the page declares it. False means another page passes a parameter that a dashboard or report does not have; absent when it is not known.
+  - `defaultValue` (any): On a parameter of a table or dataflow: the value used when none is passed; may hold ${...}.
+  - `desc` (any): Description, as written in the file.
   - `length` (number or null): Declared length; null on some dimensions copied from a page-embedded dataflow.
   - `description` (string): Field description.
   - `inputField` (string): Dataflow: upstream input field.
@@ -152,17 +155,23 @@ An action configured on a component (click handler and similar).
 
 An expression with a semantic role: a component's exp / visibleCondition / disableCondition, an action's condition or conditionExp, or a model filter clause. On dashboards and reports every expression is one: data items, report cells, filters, sorts, style rules, ${...} text macros and custom fields.
 
-- id: cond:<page path>|<component id>#<property>#<n> (component expression; n is the occurrence index) | cond:<page path>|<component id>#<action id>#conditionExp (action conditionExp) | cond:<page path>|<component id>#<action id>#condition (action condition) | cond:<page path>|<source id>#filter#<n>#exp (model filter expression) | cond:<page path>|<source id>#filter#<n>#clause (model filter clause) | cond:<report path>|<sheet id>#<cell address>#0 (formula of a report cell, for example main#C5#0) | cond:<dashboard or report path>|<component id>#<property path>#<n> (any other expression on a component, for example kpi1#measure#0, or main#C5.filters#1 on a cell) | cond:<dashboard or report path>|<component id>#<action id>.<property path>#<n> (expression inside an action) | cond:<dashboard or report path>|<source id>#customFields.<column>#0 (custom field defined on a source) | cond:<dashboard or report path>|$page#<property path>#<n> (expression that belongs to no component)
-- path: The page path the condition lives in.
+- id: cond:<page path>|<component id>#<property>#<n> (component expression; n is the occurrence index) | cond:<page path>|<component id>#<action id>#conditionExp (action conditionExp) | cond:<page path>|<component id>#<action id>#condition (action condition) | cond:<page path>|<source id>#filter#<n>#exp (model filter expression) | cond:<page path>|<source id>#filter#<n>#clause (model filter clause) | cond:<report path>|<sheet id>#<cell address>#0 (formula of a report cell, for example main#C5#0) | cond:<dashboard or report path>|<component id>#<property path>#<n> (any other expression on a component, for example kpi1#measure#0, or main#C5.filters#1 on a cell) | cond:<dashboard or report path>|<component id>#<action id>.<property path>#<n> (expression inside an action) | cond:<dashboard or report path>|<source id>#customFields.<column>#0 (custom field defined on a source) | cond:<path of the .tbl file>|<step id>#<filter, join, update.set, update.where or column.<dbfield>>#<n> (expression in a dataflow step; n counts from 0) | cond:<path of the .tbl file>|$table#<column.<dbfield>, default.<dbfield> or dataFilter>#0 (expression of the table itself) | cond:<page path>|<source id>.<step id>#... (the same in a dataflow defined in a page, dashboard or report) | cond:<page path>|<source id>#<customFields.<column> or params.<param>>#0 (custom field, or value passed to a parameter, of a page source) | cond:<dashboard or report path>|$page#<property path>#<n> (expression that belongs to no component)
+- path: The page or table file the condition lives in.
 - meta keys:
-  - `condition_type` (string, always present): What kind of expression this is: FieldExp, VisibleCondition, SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro.
-  - `effect_type` (string, always present): What the expression controls (for example Compute, Show, Filter, Sort, Style, Display).
+  - `condition_type` (string, always present): What kind of expression this is: FieldExp, VisibleCondition, SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro. In tables and dataflows: StepFilter, JoinCondition, ComputedColumn, AggregateColumn, SplitColumn, PivotColumn, UnpivotColumn (the columns or fixed values it takes, one per new row), UpdateAssignment, UpdateCondition, TableColumnExp, TableFilter and ColumnDefault. On page sources: CustomFieldExp and SourceParam.
+  - `effect_type` (string, always present): What the expression controls (for example Compute, Show, Filter, Join, Write, Default, Sort, Style, Display).
   - `subject_type` (string, always present): Type of the owner.
   - `raw_expr` (string, always present): The expression as written.
-  - `normalized_expr` (string, always present): The expression after symbol normalisation. On dashboards and reports: source ids replaced by table names and column names by field names.
-  - `json_path` (string, always present): Location inside the page JSON.
+  - `normalized_expr` (string, always present): The expression after symbol normalisation. On dashboards and reports: source ids replaced by table names and column names by field names. In tables and dataflows: names replaced by [table].[column] when they stand for one table column.
+  - `json_path` (string, always present): Location inside the page or table JSON.
   - `owner_type` (string, always present): Type of the owner.
-  - `owner_id` (string, always present): Id of the owner within the page.
+  - `owner_id` (string, always present): Id of the owner within the page or table.
+  - `step` (string): Dataflow: alias of the step the expression is in.
+  - `column` (string): Tables and dataflows: display name of the column the expression computes or fills.
+  - `join_type` (string): JoinCondition: LeftJoin, InnerJoin, AntiJoin (rows of the left input without a match), SemiJoin, FullJoin.
+  - `left` (string): JoinCondition: alias of the left input.
+  - `right` (string): JoinCondition: alias of the right input.
+  - `split` (object): SplitColumn: how the source column is cut into parts.
   - `referenced_symbols` (array, always present): Array of symbols (model:..., component:..., param:...) the expression references. On dashboards and reports also cell:<address or range>, item:<data item id>, option:<column of the option list's table> and user:<property>.
   - `property` (string): Dashboards and reports: the property path that holds the expression (measure, title.value, C5.filters, ...).
   - `item_id` (string): Id of the data item (compField1, ...) the expression is on.
@@ -191,6 +200,29 @@ A script file: a backend Nashorn script (<name>.action.ts) or a project's fronte
   - `parse_error` (string): Set when the script has a syntax error; entry_names, bindings and imports are then unknown and absent.
 - notes: Written only for a graph bound to a project (--project-ref). The scan lists scripts and who calls them, but does not read what a script does; a script with no further edges is not known to be free of side effects.
 
+### Step
+
+One step of a dataflow: it reads a table, or joins, filters, computes, groups, stacks or updates what its inputs deliver.
+
+- id: step:<path of the .tbl file>|<step id> | step:<page path>|<source id>.<step id> (a dataflow defined in a page, dashboard or report)
+- path: The file that defines the dataflow.
+- meta keys:
+  - `step_type` (string, always present): ModelTable (reads a table file), DbTable (reads a database table), Sql, FileInput, Script, Select (computes and cleans columns), Join, Union, Agg (groups), Distinct (keeps one row per key), RowToCol (turns kinds of rows into columns), ColToRow (turns columns into rows), Update, Output (the result).
+  - `order` (number, always present): Position in the dataflow, from 1; every input comes before the step that uses it.
+  - `comment` (string): Comment the author wrote on the step.
+  - `joins` (array): Join: array of {type, left, right}, in order; left and right are step names. The conditions are the JoinCondition nodes.
+  - `union_type` (any): Union: how the branches are combined, as written.
+  - `group_by` (array): Agg and RowToCol: names of the grouping columns.
+  - `distinct_by` (array): Distinct: columns that must differ between rows.
+  - `keep_first_by` (array): Distinct: sort order (column and asc or desc) that decides which of the duplicate rows stays: the first one.
+  - `sql` (string): Sql: the statement.
+  - `datasource` (string): Sql: data source the statement runs on.
+  - `file_name` (string): FileInput: name of the file.
+  - `script_name` (string): Script: name of the script; see LinksScript on the model.
+  - `changes` (array): Changes to columns that are not formulas, in the file's own form: Refactor (rename, type), Trim, DeleteSpechars, SubString, RemoveField, ...
+  - `unused` (bool): Only present, and true, on a step the Output does not use; it has no effect on the result.
+- notes: The node's name is the step's alias, which expressions use as [alias].[column]. To read a dataflow: MATCH (m)-[:Contains]->(s) for the steps, sort by order in meta, and follow (c)-[:DependsOn]->(s) back to the filters, joins and formulas (Condition nodes) of a step. The filter of a step applies to its output. For one column, start from DerivesFrom instead. The columns inside a dataflow are not nodes, only its output columns are. Written only for a graph bound to a project (--project-ref).
+
 ## Edge types
 
 ### UiToTable
@@ -208,12 +240,13 @@ A dashboard or report has a data source: a table, or a dataflow defined inside t
 
 ### Contains
 
-Structural containment: page contains component, component contains component, model contains field.
+Structural containment: page contains component, component contains component, model contains field, dataflow contains step.
 
-- endpoints: Page -> Component; Ui -> Component; Component -> Component; Model -> Field
+- endpoints: Page -> Component; Ui -> Component; Component -> Component; Model -> Field; Model -> Step
 - field_path: never set (Not set.)
 - meta: none
 - produced by:
+  - `scanner/flow.rs::write_flow_logic`: A table file, or a dataflow defined in a page, dashboard or report: model -> each parameter it declares, and each step of its dataflow.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: Second pass over the page's components: page -> every component, and parent component -> nested component (one Component parent each).
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A dataflow embedded in the page: model -> each of its dimension fields; a model with a filter also contains the implicit field totalRowCount__ (the totalRowCount__ edge is missing when the model node does not exist yet at that point, see DependsOn).
   - `scanner/spg.rs::ensure_model_field`: Every model.field a page expression touches: page source -> field, and table -> column when the table has that column.
@@ -372,9 +405,9 @@ A link action opens another page.
 
 ### PassesParam
 
-A link action passes a value into a parameter of the target page.
+A value is passed into a parameter: by a link action to the target page, or by a page source to the table or dataflow it reads.
 
-- endpoints: Action -> Field; Component -> Field
+- endpoints: Action -> Field; Component -> Field; Condition -> Field
 - field_path: always set (The value expression being passed (for example =model1.fieldA), not a model.field path.)
 - meta keys:
   - `actor_kind` (string): action | component (an embedding component).
@@ -387,7 +420,8 @@ A link action passes a value into a parameter of the target page.
 - produced by:
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A link action with a resolved target page: one Action -> param:<page path>|<param> edge per data entry. The endpoint shares identity with reads and assignments of that parameter on the target page.
   - `scanner/ui.rs::process_ui_document`: The same for a link action on a dashboard or report, and for the query string of an iframe that embeds a scanned page.
-- when absent: Only link actions that carry parameters and whose target resolves produce it.
+  - `scanner/spg/source_logic.rs::write_source_logic`: A page source that sets a parameter of its table or dataflow: Condition (condition_type SourceParam, the value) -> param:<table path>|<param> or param:<page path>|<source id>.<param>. The Condition's DependsOn edges name the components and page parameters the value comes from.
+- when absent: Only link actions that carry parameters and whose target resolves produce it. A parameter the table does not declare is a SCANNER_UNRESOLVED_REFERENCE occurrence. On dashboards and reports the parameters of a source are not read.
 
 ### ActionSetsParam
 
@@ -490,8 +524,8 @@ A component embeds another page (composition, not a user navigation).
 
 Overloaded edge. operation = DependsOn: an expression depends on an upstream symbol (component value or property, parameter, user property, system variable, model field). operation = Conditions: a Condition node points at the owner it belongs to (Condition -> owner).
 
-- endpoints: Component -> Component; Component -> Field; Condition -> Action; Condition -> Component; Condition -> Condition; Condition -> Field; Condition -> Model; Condition -> Ui
-- field_path: always set (For operation = DependsOn: the referenced symbol (for example comp:input2.value, param:param1, $user.id; model:model1.INCOME on a dashboard expression, as written there). For operation = Conditions: the json_path of the condition.)
+- endpoints: Component -> Component; Component -> Field; Condition -> Action; Condition -> Component; Condition -> Condition; Condition -> Field; Condition -> Model; Condition -> Step; Condition -> Ui
+- field_path: always set (For operation = DependsOn: the referenced symbol (for example comp:input2.value, param:param1, $user.id; model:model1.INCOME on a dashboard expression, as written there). On an expression of a table or dataflow the symbol is the name as written there ([alias].[column], joined with dots). For operation = Conditions: the json_path of the condition.)
 - meta keys:
   - `actor_kind` (string): component | condition.
   - `actor_id` (string): Component id or condition id.
@@ -510,6 +544,7 @@ Overloaded edge. operation = DependsOn: an expression depends on an upstream sym
 - produced by:
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A component expression that references another component (value or property), a parameter, a user property or a system variable: Component -> that symbol, operation DependsOn.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: Every Condition node: Condition -> its owner (component, action or model source), operation Conditions.
+  - `scanner/flow.rs::write_flow_logic`: Every filter, join and formula of a table or dataflow: Condition -> the step or table it belongs to (operation Conditions), and -> what each name in it stands for (operation DependsOn). A name is followed back through the steps: to the table column it was read from, or to the Condition that computed it on the way, or to a step whose content is not visible column by column (Sql, Script, FileInput, DbTable).
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: Every symbol a Condition references (component, param, model, user, system): Condition -> that symbol, operation DependsOn.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A model source filter: Condition -> the model's implicit field totalRowCount__, operation DependsOn.
   - `scanner/ui.rs::process_ui_document`: Every expression on a dashboard or report: Condition -> its owner (component, action, or the page for source filters and custom fields), operation Conditions; and Condition -> every field, model, component, parameter and user property it names, operation DependsOn. Condition -> Condition is a report cell that uses another cell, or an expression that uses a custom field or a data item of the same component.
@@ -528,7 +563,7 @@ Dataflow lineage: a model takes another model as input (Model -> its input model
   - `scanner/tbl.rs::process_tbl_file_from_string`: A dataflow .tbl: each node's moduleTablePath, and each entry of properties.depends, becomes DataflowInput to that table file.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A dataflow embedded in a page: each node's moduleTablePath. A dwtable page source: local model -> the physical table it is bound to.
   - `scanner/ui.rs::process_ui_document`: A dataflow defined inside a dashboard or report: each node's moduleTablePath whose table file was scanned.
-- when absent: A path that leads to no scanned .tbl file produces no edge; the scan records it as SCANNER_UNRESOLVED_REFERENCE. Model-level only: field-level lineage is not stored (see FieldAlias and the --explain verb).
+- when absent: A path that leads to no scanned .tbl file produces no edge; the scan records it as SCANNER_UNRESOLVED_REFERENCE. Model-level only; for columns see DerivesFrom, for the steps in between see DataflowInternal.
 
 ### DataflowOutput
 
@@ -588,9 +623,38 @@ Declared in the enum, never written by the scanner. Parameter assignment is stor
 
 ### DataflowInternal
 
-Declared in the enum, never written by the scanner. Dataflow internals live in the Model node's meta (nodeFields, internalDeps, ...).
+What a dataflow step takes as input: another step of the same dataflow, a table file, or a table in a database (Step -> its input).
 
-- emitted by the scanner: no
+- endpoints: Step -> Step; Step -> Model
+- field_path: set on some edges (For a table: its path or name as written. Absent between steps.)
+- meta keys:
+  - `position` (number, always present): Position among the inputs, from 1. A LeftJoin keeps all rows of its left input; read which one that is from joins on the Step.
+- produced by:
+  - `scanner/flow.rs::write_flow_logic`: Every step of every dataflow.
+- when absent: A step that reads nothing from the project (Sql, FileInput) has none. A table path that leads to no scanned file gives no edge; it is a SCANNER_UNRESOLVED_REFERENCE occurrence.
+
+### DerivesFrom
+
+Where the value of a dataflow's output column comes from (output column -> source). It skips the steps in between.
+
+- endpoints: Field -> Field; Field -> Condition; Field -> Step
+- field_path: always set (<step alias>.<column> at which the value enters the dataflow or is computed. It tells two reads of the same table apart. For a table's own formula: the column name.)
+- meta: none
+- produced by:
+  - `scanner/flow.rs::write_flow_logic`: Column -> table column: the value is passed on unchanged (it may be renamed, cleaned or converted on the way, see changes on the Step). Column -> Condition: a formula, aggregation, split or pivot computes it; the Condition's DependsOn edges lead on. Column -> Step: it comes out of an Sql, Script, FileInput or DbTable step.
+  - `scanner/spg/source_logic.rs::write_source_logic`: A custom field of a page source -> the Condition that computes it.
+- when absent: A column stored in a database table without a dataflow has none. A column with several edges is filled from several places: the branches of a Union, or joined inputs. A broken column gives none and is a SCANNER_UNRESOLVED_REFERENCE occurrence.
+
+### DimensionTable
+
+The column holds keys of this dimension table (column -> table). An expression such as [customer].[phone] looks the phone up there.
+
+- endpoints: Field -> Model
+- field_path: always set (Path of the dimension table as written.)
+- meta: none
+- produced by:
+  - `scanner/flow.rs::write_flow_logic`: Every column of a table file or dataflow with a dimensionPath whose table file was scanned.
+- when absent: The column names no dimension table, or its path leads to no scanned file (a SCANNER_UNRESOLVED_REFERENCE occurrence).
 
 ### ExecutesScript
 

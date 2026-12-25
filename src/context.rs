@@ -15,8 +15,11 @@ fn generate_next_queries(
     node_type: &crate::graph::NodeType,
     depth: usize,
 ) -> Vec<String> {
-    // `--explain` 不解读 Script 节点（直接报错并指向 `--gql`），所以不把它当后续查询推荐。
-    let mut queries = if matches!(node_type, crate::graph::NodeType::Script) {
+    // `--explain` 不解读 Script、Step 节点（直接报错并指向 `--gql`），所以不把它当后续查询推荐。
+    let mut queries = if matches!(
+        node_type,
+        crate::graph::NodeType::Script | crate::graph::NodeType::Step
+    ) {
         Vec::new()
     } else {
         vec![format_next_query(
@@ -43,8 +46,8 @@ fn generate_next_queries(
                 }
             }
         }
-        // 脚本节点没有页面/模型级的后续查询；用 `--gql` 查指向它的边
-        crate::graph::NodeType::Script => {}
+        // 脚本和加工步骤没有页面/模型级的后续查询；用 `--gql` 查它们的边
+        crate::graph::NodeType::Script | crate::graph::NodeType::Step => {}
         crate::graph::NodeType::Model | crate::graph::NodeType::Field => {
             if node_id.starts_with("field:") {
                 if let Some((model_id, _)) = crate::graph_identity::split_field_id(node_id) {

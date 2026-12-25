@@ -151,6 +151,136 @@ pub fn page_references(meta: &SuperPageMetadata) -> PageReferences {
     collector.result
 }
 
+/// 数据源上的一条表达式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceExpression {
+    pub source: String,
+    pub role: SourceRole,
+    pub json_path: String,
+    pub raw: String,
+    /// `(原文写法, 目标)`。
+    pub references: Vec<(String, ReferenceTarget)>,
+    /// 对不上本页任何声明的名称。
+    pub unresolved: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceRole {
+    /// 自定义字段：在数据源上用公式增加的一列。
+    CustomField {
+        column: String,
+        caption: Option<String>,
+    },
+    /// 传给表或数据流的参数。
+    Param(String),
+}
+
+/// 数据源的自定义字段与传出的参数。
+pub fn source_expressions(meta: &SuperPageMetadata) -> Vec<SourceExpression> {
+    let mut found = Vec::new();
+    let sources = meta.raw.get("sources").and_then(Value::as_array);
+    for (index, source) in sources.into_iter().flatten().enumerate() {
+        let text = |value: &Value, key: &str| {
+            let text = value.get(key).and_then(Value::as_str).unwrap_or_default();
+            (!text.trim().is_empty()).then(|| text.to_string())
+        };
+        let Some(id) = text(source, "id") else {
+            continue;
+        };
+        let entries = |key: &str| {
+            let entries = source.get(key).and_then(Value::as_array);
+            entries.into_iter().flatten().enumerate()
+        };
+        let mut read = |role: SourceRole, raw: String, json_path: String| {
+            let expressions = match (&role, raw.strip_prefix('=')) {
+                (SourceRole::CustomField { .. }, _) => vec![raw.as_str()],
+                (SourceRole::Param(_), Some(expression)) => vec![expression],
+                // 其余写法是普通文字，只有 `${...}` 是表达式
+                (SourceRole::Param(_), None) => expression::macros(&raw).into_iter().collect(),
+            };
+            let mut references = Vec::new();
+            let mut unresolved = Vec::new();
+            for expression in expressions {
+                match expression::names(expression) {
+                    Ok(names) => {
+                        for name in names {
+                            let written = name.chain.join(".");
+                            match source_reference(meta, &id, &role, &name.chain) {
+                                Some(target) => references.push((written, target)),
+                                None => unresolved.push(format!(
+                                    "'{written}' is not a data source, component or parameter of this page"
+                                )),
+                            }
+                        }
+                    }
+                    Err(reason) => unresolved.push(reason),
+                }
+            }
+            references.dedup();
+            found.push(SourceExpression {
+                source: id.clone(),
+                role,
+                json_path,
+                raw,
+                references,
+                unresolved,
+            });
+        };
+        for (at, field) in entries("customFields") {
+            let column = text(field, "dbfield").or_else(|| text(field, "name"));
+            if let (Some(column), Some(raw)) = (column, text(field, "exp")) {
+                let caption = text(field, "name");
+                let role = SourceRole::CustomField { column, caption };
+                read(
+                    role,
+                    raw,
+                    format!("sources[{index}].customFields[{at}].exp"),
+                );
+            }
+        }
+        for (at, param) in entries("params") {
+            // 没有写值的参数用表自己的默认值
+            if let (Some(name), Some(raw)) = (text(param, "name"), text(param, "value")) {
+                let json_path = format!("sources[{index}].params[{at}].value");
+                read(SourceRole::Param(name), raw, json_path);
+            }
+        }
+    }
+    found
+}
+
+/// 数据源表达式里的一个名称。自定义字段里的裸名称是数据源自己的列。
+fn source_reference(
+    meta: &SuperPageMetadata,
+    source: &str,
+    role: &SourceRole,
+    chain: &[String],
+) -> Option<ReferenceTarget> {
+    let (first, rest) = chain.split_first()?;
+    let rest = (!rest.is_empty()).then(|| rest.join("."));
+    if meta.sources.iter().any(|declared| declared.id == *first) {
+        let source = first.clone();
+        return Some(ReferenceTarget::Model {
+            source,
+            field: rest,
+        });
+    }
+    if meta.components.iter().any(|declared| declared.id == *first) {
+        let id = first.clone();
+        return Some(ReferenceTarget::Component { id, property: rest });
+    }
+    if meta.params.iter().any(|declared| declared.id == *first) {
+        return Some(ReferenceTarget::Param(first.clone()));
+    }
+    if let Some(root) = first.strip_prefix('$') {
+        return Some(match rest {
+            Some(rest) => ReferenceTarget::UserProperty(format!("{root}.{rest}")),
+            None => ReferenceTarget::SystemVar(first.clone()),
+        });
+    }
+    matches!(role, SourceRole::CustomField { .. }).then(|| model_field(source, &chain.join(".")))
+}
+
 /// 遍历到某一处时的上下文。
 #[derive(Clone, Default)]
 struct Scope<'v> {

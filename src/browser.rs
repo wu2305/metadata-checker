@@ -1187,6 +1187,7 @@ fn build_selection_visual_graph(
             NodeType::Ui => NodeKind::Page,
             NodeType::Condition => NodeKind::Condition,
             NodeType::Script => NodeKind::Script,
+            NodeType::Step => NodeKind::Step,
         }
     }
 
@@ -1256,6 +1257,11 @@ fn build_selection_visual_graph(
                 "executes_script",
             ),
             EdgeType::LinksScript => (EdgeKind::Other("LinksScript".to_string()), "links_script"),
+            EdgeType::DerivesFrom => (EdgeKind::Other("DerivesFrom".to_string()), "derives_from"),
+            EdgeType::DimensionTable => (
+                EdgeKind::Other("DimensionTable".to_string()),
+                "dimension_table",
+            ),
         }
     }
 

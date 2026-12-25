@@ -270,6 +270,7 @@ fn references_that_lead_nowhere_are_reported() {
             format!("field:{SALES}|amount"),
             format!("model:{SALES}"),
             format!("model:{flow}"),
+            format!("step:{flow}|n1"),
         ])
     );
     assert_eq!(

@@ -80,8 +80,21 @@
             },
             "n1": {
               "id": "n1",
-              "type": "Table",
-              "moduleTablePath": "$DATA:/orders.tbl"
+              "type": "ModelTable",
+              "alias": "订单",
+              "moduleTablePath": "$DATA:/orders.tbl",
+              "fields": [
+                {
+                  "name": "分类",
+                  "dbfield": "KIND",
+                  "inputField": "门店"
+                },
+                {
+                  "name": "数量",
+                  "dbfield": "QTY",
+                  "inputField": "收入"
+                }
+              ]
             }
           }
         }

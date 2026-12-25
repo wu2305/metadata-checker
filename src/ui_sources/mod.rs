@@ -8,6 +8,7 @@
 //! 落不到的一律进 [`UiDocument::unresolved`]，由扫描记成诊断，不猜一个目标。
 
 pub mod expression;
+pub mod flow;
 mod page;
 mod portal;
 mod project;
@@ -143,6 +144,13 @@ impl ModelTarget {
 
     pub fn node_id(&self) -> String {
         format!("model:{}", self.local)
+    }
+
+    /// 归属这个模型的其他节点的 id：参数、加工步骤、条件。
+    pub fn owned_node_id(&self, kind: NodeIdKind, local: &str) -> String {
+        // 页面里的模型已经用掉了 `|`
+        let separator = if self.local.contains('|') { '.' } else { '|' };
+        format!("{}:{}{separator}{local}", kind.as_str(), self.local)
     }
 
     /// 列的节点 id；`column` 是 [`columns`] 给出的标识。
@@ -365,6 +373,8 @@ pub struct EmbeddedModel {
     pub fields: Vec<Value>,
     /// `(源文件写法, 输入表)`。
     pub inputs: Vec<(String, Arc<ModelTarget>)>,
+    /// 加工步骤、公式和列的来源。
+    pub logic: flow::FlowLogic,
 }
 
 /// 从本页到另一张页面。

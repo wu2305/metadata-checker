@@ -102,7 +102,7 @@ fn link_reference(
 }
 
 /// 组件、参数、用户属性、系统变量的节点 id 与边上记录的写法；后三种节点在被引用时才建。
-fn target_symbol(
+pub(super) fn target_symbol(
     graph: &mut dyn GraphWriteStore,
     target: &ReferenceTarget,
     scope: &PageScope<'_>,

@@ -20,6 +20,8 @@ pub enum NodeType {
     Condition,
     /// 脚本文件：后端 `X.action.ts`（Nashorn）或前端 `custom.ts`；`X.action` 编译副本不建节点
     Script,
+    /// 数据流里的一个加工步骤（读表、关联、并集、汇总……）
+    Step,
 }
 
 /// 图中边类型（关系语义）
@@ -56,6 +58,10 @@ pub enum EdgeType {
     ExecutesScript,
     /// 确定性的「这里有一段脚本」链接：数据流 `Script` 节点 / `webAPI.url` / `import` → 后端脚本
     LinksScript,
+    /// 数据流的输出列 → 它最初来自的表列，或算出它的表达式、步骤
+    DerivesFrom,
+    /// 列 → 它的取值所对应的维表
+    DimensionTable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

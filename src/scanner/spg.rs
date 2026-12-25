@@ -1,4 +1,5 @@
 mod references;
+mod source_logic;
 mod sources;
 
 use super::{
@@ -486,7 +487,7 @@ fn report_tables(
     identity_mode: PageIdentityMode<'_>,
     diags: &mut ScanDiagnostics,
 ) -> Result<()> {
-    use crate::superpage::references::ReferenceTarget;
+    use crate::superpage::references::{ReferenceTarget, SourceRole};
 
     let sources = PageSources::resolve(page, meta, identity_mode)?;
     let location = |node_id: String, json_path: &str| crate::output::Location {
@@ -500,6 +501,20 @@ fn report_tables(
             location(source.node_id(), &problem.json_path),
             problem.detail.clone(),
         );
+    }
+    for expression in crate::superpage::references::source_expressions(meta) {
+        let source = ModelTarget::embedded(page, &expression.source, identity_mode.tables())?;
+        let location = location(source.node_id(), &expression.json_path);
+        for detail in expression.unresolved {
+            diags.record_unresolved_reference(location.clone(), detail);
+        }
+        if let SourceRole::Param(name) = &expression.role
+            && let Some(fields) = sources.fields_of(&expression.source)
+            && !fields.declares_param(name)
+        {
+            let detail = format!("{} has no parameter {name}", fields.target.path);
+            diags.record_unresolved_reference(location, detail);
+        }
     }
     let custom_fields = custom_fields(value);
     for reference in references {
@@ -1086,7 +1101,11 @@ fn ensure_referenced_nodes(
     scope: &PageScope<'_>,
 ) -> Result<ReferencedNodes> {
     let model_path = scope.model_path(model);
-    let column = scope.column(model, field);
+    // 只写了模型名时不找列：没有登记数据库列名的列，列名也是空的
+    let column = match field {
+        "" => "",
+        field => scope.column(model, field),
+    };
     let model_id = scope.model_id(model)?;
     let field_id = match column {
         "" => None,
@@ -1448,6 +1467,10 @@ pub fn process_spg_file_in_catalog(
                 Some(reference.clone()),
                 None,
             )?;
+        }
+        if let (true, Some(flow)) = (scope.enabled, sources.flow(model_name)) {
+            let own = ModelTarget::embedded(&page_key, model_name, identity_mode.tables())?;
+            node_ids.extend(super::flow::write_flow_logic(graph, &own, &flow.logic)?);
         }
     }
 
@@ -2602,6 +2625,7 @@ pub fn process_spg_file_in_catalog(
             add_own_param(&mut guard, &scope, &param.id)?;
         }
         references::link_references(&mut guard, &meta, &scope)?;
+        node_ids.extend(source_logic::write_source_logic(&mut guard, &meta, &scope)?);
     }
 
     // FileState.node_ids 落库口径要求跨后端字节一致：HashSet 枚举序依赖

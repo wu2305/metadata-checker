@@ -94,6 +94,7 @@ pub struct IndexReportWithDiagnostics {
     pub edge_count: usize,
 }
 
+mod flow;
 #[cfg(feature = "cli-local")]
 pub mod indexer;
 #[cfg(feature = "cli-local")]
