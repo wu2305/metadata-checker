@@ -689,7 +689,7 @@ Anti-drift 读取规则：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `kind` | string | 条件类型：VisibleCondition / EnableCondition / SourceFilterExp / ActionConditionExp / CalcCondition / DefaultValueExp / ... |
+| `kind` | string | 条件类型：VisibleCondition / EnableCondition / DisableCondition / SourceFilterExp / ActionConditionExp / CalcCondition / DefaultValueExp / ... |
 | `target` | string | 条件作用对象 ID（组件 ID / action ID / model ID） |
 | `owner_type` | string | 所属对象类型：Component / Action / ModelSource / FieldDefault / Page |
 | `subject_type` | string | 语义主体：component / action / model_source / field / page |
@@ -1052,7 +1052,8 @@ AI 被问"这个 DataFlow 从哪里来、输出到哪里"时：
 | 值 | 来源字段 | 说明 |
 |------|------|------|
 | `visible_condition` | `visibleCondition` / `visible` | 组件显示/隐藏条件 |
-| `enable_condition` | `enable` / `disableCondition` | 组件启用/禁用条件 |
+| `enable_condition` | `enable` | 组件启用条件：成立时可用 |
+| `disable_condition` | `disableCondition` | 组件禁用条件：成立时**不可用** |
 | `action_condition_exp` | `action.conditionExp` | 动作执行条件（表达式形式） |
 | `action_condition` | `action.condition` | 动作执行条件（字符串形式） |
 | `item_filter` | `itemFilter` | 列表/表格项过滤条件 |

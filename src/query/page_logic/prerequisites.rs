@@ -197,7 +197,7 @@ fn push_prerequisite(
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
     match kind {
-        "VisibleCondition" | "EnableCondition" | "MaskCondition" => {
+        "VisibleCondition" | "EnableCondition" | "DisableCondition" | "MaskCondition" => {
             display_prerequisites.push(prereq);
         }
         "SourceFilterExp" | "SourceFilterClause" | "ItemFilter" | "CalcCondition" | "CalcExp"

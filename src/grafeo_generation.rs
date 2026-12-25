@@ -273,6 +273,12 @@ pub struct GrafeoCommitManifest {
     /// 本代由哪些源文件、哪些内容建成（见 [`source_files_digest`]）；旧 manifest 没有这一项。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_files_digest: Option<String>,
+    /// 本代有哪些源文件，只看路径（见 [`source_paths_digest`]）；旧 manifest 没有这一项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_paths_digest: Option<String>,
+    /// 开始读源文件的时刻，Unix 毫秒；此后改动的文件本代不一定读到。旧 manifest 没有这一项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources_read_at: Option<u64>,
 }
 
 #[cfg(feature = "grafeo-store")]
@@ -308,6 +314,14 @@ pub(crate) fn source_files_digest<'a>(
     files: impl Iterator<Item = (&'a str, &'a str)>,
 ) -> Result<String, GenerationError> {
     stable_digest(&files.collect::<std::collections::BTreeMap<_, _>>())
+}
+
+/// 源文件路径清单的摘要。列目录就能算出，不必读文件内容。
+#[cfg(feature = "grafeo-store")]
+pub(crate) fn source_paths_digest<'a>(
+    paths: impl Iterator<Item = &'a str>,
+) -> Result<String, GenerationError> {
+    stable_digest(&paths.collect::<std::collections::BTreeSet<_>>())
 }
 
 #[cfg(feature = "grafeo-store")]
@@ -400,6 +414,7 @@ fn commit_manifest(
     commit: &IndexCommit,
     ownership_ledger_digest: Option<String>,
     diagnostics_digest: Option<String>,
+    sources_read_at: Option<u64>,
 ) -> Result<GrafeoCommitManifest, GenerationError> {
     let mut scanner_entries = commit.scanner_entries.clone();
     scanner_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -426,6 +441,10 @@ fn commit_manifest(
                 .iter()
                 .map(|(path, state)| (path.as_str(), state.file_hash.as_str())),
         )?),
+        source_paths_digest: Some(source_paths_digest(
+            commit.file_states.keys().map(String::as_str),
+        )?),
+        sources_read_at,
     })
 }
 
@@ -492,6 +511,42 @@ pub(crate) fn active_candidate_with_manifest(
     })?;
     validate_manifest(&active, &manifest)?;
     Ok((candidate, manifest))
+}
+
+/// 删除不再需要的旧代：每次有改动的构建都整份复制图库，不清理就越积越多。
+///
+/// 留下上一代，正在用它回答的查询不受影响。没有 manifest 的候选是中途退出的构建留下的，
+/// 一天以上才删：较新的可能还在写。删不掉的留给下一次。
+#[cfg(feature = "grafeo-store")]
+pub(crate) fn remove_superseded_generations(db_name: &str, active: &Path, generation: u64) {
+    const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+    let prefix = format!("{db_name}.candidate-");
+    let Ok(entries) = fs::read_dir(containing_dir(active)) else {
+        return;
+    };
+    for candidate in entries.flatten().map(|entry| entry.path()) {
+        let name = candidate.file_name().and_then(|name| name.to_str());
+        let is_candidate =
+            name.is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".grafeo"));
+        if !is_candidate || !candidate.is_file() || candidate.file_name() == active.file_name() {
+            continue;
+        }
+        let manifest = manifest_path(&candidate);
+        let is_superseded = match fs::read(&manifest) {
+            Ok(bytes) => serde_json::from_slice::<GrafeoCommitManifest>(&bytes)
+                .is_ok_and(|manifest| manifest.generation + 1 < generation),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::metadata(&candidate)
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|time| time.elapsed().is_ok_and(|age| age > ABANDONED_AFTER)),
+            Err(_) => false,
+        };
+        // 先删图库再删 manifest：中途退出时剩下的 manifest 不会被当成可用的一代
+        if is_superseded && fs::remove_file(&candidate).is_ok() {
+            let _ = fs::remove_file(&manifest);
+            let _ = fs::remove_file(crate::graph_grafeo::wal_path(&candidate));
+        }
+    }
 }
 
 /// Build a real Grafeo candidate, persist scanner entries/FileState/checkpoint into it,
@@ -563,6 +618,7 @@ where
         &commit,
         ownership_ledger_digest,
         diagnostics_digest,
+        None,
     )?;
     let manifest_digest = stable_digest(&manifest)?;
     write_manifest_atomic(&manifest_path(&candidate), &manifest)?;
@@ -647,6 +703,7 @@ pub fn write_existing_grafeo_manifest(
     ownership_ledger_digest: Option<String>,
     ownership_conflicts: &[crate::ownership::OwnershipConflict],
     identity: Option<(u64, u64)>,
+    sources_read_at: Option<u64>,
 ) -> Result<GrafeoCommitManifest, GenerationError> {
     write_existing_grafeo_manifest_with_fault(
         db_path,
@@ -654,6 +711,7 @@ pub fn write_existing_grafeo_manifest(
         ownership_ledger_digest,
         ownership_conflicts,
         identity,
+        sources_read_at,
         None,
     )
 }
@@ -664,7 +722,7 @@ pub fn write_existing_grafeo_manifest_with_fault(
     ownership_ledger_digest: Option<String>,
     ownership_conflicts: &[crate::ownership::OwnershipConflict],
     identity: Option<(u64, u64)>,
-
+    sources_read_at: Option<u64>,
     fault: Option<ManifestWriteFault>,
 ) -> Result<GrafeoCommitManifest, GenerationError> {
     let previous = fs::read(manifest_path(db_path))
@@ -698,6 +756,7 @@ pub fn write_existing_grafeo_manifest_with_fault(
         commit,
         ownership_ledger_digest,
         Some(diagnostics_digest),
+        sources_read_at,
     )?;
     if fault == Some(ManifestWriteFault::ManifestWrite) {
         return Err(GenerationError::InvalidPointer(

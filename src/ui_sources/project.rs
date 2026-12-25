@@ -136,6 +136,10 @@ impl std::fmt::Display for TableUnresolved {
     }
 }
 
+fn path_segments(path: &str) -> Vec<&str> {
+    path.split('/').filter(|part| !part.is_empty()).collect()
+}
+
 /// 读取项目内文件的函数，参数是逻辑路径。
 type ReadFile<'a> = Box<dyn Fn(&str) -> Result<Vec<u8>> + 'a>;
 
@@ -143,8 +147,10 @@ type ReadFile<'a> = Box<dyn Fn(&str) -> Result<Vec<u8>> + 'a>;
 pub struct UiProject<'a> {
     /// 本次发现的文件（正斜杠逻辑路径，有序）。
     files: BTreeSet<String>,
-    /// 扫描根目录名；绝对引用 `/<项目名>/...` 靠它认出本项目。
-    root_name: Option<String>,
+    /// 扫描根的项目名：目录名与绑定名都算。绝对引用 `/<项目名>/...` 靠它认出本项目。
+    names: Vec<String>,
+    /// 各项目根目录，由 `app/`、`ana/`、`data/` 所在的位置得出。
+    roots: BTreeSet<Vec<String>>,
     identity: TableIdentity,
     read: ReadFile<'a>,
     tables: RefCell<HashMap<String, Arc<ModelFields>>>,
@@ -154,16 +160,23 @@ pub struct UiProject<'a> {
 impl<'a> UiProject<'a> {
     pub fn new(
         files: impl IntoIterator<Item = String>,
-        root_name: Option<String>,
+        names: impl IntoIterator<Item = String>,
         identity: TableIdentity,
         read: impl Fn(&str) -> Result<Vec<u8>> + 'a,
     ) -> Self {
+        let files: BTreeSet<String> = files
+            .into_iter()
+            .map(|path| path.replace('\\', "/"))
+            .collect();
+        let roots = files.iter().filter_map(|path| {
+            let segments = path_segments(path);
+            let root = locate_project_root(&segments, locate_app_dir(&segments))?;
+            Some(root.iter().map(|segment| segment.to_string()).collect())
+        });
         Self {
-            files: files
-                .into_iter()
-                .map(|path| path.replace('\\', "/"))
-                .collect(),
-            root_name,
+            roots: roots.collect(),
+            files,
+            names: names.into_iter().collect(),
             identity,
             read: Box::new(read),
             tables: RefCell::default(),
@@ -236,9 +249,24 @@ impl<'a> UiProject<'a> {
     /// `from` 所在项目根目录下的 `path`，不检查是否存在。
     #[cfg(feature = "cli-local")]
     pub(crate) fn file_in_project_of(&self, from: &str, path: &str) -> String {
-        let segments: Vec<&str> = from.split('/').filter(|part| !part.is_empty()).collect();
-        let root = locate_project_root(&segments, locate_app_dir(&segments)).unwrap_or_default();
-        join_root_sibling(root, path)
+        let segments = path_segments(from);
+        join_root_sibling(self.root_of(&segments), path)
+    }
+
+    /// 文件所在的项目根。
+    ///
+    /// `public/`、`settings/` 里的文件自己看不出根在哪，取包含它的最近一个已知项目根；
+    /// 一个都没有时以扫描根为准，猜错也只会落到不存在的文件上。
+    fn root_of<'s>(&self, segments: &'s [&'s str]) -> &'s [&'s str] {
+        if let Some(root) = locate_project_root(segments, locate_app_dir(segments)) {
+            return root;
+        }
+        let folders = segments.len().saturating_sub(1);
+        let length = (0..=folders).rev().find(|&length| {
+            let folder: Vec<String> = segments[..length].iter().map(ToString::to_string).collect();
+            self.roots.contains(&folder)
+        });
+        &segments[..length.unwrap_or_default()]
     }
 
     /// 文件夹（含各级子文件夹）下的全部文件，按路径排序。
@@ -256,10 +284,9 @@ impl<'a> UiProject<'a> {
     /// 前缀对应的目录取自 BI 服务端的定义；没有特别规定的前缀就是同名（小写）目录。
     pub fn resolve_path(&self, from: &str, reference: &str) -> Result<String, ReferenceUnresolved> {
         let reference = reference.trim();
-        let segments: Vec<&str> = from.split('/').filter(|part| !part.is_empty()).collect();
+        let segments = path_segments(from);
         let app_dir = locate_app_dir(&segments);
-        // 认不出 `app` / `ana` / `data` 时以扫描根为项目根；猜错也只会落到不存在的文件上
-        let root = locate_project_root(&segments, app_dir).unwrap_or_default();
+        let root = self.root_of(&segments);
         let joined = if let Some((prefix, rest)) = split_dollar_prefix(reference) {
             let rest = rest.trim_start_matches('/');
             if has_uri_scheme(rest) {
@@ -305,7 +332,7 @@ impl<'a> UiProject<'a> {
     fn resolve_absolute(&self, root: &[&str], absolute: &str) -> Option<String> {
         let (project, rest) = absolute.split_once('/')?;
         match root.split_last() {
-            None => (self.root_name.as_deref() == Some(project)).then(|| rest.to_string()),
+            None => (self.names.iter().any(|name| name == project)).then(|| rest.to_string()),
             Some((_, parents)) => Some(join_root_sibling(parents, absolute)),
         }
     }

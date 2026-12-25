@@ -110,7 +110,9 @@ impl ActionEnabled {
         match enabled {
             Some(serde_json::Value::Bool(false)) => Self::Off,
             Some(serde_json::Value::String(text)) if text == "false" => Self::Off,
-            Some(serde_json::Value::String(text)) if text == "condition" => Self::Conditional,
+            Some(serde_json::Value::String(text)) if text == "condition" || text == "exp" => {
+                Self::Conditional
+            }
             _ => Self::Always,
         }
     }

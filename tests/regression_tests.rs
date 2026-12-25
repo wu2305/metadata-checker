@@ -4049,7 +4049,7 @@ fn test_scanner_show_dialog_close_dialog_edges() {
         "showDialog should create ActionControlsComponent edge"
     );
 
-    // closeDialog action should create ActionControlsComponent edge
+    // closeDialog 关的是动作所在的弹窗
     let close_dialog_action = graph
         .node_indices
         .get("action:app/actions_test.spg|buttonCloseDialog|actionCloseDialog");
@@ -4063,8 +4063,8 @@ fn test_scanner_show_dialog_close_dialog_edges() {
         .filter(|e| matches!(e.weight().edge_type, EdgeType::ActionControlsComponent))
         .collect();
     assert!(
-        !outgoing.is_empty(),
-        "closeDialog should create ActionControlsComponent edge"
+        outgoing.is_empty(),
+        "这个按钮不在任何弹窗里，没有可关的弹窗；动作不得连到按钮自己"
     );
 
     // switchPanel action should create ActionControlsComponent edge

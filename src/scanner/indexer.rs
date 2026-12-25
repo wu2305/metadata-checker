@@ -68,7 +68,10 @@ pub struct IndexPlan {
 ///   表自己的公式、过滤、默认值与装载设置入图。只影响绑定项目的图。
 /// - 13：条件与组件、动作用同一份引用解释，显示文字不再被当成组件；下拉选项的过滤连到选项表；
 ///   指向不存在组件的动作改记诊断；列属于哪张表只由表文件说明一次。只影响绑定项目的图。
-const SCANNER_SEMANTICS_VERSION: u32 = 13;
+/// - 14：开关没有打开的条件、校验和设置不入图；禁用条件与显示条件分开；关闭弹窗指向弹窗；
+///   更新与删除的数据范围、“或”过滤、控件标题、弹窗名称、提示文字、由接口等写入的参数入图；
+///   绝对路径按项目标识解析；读不懂的文件跳过并记诊断。只影响绑定项目的图。
+const SCANNER_SEMANTICS_VERSION: u32 = 14;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
@@ -288,28 +291,15 @@ fn ledger_from_parsed_content(
 fn apply_ownership_changes(
     store: &mut dyn IndexScanStore,
     mut ledgers: BTreeMap<String, FileContributionLedger>,
+    contributions: Vec<FileContributionLedger>,
     updates: &[ParsedGraphUpdate],
     failures: &[ParseFailure],
     deleted: &[DeletedFile],
-    catalog: &PageCatalog,
-    project: &UiProject<'_>,
-    script_links: &HashMap<String, ScriptLinks>,
 ) -> Result<(
     HashMap<String, Vec<String>>,
     Vec<crate::ownership::OwnershipConflict>,
 )> {
-    for update in updates {
-        let script_links = script_links.get(&update.logical_path).with_context(|| {
-            format!("script calls of {} were not resolved", update.logical_path)
-        })?;
-        let mut ledger = ledger_from_parsed_content(
-            &update.logical_path,
-            &update.content,
-            catalog,
-            project,
-            script_links,
-        )?;
-        ledger.revision = update.file_hash.clone();
+    for (update, ledger) in updates.iter().zip(contributions) {
         ledgers.insert(update.logical_path.clone(), ledger);
     }
     for (logical_path, _) in deleted {
@@ -754,47 +744,128 @@ fn project_context<'a>(
     files: &[PathBuf],
     project_dir: &'a Path,
     provider: &'a dyn DocumentProvider,
-    identity: TableIdentity,
+    project_binding: Option<&ProjectBinding>,
 ) -> Result<UiProject<'a>> {
     let root = project_dir
         .canonicalize()
         .with_context(|| format!("Failed to resolve {}", project_dir.display()))?;
-    let root_name = root
+    let folder = root
         .file_name()
         .map(|name| name.to_string_lossy().to_string());
+    // 检出目录可以叫任何名字；绑定名的最后一段是使用者给出的项目名
+    let bound = project_binding
+        .and_then(|binding| binding.as_str().rsplit('/').next())
+        .map(str::to_string);
+    let identity = table_identity(project_binding.is_some());
     Ok(UiProject::new(
         files.iter().map(|path| logical_path_of(path, project_dir)),
-        root_name,
+        folder.into_iter().chain(bound),
         identity,
         move |path| Ok(provider.read_bytes(&project_dir.join(path))?),
     ))
 }
 
-/// 每个待写文件里的脚本调用，按逻辑路径索引。
+/// 绑定项目的一次扫描从待写文件里读出的内容。
+struct FileContributions {
+    updates: Vec<ParsedGraphUpdate>,
+    /// 每个更新一份，顺序与 `updates` 相同。
+    ledgers: Vec<FileContributionLedger>,
+    failures: Vec<ParseFailure>,
+    scanner_entries: Vec<(String, Vec<u8>)>,
+}
+
+/// 逐个文件算出它的脚本调用、诊断和对图的贡献。
 ///
-/// 与写图分开解析：同一结果既决定建哪些边，又决定记哪些诊断和依赖。
-fn resolve_script_links(
-    updates: &[ParsedGraphUpdate],
-    context: &UiProject<'_>,
-) -> Result<HashMap<String, ScriptLinks>> {
-    let project = ScriptProject::new(context);
-    updates
-        .iter()
-        .map(|update| {
-            let path = &update.logical_path;
-            let links = match &update.content {
-                ParsedGraphContent::Spg(value) => {
-                    let page = crate::superpage::parse_superpage_with_unique_ids(value.clone())
-                        .with_context(|| format!("Failed to parse {path} for script calls"))?;
-                    project.page_links(path, &page)?
-                }
-                ParsedGraphContent::Tbl(text) => project.table_links(path, text)?,
-                ParsedGraphContent::Ui(document) => project.ui_links(document)?,
-                ParsedGraphContent::Script(script) => project.import_links(script)?,
-            };
-            Ok((path.clone(), links))
-        })
-        .collect()
+/// 内容读不通的文件移进 `failures`，与 JSON 写坏的文件同样处理；扫描器自己的错误照常中止。
+fn read_contributions(
+    parsed: Vec<ParsedGraphUpdate>,
+    failures: Vec<ParseFailure>,
+    catalog: &PageCatalog,
+    project: &UiProject<'_>,
+) -> Result<FileContributions> {
+    let scripts = ScriptProject::new(project);
+    let mut read = FileContributions {
+        updates: Vec::with_capacity(parsed.len()),
+        ledgers: Vec::with_capacity(parsed.len()),
+        failures,
+        scanner_entries: Vec::new(),
+    };
+    for update in parsed {
+        match read_contribution(&update, catalog, project, &scripts) {
+            Ok((ledger, entry)) => {
+                read.ledgers.push(ledger);
+                read.scanner_entries.extend(entry);
+                read.updates.push(update);
+            }
+            Err(error) => {
+                let reason = reason_in_content(&update, &error);
+                let Some(reason) = reason else {
+                    return Err(error);
+                };
+                read.failures.push(ParseFailure {
+                    logical_path: update.logical_path,
+                    reason,
+                });
+            }
+        }
+    }
+    for failure in &read.failures {
+        let entry = parse_failure_diagnostic_entry(failure)?;
+        read.scanner_entries.push(entry);
+    }
+    Ok(read)
+}
+
+type ScannerEntry = (String, Vec<u8>);
+
+fn read_contribution(
+    update: &ParsedGraphUpdate,
+    catalog: &PageCatalog,
+    project: &UiProject<'_>,
+    scripts: &ScriptProject<'_>,
+) -> Result<(FileContributionLedger, Option<ScannerEntry>)> {
+    let path = &update.logical_path;
+    let links = match &update.content {
+        ParsedGraphContent::Spg(value) => {
+            crate::superpage::check_ids(value)
+                .with_context(|| format!("Invalid component or action id in {path}"))?;
+            let page = crate::superpage::parse_superpage_with_unique_ids(value.clone())
+                .with_context(|| format!("Failed to parse {path} for script calls"))?;
+            scripts.page_links(path, &page)?
+        }
+        ParsedGraphContent::Tbl(text) => scripts.table_links(path, text)?,
+        ParsedGraphContent::Ui(document) => scripts.ui_links(document)?,
+        ParsedGraphContent::Script(script) => scripts.import_links(script)?,
+    };
+    let entry = per_file_scan_diagnostic_entry(update, catalog, Some(project), Some(&links))?;
+    let mut ledger = ledger_from_parsed_content(path, &update.content, catalog, project, &links)?;
+    ledger.revision = update.file_hash.clone();
+    Ok((ledger, entry))
+}
+
+/// 错误能归到文件内容上时，返回要报告的原因：名称里有图身份的保留字符，或内容不成形。
+/// 其余的是扫描器自己的错误，返回 `None`。
+fn reason_in_content(update: &ParsedGraphUpdate, error: &anyhow::Error) -> Option<String> {
+    let names_content = error.chain().any(|cause| {
+        cause.is::<serde_json::Error>()
+            || cause.is::<crate::graph_identity::IdentityError>()
+            || cause.is::<super::ContentProblem>()
+    });
+    if names_content {
+        return Some(format!("{error:#}"));
+    }
+    match &update.content {
+        ParsedGraphContent::Spg(value) => super::shape::first_problem(value),
+        ParsedGraphContent::Tbl(text) => {
+            super::shape::first_problem(&serde_json::from_str(text).ok()?)
+        }
+        // 解析后的文档里已经没有原文
+        ParsedGraphContent::Ui(_) => {
+            let content = std::fs::read(&update.physical_path).ok()?;
+            super::shape::first_problem(&serde_json::from_slice(&content).ok()?)
+        }
+        ParsedGraphContent::Script(_) => None,
+    }
 }
 
 /// 节点上是否还挂着任何边（传出/传入都算）。
@@ -1046,6 +1117,8 @@ enum ScanBackend {
         pointer: crate::grafeo_generation::ActivePointer,
         // 必须排在 `store` 之后：字段按声明顺序析构，先关库、再决定是否删文件。
         candidate: CandidateFile,
+        /// 打开候选的时刻，早于读任何源文件。
+        opened_at: SystemTime,
     },
 }
 
@@ -1092,6 +1165,28 @@ impl Drop for CandidateFile {
     }
 }
 
+#[cfg(feature = "grafeo-store")]
+fn unix_millis(time: SystemTime) -> u64 {
+    let since = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// 文件最后一次变动的时刻。改名替换、恢复修改时间都会更新 `ctime`，所以有它时一并看。
+#[cfg(feature = "grafeo-store")]
+fn changed_at(metadata: &std::fs::Metadata) -> std::io::Result<u64> {
+    let modified = unix_millis(metadata.modified()?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let changed = metadata.ctime() * 1000 + metadata.ctime_nsec() / 1_000_000;
+        return Ok(modified.max(u64::try_from(changed).unwrap_or_default()));
+    }
+    #[cfg(not(unix))]
+    Ok(modified)
+}
+
 impl ScanBackend {
     #[cfg(feature = "grafeo-store")]
     fn open_grafeo_candidate(
@@ -1110,7 +1205,8 @@ impl ScanBackend {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("graph.grafeo");
-        let nonce = SystemTime::now()
+        let opened_at = SystemTime::now();
+        let nonce = opened_at
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or_default();
@@ -1156,6 +1252,7 @@ impl ScanBackend {
             store,
             pointer,
             candidate,
+            opened_at,
         })
     }
 
@@ -1220,6 +1317,7 @@ impl ScanBackend {
                     Some(ledger_digest),
                     ownership_conflicts,
                     None,
+                    None,
                 )
                 .map_err(|err| anyhow!("{err}"))?;
                 Ok(())
@@ -1228,6 +1326,7 @@ impl ScanBackend {
                 store,
                 pointer,
                 mut candidate,
+                opened_at,
             } => {
                 // `commit.checkpoint` 是远端 diff-refresh 的同步水位。本地扫描没有远端
                 // 水位，`None` 就是如实的提交内容：manifest 对它同样取摘要，不作为拒绝
@@ -1263,6 +1362,7 @@ impl ScanBackend {
                     Some(ledger_digest),
                     &persisted_conflicts,
                     identity,
+                    Some(unix_millis(opened_at)),
                 )
                 .map_err(|err| anyhow!("{err}"))?;
                 let manifest_digest = crate::grafeo_generation::stable_digest(&manifest)
@@ -1280,6 +1380,12 @@ impl ScanBackend {
                         pointer.path().display()
                     )
                 })?;
+                let db_name = candidate.name.split(".candidate-").next();
+                crate::grafeo_generation::remove_superseded_generations(
+                    db_name.unwrap_or_default(),
+                    &candidate.path,
+                    next.generation,
+                );
                 Ok(())
             }
         }
@@ -1387,14 +1493,8 @@ impl ProjectIndexer {
         project_dir: &Path,
         provider: &dyn DocumentProvider,
     ) -> Result<Vec<ParsedGraphUpdate>> {
-        Self::parse_dirty_files_with_failures(
-            prev_states,
-            dirty_files,
-            project_dir,
-            provider,
-            TableIdentity::Name,
-        )
-        .map(|(updates, _)| updates)
+        Self::parse_dirty_files_with_failures(prev_states, dirty_files, project_dir, provider, None)
+            .map(|(updates, _)| updates)
     }
 
     /// 阶段 3（M59-B3 完整版）：解析脏文件，同时返回**解析失败**的文件清单。
@@ -1407,7 +1507,7 @@ impl ProjectIndexer {
         dirty_files: &[DirtyFile],
         project_dir: &Path,
         provider: &dyn DocumentProvider,
-        identity: TableIdentity,
+        project_binding: Option<&ProjectBinding>,
     ) -> Result<(Vec<ParsedGraphUpdate>, Vec<ParseFailure>)> {
         let mut updates = Vec::with_capacity(dirty_files.len());
         let mut failures: Vec<ParseFailure> = Vec::new();
@@ -1416,7 +1516,12 @@ impl ProjectIndexer {
             .any(|(rel, _, _)| UiKind::from_path(rel).is_some());
         let ui_project = if has_ui {
             let files = Self::discover_files(project_dir)?;
-            Some(project_context(&files, project_dir, provider, identity)?)
+            Some(project_context(
+                &files,
+                project_dir,
+                provider,
+                project_binding,
+            )?)
         } else {
             None
         };
@@ -1451,13 +1556,21 @@ impl ProjectIndexer {
                     SourceId::from_local_path(ProjectRef::new("default"), path, Some(project_dir))
                         .with_context(|| format!("Failed to build SourceId for {}", rel))?;
                 let parsed = ParsedContent::from_bytes(source, content_bytes.clone());
-                // SPG 解析失败仍然向上抛错（整轮索引失败），不走 ParseFailure：
-                // 它本来就是**响亮**的失败，从没有「静默转成空结果」的问题。
-                // B3 要修的是 TBL 那条静默路径，不是把 SPG 也降级成部分成功。
                 let raw_value = parsed
                     .json()
-                    .with_context(|| format!("Failed to parse JSON for {}", rel))?;
-                ParsedGraphContent::Spg((*raw_value).clone())
+                    .with_context(|| format!("Failed to parse JSON for {}", rel));
+                match raw_value {
+                    Ok(value) => ParsedGraphContent::Spg((*value).clone()),
+                    // 绑定项目的图里，一个写坏的页面不该让其余页面都建不成
+                    Err(err) if project_binding.is_some() => {
+                        failures.push(ParseFailure {
+                            logical_path: rel.clone(),
+                            reason: format!("{err:#}"),
+                        });
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
             } else if path.extension().map(|e| e == "tbl").unwrap_or(false) {
                 // M59-B3：这里是**唯一**能把「读不出来」和「模型不存在」分开的地方。
                 // 过了这一关才允许动候选图；`from_utf8_lossy` 会把坏字节抹成 U+FFFD
@@ -1828,7 +1941,7 @@ impl ProjectIndexer {
                         ownership_enabled,
                     )?,
                     project_dir,
-                    ownership_enabled,
+                    project_binding.filter(|_| ownership_enabled),
                 );
             }
             #[cfg(not(feature = "grafeo-store"))]
@@ -1844,7 +1957,11 @@ impl ProjectIndexer {
                 "GRAPH_PROJECT_BINDING_REQUIRED: ownership scanning requires a project binding"
             ),
         });
-        Self::scan_store_body(backend, project_dir, ownership_enabled)
+        Self::scan_store_body(
+            backend,
+            project_dir,
+            project_binding.filter(|_| ownership_enabled),
+        )
     }
 
     /// 共享扫描编排体：diff → 解析 → apply → commit → 诊断聚合。
@@ -1865,11 +1982,20 @@ impl ProjectIndexer {
     fn scan_store_body(
         mut backend: ScanBackend,
         project_dir: &Path,
-        ownership_enabled: bool,
+        project_binding: Option<&ProjectBinding>,
     ) -> Result<crate::scanner::IndexReportWithDiagnostics> {
+        let ownership_enabled = project_binding.is_some();
         let prev_states = backend.store().load_file_states()?;
 
         let files = Self::discover_sources(project_dir, ownership_enabled)?;
+        // 目录写错、没挂载上时一个文件也找不到；照「全部删除」处理会清空整张图还报成功
+        if project_binding.is_some() && files.is_empty() && !prev_states.is_empty() {
+            anyhow::bail!(
+                "GRAPH_PROJECT_EMPTY: no metadata files were found in {}, but the graph holds {} files. The graph was left as it is. Check --project-dir; to start over from an empty project, delete the graph database first",
+                project_dir.display(),
+                prev_states.len()
+            );
+        }
         let provider = LocalStorageProvider;
         let mut plan = Self::diff_file_states(&files, &prev_states, project_dir, &provider)?;
 
@@ -1922,32 +2048,35 @@ impl ProjectIndexer {
                 &plan.dirty,
                 project_dir,
                 &provider,
-                table_identity(ownership_enabled),
+                project_binding,
             )?;
-            // M58.3 PR1 refix（F2）：per-file 诊断计数序列化，随 commit 载荷
-            // 与图/file states 在同一事务落库（M58.3 复核返修：原子化）
-            let identity = table_identity(ownership_enabled);
-            let project = project_context(&files, project_dir, &provider, identity)?;
-            let script_links = if ownership_enabled {
-                resolve_script_links(&updates, &project)?
+            // per-file 诊断随 commit 与图、file states 在同一事务落库；一个文件要么成功要么失败，
+            // 两类记录的路径不会重叠
+            let FileContributions {
+                updates,
+                ledgers: contributions,
+                failures: parse_failures,
+                scanner_entries,
+            } = if ownership_enabled {
+                let project = project_context(&files, project_dir, &provider, project_binding)?;
+                read_contributions(updates, parse_failures, &catalog, &project)?
             } else {
-                HashMap::new()
-            };
-            let bound_project = ownership_enabled.then_some(&project);
-            let mut scanner_entries = Vec::new();
-            for update in &updates {
-                let links = script_links.get(&update.logical_path);
-                if let Some(entry) =
-                    per_file_scan_diagnostic_entry(update, &catalog, bound_project, links)?
-                {
-                    scanner_entries.push(entry);
+                let mut scanner_entries = Vec::new();
+                for update in &updates {
+                    scanner_entries.extend(per_file_scan_diagnostic_entry(
+                        update, &catalog, None, None,
+                    )?);
                 }
-            }
-            // M59-B3：解析失败的文件也占一条 entry。顺序在成功项之后无所谓——
-            // 两者路径互斥（一个文件这轮要么成功要么失败），不会互相覆盖。
-            for failure in &parse_failures {
-                scanner_entries.push(parse_failure_diagnostic_entry(failure)?);
-            }
+                for failure in &parse_failures {
+                    scanner_entries.push(parse_failure_diagnostic_entry(failure)?);
+                }
+                FileContributions {
+                    updates,
+                    ledgers: Vec::new(),
+                    failures: parse_failures,
+                    scanner_entries,
+                }
+            };
             let mut ownership_conflicts: Vec<crate::ownership::OwnershipConflict> = Vec::new();
             // ownership 分支先于非 ownership 分支独立成块，因为它与后者的重建
             // 语义不同：账本路径是「清空整图 → 由全部账本重新派生」，非账本路径
@@ -1973,12 +2102,10 @@ impl ProjectIndexer {
                 let (parsed_nodes, conflicts) = apply_ownership_changes(
                     store,
                     ledgers,
+                    contributions,
                     &updates,
                     &parse_failures,
                     &plan.deleted,
-                    &catalog,
-                    &project,
-                    &script_links,
                 )?;
                 ownership_conflicts = conflicts;
                 for (logical_path, _) in &plan.deleted {
@@ -2187,6 +2314,65 @@ impl ProjectIndexer {
         })
     }
 
+    #[cfg(feature = "grafeo-store")]
+    fn content_fingerprints(
+        files: &[PathBuf],
+        project_dir: &Path,
+    ) -> Result<HashMap<String, String>> {
+        let fingerprint = |path: &PathBuf| {
+            let content = LocalStorageProvider.read_bytes(path)?;
+            Ok((
+                logical_path_of(path, project_dir),
+                content_fingerprint(&content),
+            ))
+        };
+        files.iter().map(fingerprint).collect()
+    }
+
+    /// 当前生效的图是否由 `project_dir` 现在的内容建成。
+    ///
+    /// 每次查询都要问一遍，所以先只看文件清单和变动时刻，有疑问才读内容；读内容得出的
+    /// 结论是准确的，只碰过时间戳的文件不算改动。
+    #[cfg(feature = "grafeo-store")]
+    pub fn is_graph_current(project_dir: &Path, db_path: &Path) -> Result<bool> {
+        use crate::grafeo_generation::{
+            ActivePointer, active_candidate_with_manifest, source_files_digest, source_paths_digest,
+        };
+        // 文件系统的时间比系统时钟粗，留出余量；多算进来的文件由内容判定
+        const CLOCK_MARGIN_MILLIS: u64 = 1_000;
+
+        let pointer = ActivePointer::for_database(db_path);
+        let (_, manifest) =
+            active_candidate_with_manifest(&pointer).map_err(|err| anyhow!("{err}"))?;
+        let files = Self::discover_sources(project_dir, true)?;
+        let paths: Vec<String> = files
+            .iter()
+            .map(|path| logical_path_of(path, project_dir))
+            .collect();
+        let paths_digest = source_paths_digest(paths.iter().map(String::as_str))
+            .map_err(|err| anyhow!("{err}"))?;
+        if manifest.source_paths_digest == Some(paths_digest)
+            && let Some(read_at) = manifest.sources_read_at
+        {
+            let mut is_untouched = true;
+            for path in &files {
+                let changed_at = changed_at(&std::fs::metadata(path)?)?;
+                is_untouched &= changed_at + CLOCK_MARGIN_MILLIS < read_at;
+            }
+            if is_untouched {
+                return Ok(true);
+            }
+        }
+        let current = Self::content_fingerprints(&files, project_dir)?;
+        let digest = source_files_digest(
+            current
+                .iter()
+                .map(|(path, hash)| (path.as_str(), hash.as_str())),
+        )
+        .map_err(|err| anyhow!("{err}"))?;
+        Ok(manifest.source_files_digest == Some(digest))
+    }
+
     /// 自上次构建以来没有文件变过时，只读打开图库直接给出报告；否则返回 `None`。
     ///
     /// 完整流程要先复制图库、还原全部账本，丢弃时引擎还会把副本整个重写一遍。
@@ -2214,14 +2400,8 @@ impl ProjectIndexer {
             return Ok(None);
         }
 
-        let mut current = HashMap::new();
-        for path in Self::discover_sources(project_dir, true)? {
-            let content = LocalStorageProvider.read_bytes(&path)?;
-            current.insert(
-                logical_path_of(&path, project_dir),
-                content_fingerprint(&content),
-            );
-        }
+        let files = Self::discover_sources(project_dir, true)?;
+        let current = Self::content_fingerprints(&files, project_dir)?;
         let digest = source_files_digest(
             current
                 .iter()
@@ -2354,32 +2534,35 @@ impl ProjectIndexer {
             &plan.dirty,
             project_dir,
             &provider,
-            table_identity(ownership_enabled),
+            project_binding,
         )?;
-        // M58.3 PR2：与 scan 相同逻辑收集本轮 per-file scanner 诊断 entries，
-        // 随 PreparedIndexUpdate 透传给调用方（diff-refresh 编排器）落库，
-        // 候选图不落盘不代表诊断可以丢——持久化责任移交调用方。
-        let identity = table_identity(ownership_enabled);
-        let project = project_context(&files, project_dir, &provider, identity)?;
-        let script_links = if ownership_enabled {
-            resolve_script_links(&updates, &project)?
+        // per-file 诊断随 commit 与图、file states 在同一事务落库；一个文件要么成功要么失败，
+        // 两类记录的路径不会重叠
+        let FileContributions {
+            updates,
+            ledgers: contributions,
+            failures: parse_failures,
+            scanner_entries,
+        } = if ownership_enabled {
+            let project = project_context(&files, project_dir, &provider, project_binding)?;
+            read_contributions(updates, parse_failures, &catalog, &project)?
         } else {
-            HashMap::new()
-        };
-        let bound_project = ownership_enabled.then_some(&project);
-        let mut scanner_entries = Vec::new();
-        for update in &updates {
-            let links = script_links.get(&update.logical_path);
-            if let Some(entry) =
-                per_file_scan_diagnostic_entry(update, &catalog, bound_project, links)?
-            {
-                scanner_entries.push(entry);
+            let mut scanner_entries = Vec::new();
+            for update in &updates {
+                scanner_entries.extend(per_file_scan_diagnostic_entry(
+                    update, &catalog, None, None,
+                )?);
             }
-        }
-        // M59-B3：解析失败同样透传（与 scan 一致）
-        for failure in &parse_failures {
-            scanner_entries.push(parse_failure_diagnostic_entry(failure)?);
-        }
+            for failure in &parse_failures {
+                scanner_entries.push(parse_failure_diagnostic_entry(failure)?);
+            }
+            FileContributions {
+                updates,
+                ledgers: Vec::new(),
+                failures: parse_failures,
+                scanner_entries,
+            }
+        };
         let mut prepare_conflicts: Vec<crate::ownership::OwnershipConflict> = Vec::new();
         let (parsed_nodes, removed_edge_keys, dirty_edges) = if ownership_enabled {
             // 与 `scan_store_body` 同一道判据：ownership 开启而没有账本是状态
@@ -2400,12 +2583,10 @@ impl ProjectIndexer {
             let (parsed_nodes, conflicts) = apply_ownership_changes(
                 &mut graph,
                 ledgers,
+                contributions,
                 &updates,
                 &parse_failures,
                 &plan.deleted,
-                &catalog,
-                &project,
-                &script_links,
             )?;
             prepare_conflicts = conflicts;
             for (logical_path, _) in &plan.deleted {

@@ -1,4 +1,5 @@
 mod references;
+mod settings;
 mod source_logic;
 mod sources;
 
@@ -175,6 +176,17 @@ impl<'a> PageScope<'a> {
             }
     }
 
+    /// 本页声明的参数，先按 id 找，再按名称找。
+    fn declared_param(&self, name: &str) -> Option<&'a crate::superpage::SpgParam> {
+        let by_id = self.params.get(name).copied();
+        by_id.or_else(|| {
+            self.params
+                .values()
+                .copied()
+                .find(|param| param.name == name)
+        })
+    }
+
     fn is_custom(&self, model: &str, column: &str) -> bool {
         self.custom_fields.contains(&format!("{model}.{column}"))
     }
@@ -187,10 +199,10 @@ impl<'a> PageScope<'a> {
                 self.page,
                 model,
             )
-            .map_err(|error| anyhow::anyhow!("invalid page-local model id {model}: {error}"))
+            .with_context(|| format!("invalid page-local model id {model}"))
         } else {
             crate::graph_identity::global_node_id(crate::graph_identity::NodeIdKind::Model, model)
-                .map_err(|error| anyhow::anyhow!("invalid global model id {model}: {error}"))
+                .with_context(|| format!("invalid global model id {model}"))
         }
     }
 
@@ -203,10 +215,10 @@ impl<'a> PageScope<'a> {
                 self.page,
                 &local,
             )
-            .map_err(|error| anyhow::anyhow!("invalid page-local field id {local}: {error}"))
+            .with_context(|| format!("invalid page-local field id {local}"))
         } else {
             crate::graph_identity::global_node_id(crate::graph_identity::NodeIdKind::Field, &local)
-                .map_err(|error| anyhow::anyhow!("invalid global field id {local}: {error}"))
+                .with_context(|| format!("invalid global field id {local}"))
         }
     }
 
@@ -1295,8 +1307,14 @@ fn add_own_param(
         &param.name,
     )?;
     let mut meta = serde_json::json!({"kind": "param", "param_id": param.id, "declared": true});
-    if let Some(description) = param.desc.as_ref().filter(|text| !text.is_empty()) {
-        meta["description"] = serde_json::json!(description);
+    let texts = [
+        ("description", &param.desc),
+        ("defaultValue", &param.default_value),
+    ];
+    for (key, text) in texts {
+        if let Some(text) = text.as_ref().filter(|text| !text.is_empty()) {
+            meta[key] = serde_json::json!(text);
+        }
     }
     add_node(
         graph,
@@ -1512,6 +1530,10 @@ pub fn process_spg_file_in_catalog(
     }
 
     let submit_fields = SubmitFields::new(&meta.components);
+    // 旧图保持原来的内容
+    let settings = scope
+        .enabled
+        .then(|| settings::PageSettings::new(&meta.raw));
 
     let mut expr_map: std::collections::HashMap<&str, Vec<&crate::superpage::ComponentExpr>> =
         std::collections::HashMap::new();
@@ -1578,6 +1600,9 @@ pub fn process_spg_file_in_catalog(
                     serde_json::json!(context_data_set),
                 );
             }
+        }
+        if let Some(settings) = &settings {
+            settings.describe_component(&comp.id, &mut comp_meta);
         }
         add_node(
             graph,
@@ -1900,6 +1925,9 @@ pub fn process_spg_file_in_catalog(
                 Some(target_rel.clone()),
                 None,
             )?;
+            if let Some(settings) = &settings {
+                settings.link_embed_params(graph, (&comp.id, &comp_id), &target_rel)?;
+            }
         }
     }
 
@@ -1926,6 +1954,11 @@ pub fn process_spg_file_in_catalog(
                     action_meta[key] = serde_json::json!(text);
                 }
             }
+            if let Some(settings) = &settings
+                && let Some(values) = settings.of_action(&comp.id, index)
+            {
+                action_meta["settings"] = values;
+            }
             add_node(
                 graph,
                 action_id.clone(),
@@ -1939,6 +1972,9 @@ pub fn process_spg_file_in_catalog(
             if action.enabled == ActionEnabled::Off {
                 // 停用的动作不会执行：节点说明它存在，但不连它本来会写、会打开的对象
                 continue;
+            }
+            if let Some(settings) = &settings {
+                settings.link_results(graph, (&comp.id, index), &action_id, &scope)?;
             }
 
             match action.action_type.as_str() {
@@ -2234,17 +2270,22 @@ pub fn process_spg_file_in_catalog(
                     }
                 }
                 "closeDialog" => {
+                    let Some(dialog) = settings::closed_dialog(comp, &submit_fields) else {
+                        continue;
+                    };
+                    let dialog_id = format!("comp:{}|{}", rel_path.replace('\\', "/"), dialog.id);
                     let close_meta = serde_json::json!({
-                        "reason": "Action 'closeDialog' closes current dialog",
+                        "reason": format!("Action 'closeDialog' closes dialog '{}'", dialog.id),
                         "actor_kind": "action",
                         "actor_id": action_id,
                         "operation": "ActionControlsComponent",
                         "trigger": action.trigger_type,
+                        "dialog": dialog.id,
                     });
                     add_edge_with_meta(
                         graph,
                         &action_id,
-                        &comp_id,
+                        &dialog_id,
                         EdgeType::ActionControlsComponent,
                         None,
                         Some(close_meta),
@@ -2307,6 +2348,31 @@ pub fn process_spg_file_in_catalog(
                                 &scope,
                             )?;
                         }
+                    }
+                }
+                "refreshModels" if let Some(settings) = &settings => {
+                    let all = meta.sources.iter().map(|source| source.id.as_str());
+                    let sources =
+                        settings::refreshed_sources(settings, (comp.id.as_str(), index), all);
+                    for source in sources {
+                        let load_meta = serde_json::json!({
+                            "reason": format!("Action 'refreshModels' loads model '{source}' again"),
+                            "actor_kind": "action",
+                            "actor_id": action_id,
+                            "operation": "ActionLoadsData",
+                            "trigger": action.trigger_type,
+                            "target_model": source,
+                        });
+                        // 重新查询只涉及数据源整体，不逐列连边
+                        add_model_write_with_scope(
+                            graph,
+                            &action_id,
+                            source,
+                            "",
+                            EdgeType::ActionLoadsData,
+                            load_meta,
+                            &scope,
+                        )?;
                     }
                 }
                 "resetData" | "newData" | "refreshModels" | "refreshData" | "loadData" => {
@@ -2372,10 +2438,23 @@ pub fn process_spg_file_in_catalog(
 
     // 先注册 dwtable 来源；条件可能是该局部模型在页面上的唯一引用。
     for source in &meta.sources {
-        if source.model_type.as_deref() != Some("dwtable") {
-            continue;
-        }
-        let Some(ref path) = source.path else {
+        // 没写类型时按绑定的表处理，模板里的来源就是这样
+        let is_table = matches!(source.model_type.as_deref(), None | Some("dwtable"));
+        let Some(path) = source.path.as_ref().filter(|_| is_table) else {
+            // 工作流等来源没有表文件，但过滤和组件照样会引用它
+            if scope.enabled && source.model_type.as_deref() != Some("dataflow") {
+                let model_id = scope.model_id(&source.id)?;
+                let kind = source.model_type.as_deref().unwrap_or("dwtable");
+                scope.add_node(
+                    graph,
+                    &model_id,
+                    NodeType::Model,
+                    rel_path.replace('\\', "/"),
+                    source.id.clone(),
+                    Some(serde_json::json!({"modelType": kind})),
+                )?;
+                node_ids.insert(model_id);
+            }
             continue;
         };
 
@@ -2452,7 +2531,7 @@ pub fn process_spg_file_in_catalog(
         };
         let cond_node_id = format!("cond:{}|{}", rel_path.replace(r"\", "/"), cond.condition_id);
         let cond_name = format!("{:?}:{}", cond.condition_type, cond.condition_id);
-        let cond_meta = serde_json::json!({
+        let mut cond_meta = serde_json::json!({
             "condition_type": format!("{:?}", cond.condition_type),
             "effect_type": format!("{:?}", cond.effect_type),
             "subject_type": format!("{:?}", cond.subject_type),
@@ -2463,6 +2542,11 @@ pub fn process_spg_file_in_catalog(
             "owner_id": cond.owner_id,
             "referenced_symbols": symbols,
         });
+        if cond.owner_type == crate::conditions::OwnerType::ModelSource
+            && settings::is_alternative(&meta.raw, &cond.owner_id)
+        {
+            cond_meta["combined_with"] = serde_json::json!("OR");
+        }
         add_node(
             graph,
             cond_node_id.clone(),

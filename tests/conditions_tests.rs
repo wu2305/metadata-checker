@@ -32,7 +32,10 @@ fn test_conditions_count_and_types() {
     assert!(!visible.is_empty(), "Should have visibleCondition records");
 
     let enable = by_type(&records, ConditionType::EnableCondition);
-    assert!(!enable.is_empty(), "Should have enable/disable records");
+    assert!(!enable.is_empty(), "Should have enable records");
+
+    let disable = by_type(&records, ConditionType::DisableCondition);
+    assert!(!disable.is_empty(), "Should have disable records");
 
     let action_ce = by_type(&records, ConditionType::ActionConditionExp);
     assert!(
@@ -118,7 +121,7 @@ fn test_referenced_symbols() {
     // button1 disableCondition 引用 input1.value
     let btn1_disable = records
         .iter()
-        .find(|r| r.owner_id == "button1" && r.condition_type == ConditionType::EnableCondition)
+        .find(|r| r.owner_id == "button1" && r.condition_type == ConditionType::DisableCondition)
         .expect("button1 disableCondition should exist");
     assert!(
         btn1_disable

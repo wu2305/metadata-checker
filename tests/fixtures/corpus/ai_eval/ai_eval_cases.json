@@ -2620,8 +2620,8 @@
           "path": "details.condition_facts.blocking_conditions",
           "op": "array_any",
           "field": "condition_type",
-          "value": "EnableCondition",
-          "description": "必须包含 EnableCondition"
+          "value": "DisableCondition",
+          "description": "必须包含 DisableCondition"
         }
       ],
       "answer_rubric": {
@@ -2671,8 +2671,8 @@
           "path": "details.condition_facts.blocking_conditions",
           "op": "array_any",
           "field": "condition_type",
-          "value": "EnableCondition",
-          "description": "必须包含 EnableCondition",
+          "value": "DisableCondition",
+          "description": "必须包含 DisableCondition",
           "command_index": 0
         },
         {

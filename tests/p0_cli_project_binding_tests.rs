@@ -122,19 +122,32 @@ fn grafeo_build_graph_saves_and_updates_a_non_empty_project() {
     assert_eq!(build()["dirty"], 0);
     assert_eq!(files(), after_first);
 
-    // 失败的重建同样不留副本，已生效的图照常可查。
+    // 列没有名称的表读不成：跳过并报告，其余文件照常可查。
     std::fs::write(
         project_dir.join("bad.tbl"),
         r#"{"properties":{"dbTableName":"t"},"dimensions":[{"name":""}]}"#,
     )
     .expect("write invalid table");
-    assert!(
-        !run_build_graph(&project_dir, Some(project_ref))
-            .status
-            .success()
+    let report = build();
+    assert_eq!(
+        report["diagnostics"][0]["code"],
+        "SCANNER_FILE_PARSE_FAILED"
     );
     std::fs::remove_file(project_dir.join("bad.tbl")).expect("remove invalid table");
-    assert_eq!(files(), after_first);
+    assert_eq!(
+        components(),
+        serde_json::json!([["comp:a.spg|canvas"], ["comp:a.spg|first"]])
+    );
+
+    // 源目录里一个文件也没有：多半是目录写错了，拒绝清空已有的图，也不留副本。
+    let before_empty = files();
+    std::fs::rename(project_dir.join("a.spg"), project_dir.join("a.txt")).expect("hide page");
+    let refused = run_build_graph(&project_dir, Some(project_ref));
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr).to_string();
+    assert!(message.contains("GRAPH_PROJECT_EMPTY"), "{message}");
+    std::fs::rename(project_dir.join("a.txt"), project_dir.join("a.spg")).expect("restore page");
+    assert_eq!(files(), before_empty);
     assert_eq!(
         components(),
         serde_json::json!([["comp:a.spg|canvas"], ["comp:a.spg|first"]])

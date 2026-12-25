@@ -153,11 +153,9 @@ pub fn check_ledgers(
             known.defined |= defined;
         }
     }
+    let is_unreadable = |id: &str| unreadable.iter().any(|file| belongs_to(id, file));
     for (id, node) in &nodes {
-        let excused = || {
-            needs_no_definition(id, ledgers) || unreadable.iter().any(|file| belongs_to(id, file))
-        };
-        if !node.defined && !excused() {
+        if !node.defined && !needs_no_definition(id, ledgers) && !is_unreadable(id) {
             problems.add("no file defines the object", || {
                 format!("{id}, named by {}", node.named_by)
             });
@@ -207,7 +205,7 @@ pub fn check_ledgers(
             NodeType::Field => in_part || !id.starts_with("field:"),
             _ => true,
         };
-        if !contained {
+        if !contained && !is_unreadable(id) {
             problems.add("an object is in no container", || id.to_string());
         }
         if node.node_type == &NodeType::Component && contains_itself(id, &containers) {

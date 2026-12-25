@@ -268,12 +268,20 @@ fn parse_dim_field(dim_obj: &serde_json::Map<String, serde_json::Value>, _idx: u
 /// 不必知道字段出自哪个数组。同名时以维度为准：字段身份是 `<模型>.<字段名>`，不能让两条
 /// 定义争用同一个节点。
 ///
-/// 平台两种写法都接受的 `length`（`32` 与 `"32"`）统一成数字，见 [`number_length`]。
+/// 平台两种写法都接受的 `length`（`32` 与 `"32"`）统一成数字，见 [`plain_definition`]。
 pub fn with_all_fields(mut table: serde_json::Value) -> serde_json::Value {
     for key in ["dimensions", "measures"] {
         if let Some(definitions) = table.get_mut(key).and_then(|value| value.as_array_mut()) {
-            definitions.iter_mut().for_each(number_length);
+            definitions.iter_mut().for_each(plain_definition);
         }
+    }
+    // 写成 null 与没写是一回事
+    if let Some(object) = table.as_object_mut()
+        && object
+            .get("dimensions")
+            .is_some_and(|value| value.is_null())
+    {
+        object.remove("dimensions");
     }
     let measures = match table.get("measures").and_then(|value| value.as_array()) {
         Some(measures) if !measures.is_empty() => measures.clone(),
@@ -309,12 +317,21 @@ pub fn with_all_fields(mut table: serde_json::Value) -> serde_json::Value {
     table
 }
 
+/// 写成 null 的属性等同没写，去掉；长度写成文字的改成数字。
+///
 /// 真实 `.tbl` 里有几十个字段把 `length` 写成 `"32"`。图中该属性是数字，照抄字符串会违反
 /// 图契约，使整个项目停止扫描。空字符串等同没有长度；其他文字原样保留，由契约检查报告。
-fn number_length(definition: &mut serde_json::Value) {
-    let Some(length) = definition.get_mut("length") else {
+fn plain_definition(definition: &mut serde_json::Value) {
+    let Some(definition) = definition.as_object_mut() else {
         return;
     };
+    definition.retain(|key, value| key == "length" || !value.is_null());
+    if let Some(length) = definition.get_mut("length") {
+        read_length(length);
+    }
+}
+
+pub(crate) fn read_length(length: &mut serde_json::Value) {
     let Some(written) = length.as_str().map(str::trim) else {
         return;
     };

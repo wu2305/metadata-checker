@@ -526,9 +526,13 @@ impl<'v> Collector<'v> {
             let detail = format!("data source of '{text}' is not declared on this page");
             return self.unresolved(path, detail, scope);
         }
-        // 表单提交到的字段是写入，由主流程连边。
-        if key == "submitField" {
+        // 表单提交到的字段是写入，刷新的数据源是加载，都由主流程连边。
+        if key == "submitField" || (key == "models" && scope.action_type() == "refreshModels") {
             return;
+        }
+        if key == "responseToVarName" && !self.params.contains(text) {
+            let detail = format!("parameter '{text}' is not declared on this page");
+            return self.unresolved(path, detail, scope);
         }
         if let Some((source, field)) = text.trim().split_once('.')
             && self.sources.contains(source)

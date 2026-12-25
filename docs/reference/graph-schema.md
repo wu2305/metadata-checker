@@ -48,14 +48,15 @@ A component inside a page, dashboard or report (including the canvas root, dialo
   - `component_type` (string): The component's type string.
   - `json_path` (string): Location of the component inside the page JSON.
   - `parent_id` (string): Id of the enclosing component; absent on the root.
-  - `properties` (object): Object with the extracted properties (exp, value, visibleCondition, disableCondition, submitField, ...). On dashboards and reports: title, name, value, tooltip, url, visible, visibleCondition, and the settings of a filter control (scope, autoFilter, impactSource, optionType, dateType).
+  - `properties` (object): Object with the extracted properties (exp, value, visibleCondition, disableCondition, submitField, ...). On pages also what the user sees and must do: title (the label), name (for example the title of a dialog), notNull ("true": the input must be filled in), disable ("true": always locked; "condition": locked while disableCondition holds), validMessage (shown when validExp fails), defaultPanel, defaultStep, defaultTab. On dashboards and reports: title, name, value, tooltip, url, visible, visibleCondition, and the settings of a filter control (scope, autoFilter, impactSource, optionType, dateType).
+  - `options` (array): Pages: the choices written on the component itself (a select, radio or checkbox list), as authored. Choices that come from a data source are Reads and DependsOn edges instead.
   - `dataSet` (string): Bound data set, on data-bound components.
   - `source` (string): Data source reference, on data-bound components.
   - `data_context_component_id` (string): Component that supplies the data context.
   - `data_context_dataSet` (string): Data set of that data context.
   - `data_context_json_path` (string): JSON path of that data context.
   - `data_context_source` (string): Source of that data context.
-- notes: Copying a panel or list column keeps the ids inside it, so one page can hold several components with the same id. One of them keeps the plain id, the others are <id>@2, <id>@3, ... in page order; parent_id and json_path tell them apart. An expression or action that names the id is linked to the one with the plain id, which is a choice the page itself does not make explicit. Some components (for example the canvas root, or a dialog that is only the target of a showDialog action) have no meta. A filter control's scope lists the component ids it is configured for; no edge is written for it. The controls that a filter expression actually refers to are DependsOn edges.
+- notes: A condition property that is switched off in the page (see the rule switched-off-settings-are-left-out) is not in properties and has no Condition node. Copying a panel or list column keeps the ids inside it, so one page can hold several components with the same id. One of them keeps the plain id, the others are <id>@2, <id>@3, ... in page order; parent_id and json_path tell them apart. An expression or action that names the id is linked to the one with the plain id, which is a choice the page itself does not make explicit. Some components (for example the canvas root, or a dialog that is only the target of a showDialog action) have no meta. A filter control's scope lists the component ids it is configured for; no edge is written for it. The controls that a filter expression actually refers to are DependsOn edges.
 
 ### Model
 
@@ -64,7 +65,7 @@ A data model: a table file (.tbl, which may hold a dataflow), a source of one pa
 - id: model:<path of the .tbl file> (for example model:data/tables/sales/orders.tbl; name holds the file name, orders) | model:<page path>|<source id> (a source of one page) | model:db:<datasource>/<schema>.<table> (a table in a database; the schema is left out when the file names none) | model:<name> (only in a redb graph scanned without a project binding, see notes)
 - path: The .tbl file for a table file, the page for a source of a page, and 'database' for a table in a database. In a redb graph scanned without a project binding it can also be a path as written by a referring file, or a placeholder.
 - meta keys:
-  - `modelType` (string): Model kind: App or DataFlow (a scanned .tbl), DatabaseTable (a table in a database), dwtable (a page source bound to a table file). PhysicalTable and DataFlowDependency mark a table that was only referred to because its own file could not be read, or was not scanned.
+  - `modelType` (string): Model kind: App or DataFlow (a scanned .tbl), DatabaseTable (a table in a database), dwtable (a page source bound to a table file), workflow (a page source that lists workflow tasks). PhysicalTable and DataFlowDependency mark a table that was only referred to because its own file could not be read, or was not scanned.
   - `sourcePath` (string): Table path as the page source writes it.
   - `datasource` (string): DatabaseTable: the data source that holds the table.
   - `dbSchema` (string): DatabaseTable: schema inside the data source.
@@ -96,7 +97,7 @@ A table field, or a non-table symbol: a page parameter, a user property or a sys
   - `isDimension` (bool): Whether the field is a dimension; false on a measure.
   - `param_id` (string): On a declared page parameter: the internal id (param1) that expressions on the page use for it. The node is named by the parameter's name, which is what other pages pass.
   - `declared` (bool): On a page parameter: true when the page declares it. False means another page passes this parameter but the page does not declare it, so the page cannot use the value.
-  - `defaultValue` (any): On a parameter of a table or dataflow: the value used when none is passed; may hold ${...}.
+  - `defaultValue` (any): On a declared parameter of a page, table or dataflow: the value used when none is passed; may hold an expression.
   - `desc` (any): Description, as written in the file.
   - `length` (number or null): Declared length; null on some dimensions copied from a page-embedded dataflow.
   - `description` (string): Field description.
@@ -149,7 +150,8 @@ An action configured on a component (click handler and similar).
   - `title` (string): Name the author gave the action, often what the step is for. Absent on most actions.
   - `waitStatus` (string): Result of the earlier action this one waits for: success, fail or end (either). Absent means success.
   - `waitPrev` (string or null, always present): Which earlier action this one waits for: 'nowait' or a '<component>.<action>' reference; null means the one before it.
-- notes: The action's own type (submitData, link, ...) is not stored in meta; it shows in the edges the action has (see each Action* edge type) and in the node name (<actionType>:<action id>). A switched-off action (enabled "false") has only its incoming Triggers edge: what it would write, open or call is left out, because it never happens.
+  - `settings` (object): Pages: the action's other settings with the file's own key names, for example dataRange (which rows an updateData / deleteData touches, see the rule row-scope-of-updates), primaryKeyFieldValues, confirmMsg, successMsg, errorMsg, closeWhenSuccess, content (showMessage), compId / propertyName / propertyValue (setComponentProperty), models (refreshModels), url (webAPI, without its query string). Values passed to webAPI and script actions are left out, because they can hold credentials; those of link and setParamValue are on their PassesParam / ActionSetsParam edges.
+- notes: A setting that is switched off, such as a confirmMsg without showConfirmDialog, is not in settings. The action's own type (submitData, link, ...) is not stored in meta; it shows in the edges the action has (see each Action* edge type) and in the node name (<actionType>:<action id>). A switched-off action (enabled "false") has only its incoming Triggers edge: what it would write, open or call is left out, because it never happens.
 
 ### Condition
 
@@ -158,14 +160,15 @@ An expression with a semantic role: a component's exp / visibleCondition / disab
 - id: cond:<page path>|<component id>#<property>#<n> (component expression; n is the occurrence index) | cond:<page path>|<component id>#<action id>#conditionExp (action conditionExp) | cond:<page path>|<component id>#<action id>#condition (action condition) | cond:<page path>|<source id>#filter#<n>#exp (model filter expression) | cond:<page path>|<source id>#filter#<n>#clause (model filter clause) | cond:<report path>|<sheet id>#<cell address>#0 (formula of a report cell, for example main#C5#0) | cond:<dashboard or report path>|<component id>#<property path>#<n> (any other expression on a component, for example kpi1#measure#0, or main#C5.filters#1 on a cell) | cond:<dashboard or report path>|<component id>#<action id>.<property path>#<n> (expression inside an action) | cond:<dashboard or report path>|<source id>#customFields.<column>#0 (custom field defined on a source) | cond:<path of the .tbl file>|<step id>#<filter, join, update.set, update.where or column.<dbfield>>#<n> (expression in a dataflow step; n counts from 0) | cond:<path of the .tbl file>|$table#<column.<dbfield>, default.<dbfield> or dataFilter>#0 (expression of the table itself) | cond:<page path>|<source id>.<step id>#... (the same in a dataflow defined in a page, dashboard or report) | cond:<page path>|<source id>#<customFields.<column> or params.<param>>#0 (custom field, or value passed to a parameter, of a page source) | cond:<dashboard or report path>|$page#<property path>#<n> (expression that belongs to no component)
 - path: The page or table file the condition lives in.
 - meta keys:
-  - `condition_type` (string, always present): What kind of expression this is: FieldExp, VisibleCondition, SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro. In tables and dataflows: StepFilter, JoinCondition, ComputedColumn, AggregateColumn, SplitColumn, PivotColumn, UnpivotColumn (the columns or fixed values it takes, one per new row), UpdateAssignment, UpdateCondition, TableColumnExp, TableFilter and ColumnDefault. On page sources: CustomFieldExp and SourceParam.
-  - `effect_type` (string, always present): What the expression controls (for example Compute, Show, Filter, Join, Write, Default, Sort, Style, Display).
+  - `condition_type` (string, always present): What kind of expression this is: FieldExp, VisibleCondition (shown while it holds), DisableCondition (locked while it holds), SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro. In tables and dataflows: StepFilter, JoinCondition, ComputedColumn, AggregateColumn, SplitColumn, PivotColumn, UnpivotColumn (the columns or fixed values it takes, one per new row), UpdateAssignment, UpdateCondition, TableColumnExp, TableFilter and ColumnDefault. On page sources: CustomFieldExp and SourceParam.
+  - `effect_type` (string, always present): What the expression controls (for example Compute, Show, Disable, Filter, Join, Write, Default, Sort, Style, Display).
   - `subject_type` (string, always present): Type of the owner.
   - `raw_expr` (string, always present): The expression as written.
   - `normalized_expr` (string, always present): The expression after symbol normalisation. On dashboards and reports: source ids replaced by table names and column names by field names. In tables and dataflows: names replaced by [table].[column] when they stand for one table column.
   - `json_path` (string, always present): Location inside the page or table JSON.
   - `owner_type` (string, always present): Type of the owner.
   - `owner_id` (string, always present): Id of the owner within the page or table.
+  - `combined_with` (string): Filter of a page source: OR when a row needs to match only one of the source's filter conditions. Absent means a row must match all of them. Dashboards, reports and dataflows write such a filter as one expression joined with OR.
   - `step` (string): Dataflow: alias of the step the expression is in.
   - `column` (string): Tables and dataflows: display name of the column the expression computes or fills.
   - `join_type` (string): JoinCondition: LeftJoin, InnerJoin, AntiJoin (rows of the left input without a match), SemiJoin, FullJoin.
@@ -419,16 +422,17 @@ A value is passed into a parameter: by a link action to the target page, or by a
   - `source_expr` (string): Value expression.
 - produced by:
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A link action with a resolved target page: one Action -> param:<page path>|<param> edge per data entry. The endpoint shares identity with reads and assignments of that parameter on the target page.
+  - `scanner/spg/settings.rs::link_embed_params`: An embedsuperpage component with a resolved target page: one Component -> param:<page path>|<param> edge per entry of its params.
   - `scanner/ui.rs::process_ui_document`: The same for a link action on a dashboard or report, and for the query string of an iframe that embeds a scanned page.
   - `scanner/spg/source_logic.rs::write_source_logic`: A page source that sets a parameter of its table or dataflow: Condition (condition_type SourceParam, the value) -> param:<table path>|<param> or param:<page path>|<source id>.<param>. The Condition's DependsOn edges name the components and page parameters the value comes from.
-- when absent: Only link actions that carry parameters and whose target resolves produce it. A parameter the table does not declare is a SCANNER_UNRESOLVED_REFERENCE occurrence. On dashboards and reports the parameters of a source are not read.
+- when absent: Only link actions and embedded pages that carry parameters and whose target resolves produce it. A parameter the table does not declare is a SCANNER_UNRESOLVED_REFERENCE occurrence. On dashboards and reports the parameters of a source are not read.
 
 ### ActionSetsParam
 
-A setParamValue action sets a page parameter.
+An action sets a page parameter: setParamValue, or an action that stores its result there (webAPI, importData, ocr).
 
 - endpoints: Action -> Field
-- field_path: always set (The value expression being assigned (for example =model1.fieldB).)
+- field_path: always set (The value expression being assigned (for example =model1.fieldB); response when the parameter receives the reply of a webAPI or importData action.)
 - meta keys:
   - `actor_kind` (string): action.
   - `actor_id` (string): Action id.
@@ -436,15 +440,18 @@ A setParamValue action sets a page parameter.
   - `trigger` (string): Event that fires the action.
   - `reason` (string): Why the edge exists.
   - `target_field` (string): Parameter name.
-  - `source_expr` (string): Value expression.
+  - `source_expr` (string): Value expression, or the name of the recognised field.
+  - `source_field` (string): The setting that names the parameter: responseToVarName, responseToVarNames or compValues. Absent on setParamValue.
+  - `value_source` (string): With source_field: response, recognised field or expression.
 - produced by:
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A setParamValue action: one Action -> param:<page path>|<param> edge per entry of the action's params.
+  - `scanner/spg/settings.rs::link_result`: webAPI / importData with responseToVarName; ocr with responseToVarNames or compValues whose name is a parameter and not a component.
   - `scanner/ui.rs::process_ui_document`: The same on dashboards and reports, for parameters the page declares.
-- when absent: Only setParamValue actions produce it.
+- when absent: Only the action types above produce it. Scripts can set parameters too, and that is not recorded.
 
 ### ActionControlsComponent
 
-An action controls a UI component: opens or closes a dialog, shows or hides a component, switches a panel.
+An action controls a UI component: opens or closes a dialog, shows or hides a component, switches a panel, sets a property or a value.
 
 - endpoints: Action -> Component
 - field_path: never set (Not set.)
@@ -455,20 +462,22 @@ An action controls a UI component: opens or closes a dialog, shows or hides a co
   - `trigger` (string): Event that fires the action.
   - `reason` (string): Says whether it opens, closes, shows, hides or switches.
   - `target_component` (string): Id of the component shown or hidden, on showComponent / hideComponent.
-  - `dialog` (string): Dialog id, for showDialog.
+  - `dialog` (string): Dialog id, for showDialog and closeDialog.
   - `panel` (string or null): Panel id, for switchPanel; null when unset.
   - `panelbook` (string): Panel book id, for switchPanel.
   - `source_field` (string): The property holding the reference.
   - `json_path` (string): Where in the page JSON the reference is.
   - `source_expr` (string): The property's value, on edges found by property name.
+  - `value_source` (string): On ocr edges: recognised field or expression.
 - produced by:
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: showComponent / hideComponent: one edge per entry of the action's target components.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: showDialog: the dialog component named by the action.
-  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: closeDialog: points at the component the action sits on (the dialog being closed).
+  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: closeDialog: the nearest dialog around the component the action sits on.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: switchPanel: the action's panel book.
+  - `scanner/spg/settings.rs::link_result`: ocr: each component that receives a recognised value.
   - `scanner/ui.rs::process_ui_document`: Dashboards and reports: switchPanel (the panel book), setComponentProperty (the component) and filter (each component in its scope).
   - `scanner/spg/references.rs::link_references`: setComponentProperty / invokeComponentMethod (the component they act on) and scroll (the component scrolled to).
-- when absent: Only UI-control action types produce it. A showComponent / hideComponent whose target id is not a component of the page produces no edge (the scanner does not create the target, and the store drops an edge to a missing node), and nothing in the graph marks the gap.
+- when absent: Only UI-control action types produce it. A closeDialog outside any dialog has no edge: it closes the dialog in which another page opened this one, and the page does not say which. A showComponent / hideComponent whose target id is not a component of the page produces no edge (the scanner does not create the target, and the store drops an edge to a missing node), and nothing in the graph marks the gap.
 
 ### ActionValidates
 
@@ -494,7 +503,7 @@ A validateData action validates a model field.
 A loadData / resetData style action loads or resets a model, or the components it names.
 
 - endpoints: Action -> Model; Action -> Component
-- field_path: set on some edges (Action -> Model: <model>.* (the whole model). Action -> Component: not set.)
+- field_path: set on some edges (Action -> Model: <model>.* (the whole model), or just <model> for refreshModels. Action -> Component: not set.)
 - meta keys:
   - `actor_kind` (string): action.
   - `actor_id` (string): Action id.
@@ -505,6 +514,7 @@ A loadData / resetData style action loads or resets a model, or the components i
   - `target_component` (string): Component loaded or reset, on Action -> Component edges.
 - produced by:
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: resetData / newData / refreshModels / refreshData / loadData with a data set, or with components whose submitField names a model: Action -> Model with field <model>.* (through add_model_write_with_scope, so a FieldWrite edge to field:<model>.* with operation ActionLoadsData comes with it).
+  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: refreshModels: the model node of every source it names, or of every source of the page when it names none or 'all', and of the table behind it. field_path is the source id; no FieldWrite edge.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: The same action types with only submit components that carry no submitField: Action -> each named Component, no field_path.
 - when absent: Only load / reset / refresh action types produce it. A submit component id that is not a component of the page produces no Component edge, and nothing in the graph marks the gap.
 
@@ -684,7 +694,7 @@ A webAPI action, a dataflow Script node or a script import points at a backend s
 ## Interpretation rules
 
 - **static-only**: The graph holds static metadata only. Runtime facts (whether a parameter is actually passed, whether a table has rows, what a user sees right now) cannot be read from it. Say 'cannot be determined from the graph' instead of guessing.
-- **hidden-is-configuration**: A component with a visibleCondition (or disableCondition) is hidden or disabled by configuration under some state. That is intended behaviour, not a rendering fault; do not report it as a defect.
+- **hidden-is-configuration**: A component with a visibleCondition is shown only while that expression holds; one with a disableCondition is locked while that expression holds. That is intended behaviour, not a rendering fault; do not report it as a defect.
 - **absent-edge-is-not-absent-relation**: A missing edge does not always mean the relation does not exist. Check the edge type's absent_when: unresolved navigation or embed targets (recorded in the page's scanner_entry record) and unrecognised expression text produce no edge.
 - **tables-are-found-by-name**: Questions name a table by its file name or by its database table. Match m.name for the file name, and expect several rows: files in different folders can share a name and hold different columns, so say which path you answer about. For a database table, match the node with modelType DatabaseTable and follow OutputsTo backwards to the files.
 - **dangling-page**: A Page node with no Contains edge is not necessarily a reference to a missing file: a scanned page with no canvas has none either. In a project scan every Page node is backed by a scanned file, which has an IndexState record with key 'file_state:<path>'; a link or embed to a page that does not exist produces no Page node (see absent_when of ActionNavigates and EmbedsPage). A graph built by an older scanner version may still hold Page nodes without that record until its next scan, which removes them.
@@ -693,7 +703,9 @@ A webAPI action, a dataflow Script node or a script import points at a backend s
 - **field-nodes-include-symbols**: Field nodes include page parameters (param:), user properties (user:) and system variables (system:), not only table fields (field:). The id prefix tells them apart and is authoritative; Newly scanned parameter nodes have meta.kind = param; the node alone does not prove a parameter declaration.
 - **field-path-varies**: r.field_path does not mean the same thing on every edge type: usually <model>.<field>, but an expression on PassesParam / ActionSetsParam, a page path on ActionNavigates / EmbedsPage, a table path on DataflowInput / DataflowOutput. See each edge type's field_path_meaning.
 - **actions-run-in-order**: When an event fires, the component's actions with that triggerType run in meta.order, each after the previous one succeeded. Only an action with enabled "condition" can change this, through waitPrev and waitStatus. Actions with enabled "false" are skipped and take no part in the order. Read order, enabled, conditionExp, waitPrev, waitStatus and title together before describing the steps of a button.
-- **model-filters-are-conditions**: Filters configured on a model are Condition nodes owned by that model (DependsOn edge with meta.operation = Conditions, json_path starting with sources[...].filter). Read their raw_expr for the filter fields and values.
+- **row-scope-of-updates**: updateData and deleteData touch only the rows that settings.dataRange names: currentRow (also the default, filled in when the page leaves it out), checked, highlight, primaryKey (the rows whose key equals settings.primaryKeyFieldValues) or resultset (every row of the data set after its filters). Always state it when you describe such an action.
+- **switched-off-settings-are-left-out**: On .spg pages and dashboards the platform ignores a condition whose switch is not on: visibleCondition needs visible = condition, disableCondition needs disable = condition, conditionExp needs enabled = condition, validExp needs validEnabled. The editor keeps the unused text in the file; the graph leaves it out, so every condition you find is in force.
+- **model-filters-are-conditions**: Filters configured on a model are Condition nodes owned by that model (DependsOn edge with meta.operation = Conditions, json_path starting with sources[...].filter). Read their raw_expr for the filter fields and values. A row must match all filters of a source, unless their meta has combined_with OR: then one match is enough.
 - **portals-list-pages-and-decide-the-device**: An incoming OpensPage edge with meta.visibility other than hidden means a portal menu lists the page; meta.device on that edge says desktop or mobile, and a page listed by both kinds of portal is on both. File names and suffixes such as _H5 say nothing about the device. A page without such an edge is not unpublished or unused: business systems built from .spg pages leave many pages out of the portal on purpose and open them from another page (ActionNavigates, EmbedsPage) or by a direct link. Treating 'listed by a portal' as 'published' is a convention of some projects, for example a search over dashboards; do not assume it.
 - **expressions-are-not-metrics**: A dashboard or report expression is a fact about that page: what it computes, from which fields, under which filters. The graph does not say which expressions are business metrics or whether two expressions mean the same metric. For the full calculation, combine the expression's own Condition node, the ComponentFilter and HavingFilter conditions next to it, the SourceFilterExp conditions of its source, and the filter controls that reach it.
 - **scripts-are-listed-not-read**: Script nodes and their ExecutesScript / LinksScript edges say that a script exists and who points at it. Nothing in the scan says what a script reads, writes or changes: a script without further edges is not known to be harmless, and a page whose script action is bound may still have its components changed at run time.
@@ -710,6 +722,8 @@ A webAPI action, a dataflow Script node or a script import points at a backend s
   `MATCH (a:Node)-[r:ActionNavigates]->(p:Node) RETURN a.id, p.id`
 - What does a button do: its actions, then what each one touches (replace the id; sort the rows by order in meta):
   `MATCH (c:Node)-[:Triggers]->(a:Node)-[r]->(t:Node) WHERE c.id = 'comp:app/order.spg|button1' RETURN a.name, a.meta, type(r), t.id, r.field_path`
+- Which inputs must the user fill in, with their labels:
+  `MATCH (c:Node) WHERE c.node_type = 'Component' AND c.meta CONTAINS '"notNull":"true"' RETURN c.id, c.meta`
 - Which actions are switched off:
   `MATCH (c:Node)-[:Triggers]->(a:Node) WHERE a.meta CONTAINS '"enabled":"false"' RETURN c.id, a.id, a.meta`
 - What is a column that a page uses called, and how is it defined (replace the id):
