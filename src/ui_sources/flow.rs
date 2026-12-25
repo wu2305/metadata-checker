@@ -1161,14 +1161,20 @@ impl Resolver<'_, '_> {
             }
             None => None,
         };
-        if node.kind == "Union"
-            && let Some(row) = union_row(node.value, named, input)
-        {
+        if node.kind == "Union" && node.value.get("unionMapArray").is_some() {
+            let row = union_row(node, named, input)?;
             for (branch, source) in node.inputs.iter().zip(row) {
-                // 某个分支没有这一列时，对应位置为空
-                if let (Some(branch), Some(source)) = (branch, source.as_str()) {
-                    self.trace_into(*branch, source, visited, origins)?;
+                // 空位表示这个分支没有该列，不能把它移到下一个分支。
+                if source.is_null() || source.as_str() == Some("") {
+                    continue;
                 }
+                let (Some(branch), Some(source)) = (branch, source.as_str()) else {
+                    return Err(format!(
+                        "invalid union input of step {} for {input}",
+                        node.alias
+                    ));
+                };
+                self.trace_into(*branch, source, visited, origins)?;
             }
             return Ok(());
         }
@@ -1439,16 +1445,47 @@ fn unpivoted_column(node: &Value, column: &str) -> Option<String> {
     (!values.is_empty()).then(|| values.join(", "))
 }
 
-/// 并集里列 `input` 所在的一行：各分支对应的列名，次序同输入节点。
-fn union_row<'v>(node: &'v Value, branch: Option<usize>, input: &str) -> Option<&'v [Value]> {
-    items(node, "unionMapArray").find_map(|row| {
-        let values = row.get("values")?.as_array()?;
-        let matches = match branch {
-            Some(branch) => values.get(branch).and_then(Value::as_str) == Some(input),
-            None => values.iter().any(|value| value.as_str() == Some(input)),
-        };
-        matches.then_some(values.as_slice())
-    })
+/// 平台的 Union 按输入位置存列名，自动匹配时会转大写。没有直接步骤名时，同一行的
+/// 多个同名分支仍是一个映射；命中多行才有歧义。旧文件未写 visible 时沿用原有映射。
+fn union_row<'v>(
+    node: &Node<'v>,
+    branch: Option<usize>,
+    input: &str,
+) -> Result<&'v [Value], String> {
+    let key = input.to_uppercase();
+    let matches = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|name| name.to_uppercase() == key)
+    };
+    let mut rows = items(node.value, "unionMapArray")
+        .filter(|row| row.get("visible") != Some(&Value::Bool(false)))
+        .filter_map(|row| row.get("values")?.as_array())
+        .filter(|values| match branch {
+            Some(at) => values.get(at).is_some_and(matches),
+            None => values.iter().any(matches),
+        });
+    let Some(row) = rows.next() else {
+        return Err(format!(
+            "no visible mapping of union {} for {input}",
+            node.alias
+        ));
+    };
+    if rows.next().is_some() {
+        return Err(format!(
+            "multiple mappings of union {} for {input}",
+            node.alias
+        ));
+    }
+    if row.len() != node.inputs.len() {
+        return Err(format!(
+            "union {} has {} inputs but {} entries for {input}",
+            node.alias,
+            node.inputs.len(),
+            row.len()
+        ));
+    }
+    Ok(row)
 }
 
 fn joins(node: &Value) -> Value {

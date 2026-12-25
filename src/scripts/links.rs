@@ -234,9 +234,10 @@ impl<'a> ScriptProject<'a> {
         has_method_param: bool,
         links: &mut ScriptLinks,
     ) -> Result<()> {
-        // 查询参数里可能有口令，诊断只写路径
+        // 片段不随请求发给服务器；其中的问号也不能引入 method 参数。
+        let url = url.split_once('#').map_or(url, |(before, _)| before);
         let (path, query) = url.split_once('?').unwrap_or((url, ""));
-        let path = path.split('#').next().unwrap_or(path).trim();
+        let path = path.trim();
         if path.is_empty() {
             links.report(action, "url", "webAPI action has no url");
             return Ok(());
@@ -521,8 +522,6 @@ fn is_project(import: &str) -> bool {
 /// 查询串里的 `method` 参数。
 fn query_method(query: &str) -> Option<String> {
     query
-        .split('#')
-        .next()?
         .split('&')
         .filter_map(|pair| pair.split_once('='))
         .find(|(name, value)| *name == "method" && !value.is_empty())
