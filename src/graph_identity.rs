@@ -447,10 +447,6 @@ fn cond_local_problem(local: &str) -> Option<&'static str> {
         "条件局部名应为 `<source>#filter#<n>#exp|clause`、`<组件>#<动作>#conditionExp|condition` 或 `<组件>#<属性>#<序号>`，各部分非空",
     );
     let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    let non_empty_pair = |text: &str| {
-        text.rsplit_once('#')
-            .is_some_and(|(left, right)| !left.is_empty() && !right.is_empty())
-    };
     let Some((head, tail)) = local.rsplit_once('#') else {
         return SHAPE;
     };
@@ -461,8 +457,9 @@ fn cond_local_problem(local: &str) -> Option<&'static str> {
                     .rsplit_once('#')
                     .is_some_and(|(owner, marker)| marker == "filter" && !owner.is_empty())
         }),
-        "conditionExp" | "condition" => non_empty_pair(head),
-        number if is_number(number) => non_empty_pair(head),
+        // 动作 id 和数据库列名本身可以以 `#` 结尾（`SERIAL#`），不能只看最后一个 `#`
+        "conditionExp" | "condition" => has_inner_separator(head, b'#'),
+        number if is_number(number) => has_inner_separator(head, b'#'),
         _ => false,
     };
     if valid { None } else { SHAPE }

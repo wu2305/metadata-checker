@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 pub enum ConditionType {
     VisibleCondition,
     EnableCondition,
+    DisableCondition,
     ActionConditionExp,
     ActionCondition,
     ItemFilter,
@@ -102,7 +103,8 @@ impl From<&ExprDiagnostic> for ConditionDiagnostic {
 fn field_to_condition_type(field: &str) -> ConditionType {
     match field {
         "visibleCondition" | "visible" => ConditionType::VisibleCondition,
-        "enable" | "disableCondition" => ConditionType::EnableCondition,
+        "enable" => ConditionType::EnableCondition,
+        "disableCondition" => ConditionType::DisableCondition,
         "conditionExp" => ConditionType::ActionConditionExp,
         "condition" => ConditionType::ActionCondition,
         "itemFilter" => ConditionType::ItemFilter,
@@ -129,6 +131,7 @@ fn condition_type_to_effect_type(ct: &ConditionType) -> EffectType {
     match ct {
         ConditionType::VisibleCondition => EffectType::Show,
         ConditionType::EnableCondition => EffectType::Enable,
+        ConditionType::DisableCondition => EffectType::Disable,
         ConditionType::ActionConditionExp | ConditionType::ActionCondition => EffectType::Execute,
         ConditionType::ItemFilter
         | ConditionType::SourceFilterExp
@@ -469,16 +472,9 @@ pub fn scan_conditions(spg: &SuperPageMetadata, source_file: Option<&str>) -> Ve
                             });
                         }
 
-                        if let Some(left_exp) = clause.get("leftExp").and_then(|v| v.as_str()) {
-                            let right_value = clause
-                                .get("rightValue")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let operator = clause
-                                .get("operator")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let combined = format!("{} {} {}", left_exp, operator, right_value);
+                        if let Some(left_exp) = clause.get("leftExp").and_then(|v| v.as_str())
+                            && let Some(combined) = crate::ui_sources::source_clause_text(clause)
+                        {
                             let parse_result = parse_expression_ast(left_exp);
                             let refs = ref_context.symbols(&parse_result.refs);
                             records.push(ConditionRecord {

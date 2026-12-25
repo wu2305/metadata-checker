@@ -280,6 +280,7 @@ fn run_gql_read_only(db: &GrafeoDB, query: &str, max_rows: usize) -> Result<GqlR
         rows,
         total_rows,
         truncated: total_rows > max_rows,
+        warnings: crate::gql_names::unknown_names(query),
     })
 }
 

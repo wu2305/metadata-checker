@@ -14,6 +14,8 @@ use std::path::Path;
 /// 表达式引用解析：识别组件值引用、模型字段引用、页面参数引用等。
 mod component_ids;
 mod raw_types;
+pub(crate) mod switches;
+pub(crate) use component_ids::{check_ids, components_by_id};
 use raw_types::*;
 mod types;
 pub use types::*;
@@ -55,7 +57,7 @@ pub fn parse_superpage_from_value(raw_value: serde_json::Value) -> Result<SuperP
         ..Default::default()
     };
     if let Some(canvas) = raw.canvas {
-        extract_components(&canvas, None, &mut meta.components, &mut meta.expressions);
+        extract_components(&canvas, None, &mut meta.components, &mut meta.expressions)?;
     }
 
     // Post-process: resolve refs with known context (component_ids, source_ids, param_ids)
@@ -70,11 +72,12 @@ pub fn parse_superpage_from_value(raw_value: serde_json::Value) -> Result<SuperP
 }
 
 /// 同 [`parse_superpage_from_value`]，但页面里重复的组件 id 先编号，
-/// 见 [`component_ids::number_repeated_ids`]。
+/// 见 [`component_ids::number_repeated_ids`]；开关没有打开的属性不读，见 [`switches`]。
 pub fn parse_superpage_with_unique_ids(
     mut raw_value: serde_json::Value,
 ) -> Result<SuperPageMetadata> {
     component_ids::number_repeated_ids(&mut raw_value);
+    switches::remove_switched_off(&mut raw_value);
     parse_superpage_from_value(raw_value)
 }
 
@@ -401,7 +404,7 @@ fn extract_child_components(
     parent_id: Option<String>,
     components: &mut Vec<SpgComponent>,
     expressions: &mut Vec<ComponentExpr>,
-) {
+) -> Result<()> {
     for child in raw
         .components
         .iter()
@@ -409,10 +412,9 @@ fn extract_child_components(
         .chain(&raw.steps)
         .chain(&raw.comps)
     {
-        extract_components(child, parent_id.clone(), components, expressions);
+        extract_components(child, parent_id.clone(), components, expressions)?;
     }
-    // 形态感知递归：排除列表键与混合形态数组不递归（后者由 scanner 安全网计数）；
-    // 单个元素反序列化失败只跳过该元素，不阻塞其余子树
+    // 形态感知递归：排除列表键与混合形态数组不递归（后者由 scanner 安全网计数）
     for (key, value) in raw.extra.iter() {
         if NON_COMPONENT_CONTAINER_KEYS.contains(&key.as_str()) || !is_component_array(value) {
             continue;
@@ -421,15 +423,13 @@ fn extract_child_components(
             continue;
         };
         for item in items {
-            // 单个元素反序列化失败只跳过该元素，不阻塞其余子树。
-            // 已知取舍：scanner 侧按原始 Value 判定（不反序列化），此处静默跳过
-            // 会造成 scanner 计入组件而 superpage 丢元素且两侧都无信号；
-            // 形态判定已过滤绝大多数不匹配样本，暂不为此新增诊断。
-            if let Ok(child) = serde_json::from_value::<RawComponent>(item.clone()) {
-                extract_components(&child, parent_id.clone(), components, expressions);
-            }
+            // 读不懂的元素不能悄悄跳过：引用解析按原文遍历，会找到没有主人的动作
+            let child = serde_json::from_value::<RawComponent>(item.clone())
+                .with_context(|| format!("Failed to parse a component in {key}"))?;
+            extract_components(&child, parent_id.clone(), components, expressions)?;
         }
     }
+    Ok(())
 }
 
 fn extract_components(
@@ -437,10 +437,9 @@ fn extract_components(
     parent_id: Option<String>,
     components: &mut Vec<SpgComponent>,
     expressions: &mut Vec<ComponentExpr>,
-) {
+) -> Result<()> {
     if raw.id.is_empty() || raw.component_type.is_empty() {
-        extract_child_components(raw, parent_id, components, expressions);
-        return;
+        return extract_child_components(raw, parent_id, components, expressions);
     }
 
     let mut comp = SpgComponent {
@@ -681,7 +680,7 @@ fn extract_components(
 
     components.push(comp);
 
-    extract_child_components(raw, Some(raw.id.clone()), components, expressions);
+    extract_child_components(raw, Some(raw.id.clone()), components, expressions)
 }
 
 /// 将组件属性中的标量 JSON 值转换为字符串，数组取第一个字符串项

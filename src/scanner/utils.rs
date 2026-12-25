@@ -144,7 +144,7 @@ impl std::fmt::Display for ReferenceUnresolved {
             }
             Self::AbsolutePath { reference } => write!(
                 f,
-                "absolute reference points outside the project: {reference}"
+                "absolute reference points outside the project: {reference} (the first segment must be this project's folder name or the last segment of --project-ref)"
             ),
             Self::EscapesRoot { reference } => {
                 write!(f, "reference escapes the project root: {reference}")
@@ -170,6 +170,18 @@ pub(crate) fn locate_app_dir(segments: &[&str]) -> Option<usize> {
     (1..segments.len())
         .find(|&index| segments[index - 1] == "app" && segments[index].ends_with(".app"))
 }
+
+/// 文件内容本身说不通，不是扫描器的错误；绑定项目的扫描跳过这个文件并报告。
+#[derive(Debug)]
+pub(crate) struct ContentProblem(pub String);
+
+impl std::fmt::Display for ContentProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ContentProblem {}
 
 /// 推断项目根（根下并列 `app/`、`ana/`、`data/`）在 `rel_path` 里的位置，返回根之前的段。
 ///

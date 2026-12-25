@@ -175,7 +175,7 @@ mod tests {
         ];
         let project = UiProject::new(
             files.map(String::from),
-            Some("DEV".to_string()),
+            ["DEV".to_string()],
             TableIdentity::File,
             |path| anyhow::bail!("portals do not read {path}"),
         );

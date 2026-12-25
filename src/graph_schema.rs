@@ -277,7 +277,12 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             opt(
                 "properties",
                 Object,
-                "Object with the extracted properties (exp, value, visibleCondition, disableCondition, submitField, ...). On dashboards and reports: title, name, value, tooltip, url, visible, visibleCondition, and the settings of a filter control (scope, autoFilter, impactSource, optionType, dateType).",
+                "Object with the extracted properties (exp, value, visibleCondition, disableCondition, submitField, ...). On pages also what the user sees and must do: title (the label), name (for example the title of a dialog), notNull (\"true\": the input must be filled in), disable (\"true\": always locked; \"condition\": locked while disableCondition holds), validMessage (shown when validExp fails), defaultPanel, defaultStep, defaultTab. On dashboards and reports: title, name, value, tooltip, url, visible, visibleCondition, and the settings of a filter control (scope, autoFilter, impactSource, optionType, dateType).",
+            ),
+            opt(
+                "options",
+                Array,
+                "Pages: the choices written on the component itself (a select, radio or checkbox list), as authored. Choices that come from a data source are Reads and DependsOn edges instead.",
             ),
             opt("dataSet", Str, "Bound data set, on data-bound components."),
             opt(
@@ -303,7 +308,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             opt("data_context_source", Str, "Source of that data context."),
         ],
         meta_open: false,
-        notes: "Copying a panel or list column keeps the ids inside it, so one page can hold several components with the same id. One of them keeps the plain id, the others are <id>@2, <id>@3, ... in page order; parent_id and json_path tell them apart. An expression or action that names the id is linked to the one with the plain id, which is a choice the page itself does not make explicit. Some components (for example the canvas root, or a dialog that is only the target of a showDialog action) have no meta. A filter control's scope lists the component ids it is configured for; no edge is written for it. The controls that a filter expression actually refers to are DependsOn edges.",
+        notes: "A condition property that is switched off in the page (see the rule switched-off-settings-are-left-out) is not in properties and has no Condition node. Copying a panel or list column keeps the ids inside it, so one page can hold several components with the same id. One of them keeps the plain id, the others are <id>@2, <id>@3, ... in page order; parent_id and json_path tell them apart. An expression or action that names the id is linked to the one with the plain id, which is a choice the page itself does not make explicit. Some components (for example the canvas root, or a dialog that is only the target of a showDialog action) have no meta. A filter control's scope lists the component ids it is configured for; no edge is written for it. The controls that a filter expression actually refers to are DependsOn edges.",
     },
     NodeTypeSchema {
         node_type: NodeType::Model,
@@ -320,7 +325,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             opt(
                 "modelType",
                 Str,
-                "Model kind: App or DataFlow (a scanned .tbl), DatabaseTable (a table in a database), dwtable (a page source bound to a table file). PhysicalTable and DataFlowDependency mark a table that was only referred to because its own file could not be read, or was not scanned.",
+                "Model kind: App or DataFlow (a scanned .tbl), DatabaseTable (a table in a database), dwtable (a page source bound to a table file), workflow (a page source that lists workflow tasks). PhysicalTable and DataFlowDependency mark a table that was only referred to because its own file could not be read, or was not scanned.",
             ),
             opt("sourcePath", Str, "Table path as the page source writes it."),
             opt("datasource", Str, "DatabaseTable: the data source that holds the table."),
@@ -421,7 +426,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             opt(
                 "defaultValue",
                 Any,
-                "On a parameter of a table or dataflow: the value used when none is passed; may hold ${...}.",
+                "On a declared parameter of a page, table or dataflow: the value used when none is passed; may hold an expression.",
             ),
             opt("desc", Any, "Description, as written in the file."),
             opt("length", Number, "Declared length; null on some dimensions copied from a page-embedded dataflow.").nullable(),
@@ -548,9 +553,14 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
                 "Which earlier action this one waits for: 'nowait' or a '<component>.<action>' reference; null means the one before it.",
             )
             .nullable(),
+            opt(
+                "settings",
+                Object,
+                "Pages: the action's other settings with the file's own key names, for example dataRange (which rows an updateData / deleteData touches, see the rule row-scope-of-updates), primaryKeyFieldValues, confirmMsg, successMsg, errorMsg, closeWhenSuccess, content (showMessage), compId / propertyName / propertyValue (setComponentProperty), models (refreshModels), url (webAPI, without its query string). Values passed to webAPI and script actions are left out, because they can hold credentials; those of link and setParamValue are on their PassesParam / ActionSetsParam edges.",
+            ),
         ],
         meta_open: false,
-        notes: "The action's own type (submitData, link, ...) is not stored in meta; it shows in the edges the action has (see each Action* edge type) and in the node name (<actionType>:<action id>). A switched-off action (enabled \"false\") has only its incoming Triggers edge: what it would write, open or call is left out, because it never happens.",
+        notes: "A setting that is switched off, such as a confirmMsg without showConfirmDialog, is not in settings. The action's own type (submitData, link, ...) is not stored in meta; it shows in the edges the action has (see each Action* edge type) and in the node name (<actionType>:<action id>). A switched-off action (enabled \"false\") has only its incoming Triggers edge: what it would write, open or call is left out, because it never happens.",
     },
     NodeTypeSchema {
         node_type: NodeType::Condition,
@@ -577,12 +587,12 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             req(
                 "condition_type",
                 Str,
-                "What kind of expression this is: FieldExp, VisibleCondition, SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro. In tables and dataflows: StepFilter, JoinCondition, ComputedColumn, AggregateColumn, SplitColumn, PivotColumn, UnpivotColumn (the columns or fixed values it takes, one per new row), UpdateAssignment, UpdateCondition, TableColumnExp, TableFilter and ColumnDefault. On page sources: CustomFieldExp and SourceParam.",
+                "What kind of expression this is: FieldExp, VisibleCondition (shown while it holds), DisableCondition (locked while it holds), SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro. In tables and dataflows: StepFilter, JoinCondition, ComputedColumn, AggregateColumn, SplitColumn, PivotColumn, UnpivotColumn (the columns or fixed values it takes, one per new row), UpdateAssignment, UpdateCondition, TableColumnExp, TableFilter and ColumnDefault. On page sources: CustomFieldExp and SourceParam.",
             ),
             req(
                 "effect_type",
                 Str,
-                "What the expression controls (for example Compute, Show, Filter, Join, Write, Default, Sort, Style, Display).",
+                "What the expression controls (for example Compute, Show, Disable, Filter, Join, Write, Default, Sort, Style, Display).",
             ),
             req("subject_type", Str, "Type of the owner."),
             req("raw_expr", Str, "The expression as written."),
@@ -594,6 +604,11 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             req("json_path", Str, "Location inside the page or table JSON."),
             req("owner_type", Str, "Type of the owner."),
             req("owner_id", Str, "Id of the owner within the page or table."),
+            opt(
+                "combined_with",
+                Str,
+                "Filter of a page source: OR when a row needs to match only one of the source's filter conditions. Absent means a row must match all of them. Dashboards, reports and dataflows write such a filter as one expression joined with OR.",
+            ),
             opt("step", Str, "Dataflow: alias of the step the expression is in."),
             opt(
                 "column",
@@ -1137,6 +1152,10 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 "A link action with a resolved target page: one Action -> param:<page path>|<param> edge per data entry. The endpoint shares identity with reads and assignments of that parameter on the target page.",
             ),
             producer(
+                "scanner/spg/settings.rs::link_embed_params",
+                "An embedsuperpage component with a resolved target page: one Component -> param:<page path>|<param> edge per entry of its params.",
+            ),
+            producer(
                 UI,
                 "The same for a link action on a dashboard or report, and for the query string of an iframe that embeds a scanned page.",
             ),
@@ -1145,15 +1164,15 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 "A page source that sets a parameter of its table or dataflow: Condition (condition_type SourceParam, the value) -> param:<table path>|<param> or param:<page path>|<source id>.<param>. The Condition's DependsOn edges name the components and page parameters the value comes from.",
             ),
         ],
-        absent_when: "Only link actions that carry parameters and whose target resolves produce it. A parameter the table does not declare is a SCANNER_UNRESOLVED_REFERENCE occurrence. On dashboards and reports the parameters of a source are not read.",
+        absent_when: "Only link actions and embedded pages that carry parameters and whose target resolves produce it. A parameter the table does not declare is a SCANNER_UNRESOLVED_REFERENCE occurrence. On dashboards and reports the parameters of a source are not read.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::ActionSetsParam,
-        summary: "A setParamValue action sets a page parameter.",
+        summary: "An action sets a page parameter: setParamValue, or an action that stores its result there (webAPI, importData, ocr).",
         emitted: true,
         endpoints: &[pair(NodeType::Action, NodeType::Field)],
         field_path: FieldPathUse::Always,
-        field_path_meaning: "The value expression being assigned (for example =model1.fieldB).",
+        field_path_meaning: "The value expression being assigned (for example =model1.fieldB); response when the parameter receives the reply of a webAPI or importData action.",
         meta_keys: &[
             opt("actor_kind", Str, "action."),
             opt("actor_id", Str, "Action id."),
@@ -1161,7 +1180,21 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             opt("trigger", Str, "Event that fires the action."),
             opt("reason", Str, "Why the edge exists."),
             opt("target_field", Str, "Parameter name."),
-            opt("source_expr", Str, "Value expression."),
+            opt(
+                "source_expr",
+                Str,
+                "Value expression, or the name of the recognised field.",
+            ),
+            opt(
+                "source_field",
+                Str,
+                "The setting that names the parameter: responseToVarName, responseToVarNames or compValues. Absent on setParamValue.",
+            ),
+            opt(
+                "value_source",
+                Str,
+                "With source_field: response, recognised field or expression.",
+            ),
         ],
         producers: &[
             producer(
@@ -1169,15 +1202,19 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 "A setParamValue action: one Action -> param:<page path>|<param> edge per entry of the action's params.",
             ),
             producer(
+                "scanner/spg/settings.rs::link_result",
+                "webAPI / importData with responseToVarName; ocr with responseToVarNames or compValues whose name is a parameter and not a component.",
+            ),
+            producer(
                 UI,
                 "The same on dashboards and reports, for parameters the page declares.",
             ),
         ],
-        absent_when: "Only setParamValue actions produce it.",
+        absent_when: "Only the action types above produce it. Scripts can set parameters too, and that is not recorded.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::ActionControlsComponent,
-        summary: "An action controls a UI component: opens or closes a dialog, shows or hides a component, switches a panel.",
+        summary: "An action controls a UI component: opens or closes a dialog, shows or hides a component, switches a panel, sets a property or a value.",
         emitted: true,
         endpoints: &[pair(NodeType::Action, NodeType::Component)],
         field_path: FieldPathUse::Never,
@@ -1197,7 +1234,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 Str,
                 "Id of the component shown or hidden, on showComponent / hideComponent.",
             ),
-            opt("dialog", Str, "Dialog id, for showDialog."),
+            opt("dialog", Str, "Dialog id, for showDialog and closeDialog."),
             opt("panel", Str, "Panel id, for switchPanel; null when unset.").nullable(),
             opt("panelbook", Str, "Panel book id, for switchPanel."),
             opt("source_field", Str, "The property holding the reference."),
@@ -1206,6 +1243,11 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 "source_expr",
                 Str,
                 "The property's value, on edges found by property name.",
+            ),
+            opt(
+                "value_source",
+                Str,
+                "On ocr edges: recognised field or expression.",
             ),
         ],
         producers: &[
@@ -1216,9 +1258,13 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             producer(SPG, "showDialog: the dialog component named by the action."),
             producer(
                 SPG,
-                "closeDialog: points at the component the action sits on (the dialog being closed).",
+                "closeDialog: the nearest dialog around the component the action sits on.",
             ),
             producer(SPG, "switchPanel: the action's panel book."),
+            producer(
+                "scanner/spg/settings.rs::link_result",
+                "ocr: each component that receives a recognised value.",
+            ),
             producer(
                 UI,
                 "Dashboards and reports: switchPanel (the panel book), setComponentProperty (the component) and filter (each component in its scope).",
@@ -1228,7 +1274,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 "setComponentProperty / invokeComponentMethod (the component they act on) and scroll (the component scrolled to).",
             ),
         ],
-        absent_when: "Only UI-control action types produce it. A showComponent / hideComponent whose target id is not a component of the page produces no edge (the scanner does not create the target, and the store drops an edge to a missing node), and nothing in the graph marks the gap.",
+        absent_when: "Only UI-control action types produce it. A closeDialog outside any dialog has no edge: it closes the dialog in which another page opened this one, and the page does not say which. A showComponent / hideComponent whose target id is not a component of the page produces no edge (the scanner does not create the target, and the store drops an edge to a missing node), and nothing in the graph marks the gap.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::ActionValidates,
@@ -1262,7 +1308,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             pair(NodeType::Action, NodeType::Component),
         ],
         field_path: FieldPathUse::Sometimes,
-        field_path_meaning: "Action -> Model: <model>.* (the whole model). Action -> Component: not set.",
+        field_path_meaning: "Action -> Model: <model>.* (the whole model), or just <model> for refreshModels. Action -> Component: not set.",
         meta_keys: &[
             opt("actor_kind", Str, "action."),
             opt("actor_id", Str, "Action id."),
@@ -1284,6 +1330,10 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             producer(
                 SPG,
                 "resetData / newData / refreshModels / refreshData / loadData with a data set, or with components whose submitField names a model: Action -> Model with field <model>.* (through add_model_write_with_scope, so a FieldWrite edge to field:<model>.* with operation ActionLoadsData comes with it).",
+            ),
+            producer(
+                SPG,
+                "refreshModels: the model node of every source it names, or of every source of the page when it names none or 'all', and of the table behind it. field_path is the source id; no FieldWrite edge.",
             ),
             producer(
                 SPG,
@@ -1648,7 +1698,7 @@ const INTERPRETATION_RULES: &[InterpretationRule] = &[
     },
     InterpretationRule {
         id: "hidden-is-configuration",
-        rule: "A component with a visibleCondition (or disableCondition) is hidden or disabled by configuration under some state. That is intended behaviour, not a rendering fault; do not report it as a defect.",
+        rule: "A component with a visibleCondition is shown only while that expression holds; one with a disableCondition is locked while that expression holds. That is intended behaviour, not a rendering fault; do not report it as a defect.",
     },
     InterpretationRule {
         id: "absent-edge-is-not-absent-relation",
@@ -1683,8 +1733,16 @@ const INTERPRETATION_RULES: &[InterpretationRule] = &[
         rule: "When an event fires, the component's actions with that triggerType run in meta.order, each after the previous one succeeded. Only an action with enabled \"condition\" can change this, through waitPrev and waitStatus. Actions with enabled \"false\" are skipped and take no part in the order. Read order, enabled, conditionExp, waitPrev, waitStatus and title together before describing the steps of a button.",
     },
     InterpretationRule {
+        id: "row-scope-of-updates",
+        rule: "updateData and deleteData touch only the rows that settings.dataRange names: currentRow (also the default, filled in when the page leaves it out), checked, highlight, primaryKey (the rows whose key equals settings.primaryKeyFieldValues) or resultset (every row of the data set after its filters). Always state it when you describe such an action.",
+    },
+    InterpretationRule {
+        id: "switched-off-settings-are-left-out",
+        rule: "On .spg pages and dashboards the platform ignores a condition whose switch is not on: visibleCondition needs visible = condition, disableCondition needs disable = condition, conditionExp needs enabled = condition, validExp needs validEnabled. The editor keeps the unused text in the file; the graph leaves it out, so every condition you find is in force.",
+    },
+    InterpretationRule {
         id: "model-filters-are-conditions",
-        rule: "Filters configured on a model are Condition nodes owned by that model (DependsOn edge with meta.operation = Conditions, json_path starting with sources[...].filter). Read their raw_expr for the filter fields and values.",
+        rule: "Filters configured on a model are Condition nodes owned by that model (DependsOn edge with meta.operation = Conditions, json_path starting with sources[...].filter). Read their raw_expr for the filter fields and values. A row must match all filters of a source, unless their meta has combined_with OR: then one match is enough.",
     },
     InterpretationRule {
         id: "portals-list-pages-and-decide-the-device",
@@ -1720,6 +1778,10 @@ const EXAMPLES: &[QueryExample] = &[
     QueryExample {
         title: "What does a button do: its actions, then what each one touches (replace the id; sort the rows by order in meta)",
         gql: "MATCH (c:Node)-[:Triggers]->(a:Node)-[r]->(t:Node) WHERE c.id = 'comp:app/order.spg|button1' RETURN a.name, a.meta, type(r), t.id, r.field_path",
+    },
+    QueryExample {
+        title: "Which inputs must the user fill in, with their labels",
+        gql: "MATCH (c:Node) WHERE c.node_type = 'Component' AND c.meta CONTAINS '\"notNull\":\"true\"' RETURN c.id, c.meta",
     },
     QueryExample {
         title: "Which actions are switched off",

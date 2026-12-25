@@ -97,8 +97,11 @@ pub struct IndexReportWithDiagnostics {
 mod flow;
 #[cfg(feature = "cli-local")]
 pub mod indexer;
+
 #[cfg(feature = "cli-local")]
 mod script;
+#[cfg(feature = "cli-local")]
+mod shape;
 mod spg;
 mod tbl;
 mod ui;
@@ -115,10 +118,11 @@ pub use spg::{
 pub use spg::{scan_raw_diagnostics, scan_raw_occurrences};
 pub use tbl::{process_tbl_file_from_string, process_tbl_file_with_schema};
 pub use ui::process_ui_document;
+pub(crate) use utils::{
+    ContentProblem, has_uri_scheme, join_root_sibling, locate_app_dir, locate_project_root,
+    split_dollar_prefix,
+};
 pub use utils::{
     PageCatalog, ReferenceUnresolved, add_edge_with_meta, add_identified_node, add_node,
     resolve_reference_path, resolve_reference_path_in, resolve_reference_target,
-};
-pub(crate) use utils::{
-    has_uri_scheme, join_root_sibling, locate_app_dir, locate_project_root, split_dollar_prefix,
 };

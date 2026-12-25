@@ -1,3 +1,4 @@
+use super::ContentProblem;
 use super::spg::PageIdentityMode;
 use super::{add_edge_with_meta, add_identified_node};
 use crate::graph::{EdgeType, NodeType};
@@ -646,7 +647,10 @@ fn validate_table_identities(value: &serde_json::Value, own: &ModelTarget) -> Re
     }
     if value.get("dataFlow").is_none() && has_empty_db_table_name(value) {
         // 未落表只是数据流的形态；其它表的空输出表名是真正的格式问题，不静默放行
-        bail!("table {name} has an empty properties.dbTableName but is not a DataFlow");
+        return Err(ContentProblem(format!(
+            "table {name} has an empty properties.dbTableName but is not a DataFlow"
+        ))
+        .into());
     }
     if let Some(name) = output_table_name(value) {
         global_node_id(NodeIdKind::Model, name)?;

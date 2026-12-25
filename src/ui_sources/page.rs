@@ -373,13 +373,16 @@ impl Parser<'_, '_> {
         let path = format!("{json_path}.filter");
         if let Some(raw) = text(filter, "exp") {
             let local = format!("{id}#filter#0#exp");
-            self.push(
-                &site,
-                Purpose::SourceFilter,
-                local,
-                raw,
-                &format!("{path}.exp"),
-            );
+            let path = format!("{path}.exp");
+            self.push(&site, Purpose::SourceFilter, local, raw, &path);
+            return;
+        }
+        // 分开写的几条要同时成立；「满足任一条」是一个整体，不能拆开
+        if is_alternative(filter) {
+            if let Some(raw) = filter_text(filter) {
+                let local = format!("{id}#filter#0#exp");
+                self.push(&site, Purpose::SourceFilter, local, &raw, &path);
+            }
             return;
         }
         for (index, clause) in items(filter, "clauses").enumerate() {
@@ -1337,6 +1340,27 @@ pub(super) fn literal(value: &Value) -> String {
     }
 }
 
+/// 几个条件满足任一个即可；没有写明时要同时成立。
+fn is_alternative(filter: &Value) -> bool {
+    filter.get("matchAll") == Some(&Value::Bool(false))
+}
+
+/// 页面数据源的一项结构化过滤写成的表达式。右边没有值的比较，平台查询时不使用它，没有内容。
+pub(crate) fn source_clause_text(clause: &Value) -> Option<String> {
+    let operator = text(clause, "operator").unwrap_or_default().trim();
+    let is_empty = match clause.get("rightValue") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(value)) => value.is_empty(),
+        Some(Value::Array(values)) => values.is_empty(),
+        Some(_) => false,
+    };
+    let needs_value = !operator.to_ascii_lowercase().starts_with("is ");
+    if needs_value && is_empty && text(clause, "rightExp").is_none() {
+        return None;
+    }
+    filter_text(clause)
+}
+
 /// 把一项过滤写成一条表达式；停用或为空时没有内容。`exp` 优先于结构化写法。
 pub(super) fn filter_text(filter: &Value) -> Option<String> {
     if !is_enabled(filter) {
@@ -1369,9 +1393,9 @@ pub(super) fn filter_text(filter: &Value) -> Option<String> {
         return Some(format!("{left} {operator} {right}"));
     }
     let clauses: Vec<String> = items(filter, "clauses").filter_map(filter_text).collect();
-    let joiner = match filter.get("matchAll") {
-        Some(Value::Bool(false)) => " OR ",
-        _ => " AND ",
+    let joiner = match is_alternative(filter) {
+        true => " OR ",
+        false => " AND ",
     };
     match clauses.as_slice() {
         [] => None,

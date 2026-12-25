@@ -4,6 +4,7 @@
 //! 图按 id 建节点，不区分它们就会把几个组件的属性和动作并到一个节点上。
 
 use super::{NON_COMPONENT_CONTAINER_KEYS, is_component_array};
+use crate::graph_identity::IdentityError;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -113,6 +114,61 @@ fn visit_components(node: &mut Value, visit: &mut impl FnMut(&mut Map<String, Va
             visit_children(Some(value), visit);
         }
     }
+}
+
+/// 组件和动作的 id 能否放进节点 id。
+///
+/// 扫描在写图之前检查：写到一半才发现时，那是一条看不出出处的契约错误。
+pub(crate) fn check_ids(page: &Value) -> Result<(), IdentityError> {
+    for component in components_by_id(page).values() {
+        let id = component.get("id").and_then(Value::as_str);
+        let actions = component.get("actions").and_then(Value::as_array);
+        let actions = actions.into_iter().flatten();
+        let actions = actions.map(|action| action.get("id").and_then(Value::as_str));
+        for id in actions.chain([id]) {
+            reject_reserved_in_local(id.unwrap_or_default())?;
+        }
+    }
+    Ok(())
+}
+
+fn reject_reserved_in_local(id: &str) -> Result<(), IdentityError> {
+    if id.is_empty() {
+        return Err(IdentityError::EmptySegment { id: id.to_string() });
+    }
+    if id.contains('|') {
+        return Err(IdentityError::ReservedSeparator {
+            value: id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// 画布里的组件，按 id 查；遍历范围与 [`super::extract_components`] 相同，重复的 id 取第一个。
+pub(crate) fn components_by_id(page: &Value) -> HashMap<&str, &Map<String, Value>> {
+    fn collect<'v>(node: &'v Value, found: &mut HashMap<&'v str, &'v Map<String, Value>>) {
+        let Some(object) = node.as_object() else {
+            return;
+        };
+        if let Some((id, _)) = identity(object) {
+            found.entry(id).or_insert(object);
+        }
+        for (key, value) in object {
+            let holds_components = CONTAINER_KEYS.contains(&key.as_str())
+                || (!NON_COMPONENT_CONTAINER_KEYS.contains(&key.as_str())
+                    && is_component_array(value));
+            if holds_components {
+                for child in value.as_array().into_iter().flatten() {
+                    collect(child, found);
+                }
+            }
+        }
+    }
+    let mut found = HashMap::new();
+    if let Some(canvas) = page.get("canvas") {
+        collect(canvas, &mut found);
+    }
+    found
 }
 
 fn visit_children(children: Option<&mut Value>, visit: &mut impl FnMut(&mut Map<String, Value>)) {

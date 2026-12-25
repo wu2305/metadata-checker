@@ -13,6 +13,7 @@ mod page;
 mod portal;
 mod project;
 
+pub(crate) use page::source_clause_text;
 pub use project::{ModelFields, TableUnresolved, UiProject};
 
 use crate::graph_identity::{self, NodeIdKind, page_local_node_id};
@@ -496,10 +497,14 @@ pub fn parse(project: &UiProject<'_>, path: &str, content: &[u8]) -> Result<UiDo
         .with_context(|| format!("invalid path {path}"))?;
     let kind = UiKind::from_path(&path)
         .with_context(|| format!("{path} is not a dashboard, report or portal"))?;
-    let value: Value =
+    let mut value: Value =
         serde_json::from_slice(content).with_context(|| format!("invalid JSON in {path}"))?;
     if !value.is_object() {
         anyhow::bail!("{path} must have a JSON object root");
+    }
+    // 报表单元格的开关由报表自己的代码处理，没有核对过，不按这套规则去掉
+    if kind == UiKind::Dashboard {
+        crate::superpage::switches::remove_switched_off(&mut value);
     }
     match kind {
         UiKind::Dashboard | UiKind::Report => page::parse(project, &path, kind, &value),

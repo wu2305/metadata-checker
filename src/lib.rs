@@ -16,6 +16,8 @@ pub mod diff_refresh;
 pub mod explain;
 #[cfg(feature = "grafeo-store")]
 pub mod gql_known_end;
+#[cfg(feature = "grafeo-store")]
+pub mod gql_names;
 #[cfg(feature = "cli-local")]
 pub mod grafeo_generation;
 #[cfg(feature = "grafeo-store")]

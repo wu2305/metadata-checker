@@ -219,18 +219,25 @@ pub struct GqlRows {
     pub total_rows: usize,
     /// `rows` 是否被 `max_rows` 截断
     pub truncated: bool,
+    /// 结果可能不是提问者想要的答案的原因：查询里有图中不存在的名称，或图比源文件旧。
+    pub warnings: Vec<String>,
 }
 
 impl GqlRows {
-    /// 结构化 JSON 形态：`{columns, rows, row_count, total_rows, truncated}`。
+    /// 结构化 JSON 形态：`{columns, rows, row_count, total_rows, truncated}`，
+    /// 有需要提醒的事时另有 `warnings`。
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut table = serde_json::json!({
             "columns": self.columns,
             "rows": self.rows,
             "row_count": self.rows.len(),
             "total_rows": self.total_rows,
             "truncated": self.truncated,
-        })
+        });
+        if !self.warnings.is_empty() {
+            table["warnings"] = serde_json::json!(self.warnings);
+        }
+        table
     }
 
     /// 人类可读的 TSV：首行列名，其后每行一条记录；非字符串值按 JSON 文本输出。
@@ -254,6 +261,9 @@ impl GqlRows {
                 self.total_rows,
                 self.rows.len()
             ));
+        }
+        for warning in &self.warnings {
+            out.push_str(&format!("\n# 注意：{warning}"));
         }
         out
     }

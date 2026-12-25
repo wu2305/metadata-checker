@@ -351,7 +351,8 @@ fn names_that_match_nothing_are_reported_once_per_place() {
     project.write(
         DETAIL,
         &detail_page(json!([
-            {"id": "text1", "type": "text", "visibleCondition": "gone1.value = 1"},
+            {"id": "text1", "type": "text", "visible": "condition",
+             "visibleCondition": "gone1.value = 1"},
             {"id": "input1", "type": "input", "submitField": "model9.amount"}
         ])),
     );
@@ -469,12 +470,14 @@ fn switched_off_actions_touch_nothing_and_steps_keep_their_order() {
     let expected = json!({
         "enabled": "condition", "order": 1, "title": "写入归档", "waitStatus": "end",
         "conditionExp": "param1='1'", "waitPrev": null, "condition": null, "triggerType": "click",
+        "settings": {"dataSet": "model2", "dataRange": "currentRow"},
     });
     assert_eq!(meta("a9"), expected);
     assert_eq!(meta("a1")["enabled"], json!("false"));
     let last = json!({
         "enabled": "true", "order": 4,
         "conditionExp": null, "waitPrev": null, "condition": null, "triggerType": "click",
+        "settings": {"dataSet": "model2", "dataRange": "currentRow"},
     });
     assert_eq!(meta("a2"), last);
 }
@@ -485,7 +488,8 @@ fn switched_off_actions_touch_nothing_and_steps_keep_their_order() {
 fn components_with_the_same_id_stay_apart() {
     let project = Project::new("same-id");
     let button = |data_set: &str, condition: &str| {
-        json!({"id": "button1", "type": "button", "visibleCondition": condition, "actions": [
+        json!({"id": "button1", "type": "button", "visible": "condition",
+               "visibleCondition": condition, "actions": [
             {"id": "a1", "actionType": "deleteData", "dataSet": data_set}
         ]})
     };
@@ -659,7 +663,8 @@ fn words_around_an_expression_are_not_components() {
             {"id": "text1", "type": "text", "value": "手机号：${model1.customer}"},
             {"id": "text2", "type": "text",
              "exp": "CASE WHEN input1.value='gone1.value' THEN model1.status END"},
-            {"id": "input1", "type": "input", "visibleCondition": "input1.value=$user.id"}
+            {"id": "input1", "type": "input", "visible": "condition",
+             "visibleCondition": "input1.value=$user.id"}
         ])),
     );
     project.scan();

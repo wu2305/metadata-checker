@@ -720,13 +720,12 @@ fn redb_store_reports_node_types() {
     std::fs::remove_dir_all(&dir).expect("remove dir");
 }
 
-// ------------------------------------------------------------ 失败的扫描不得改动图
+// ------------------------------------------------------------ 读不成的文件
 
-/// Grafeo 直写、没有事务。扫描先写候选文件，全部成功才切换生效指针，所以违规的扫描
-/// 只会丢弃候选，已生效的那一代图与 FileState 原样不动。
-/// 这里用真实的 `.grafeo` 增量扫描证明：失败的扫描不改动图与文件状态。
+/// 文件自己写坏了，不是扫描器的错误：只跳过这个文件并记诊断，其余文件照常入图。
+/// 这里用真实的 `.grafeo` 增量扫描证明。
 #[cfg(all(feature = "cli-local", feature = "grafeo-store"))]
-mod failed_scan_leaves_graph_untouched {
+mod unreadable_files_are_skipped {
     use super::active_grafeo;
     use metadata_checker::graph::Node;
     use metadata_checker::graph_store::{GraphReadStore, IndexStateStore};
@@ -841,78 +840,70 @@ mod failed_scan_leaves_graph_untouched {
         (&snapshot.nodes, &snapshot.edges)
     }
 
-    fn assert_rejected_naming(result: anyhow::Result<()>, file: &str) {
-        let message = format!("{:#}", result.expect_err("违规的扫描必须报错"));
-        for expected in [file, "meta 键 length 类型不符"] {
-            assert_eq!(
-                message.contains(expected),
-                true,
-                "缺少 {expected}：{message}"
-            );
-        }
+    /// 扫描成功，且只有 `file` 读不成；原因写在诊断里。
+    fn assert_only_skips(project: &Project, file: &str, reason: &str) {
+        project
+            .scan()
+            .expect("一个读不成的文件不得使整个项目建不成");
+        let entries = active_grafeo::open(&project.db())
+            .load_scanner_diagnostic_entries()
+            .expect("diagnostics");
+        let failed: Vec<(String, String)> = entries
+            .into_iter()
+            .map(|(path, bytes)| (path, String::from_utf8(bytes).expect("utf-8")))
+            .filter(|(_, entry)| entry.contains("SCANNER_FILE_PARSE_FAILED"))
+            .collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, file);
+        assert!(failed[0].1.contains(reason), "缺少 {reason}：{failed:?}");
     }
 
-    /// (1) 同一批里先有一个合规的新文件、再有一个违规的新文件：整批不落，图与 FileState 原样。
+    const WRONG_LENGTH: &str = "sources[0].content.dimensions[0].length: expected";
+
+    fn has_node(snapshot: &Snapshot, id: &str) -> bool {
+        let id = format!("\"{id}\"");
+        snapshot.nodes.iter().any(|node| node.contains(&id))
+    }
+
+    /// (1) 同一批里一个合规、一个写坏的新文件：合规的入图，写坏的只留诊断。
     #[test]
-    fn violating_new_file_after_a_valid_one_changes_nothing() {
+    fn a_broken_new_file_does_not_hold_back_the_others() {
         let project = Project::new("new-file");
         project.write_src("m.spg", &good("m_btn"));
         project.scan().expect("首次扫描合规");
-        let before = snapshot(&project.db());
 
         // a_ok.spg 排在 z_bad.spg 之前，会先被处理
         project.write_src("a_ok.spg", &good("ok_btn"));
         project.write_src("z_bad.spg", &bad("bad_btn"));
-        assert_rejected_naming(project.scan(), "z_bad.spg");
-        assert_eq!(
-            snapshot(&project.db()),
-            before,
-            "失败的扫描不得改动图与文件状态"
-        );
+        assert_only_skips(&project, "z_bad.spg", WRONG_LENGTH);
+        let after = snapshot(&project.db());
+        assert!(has_node(&after, "comp:m.spg|m_btn"));
+        assert!(has_node(&after, "comp:a_ok.spg|ok_btn"));
+        assert!(!has_node(&after, "comp:z_bad.spg|bad_btn"));
     }
 
-    /// (2) 违规文件此前已存在（批删本会触发）：旧节点必须还在，同批里合规文件的新内容也不落。
+    /// (2) 已入图的文件被改坏：保留它最后一次读成的内容，同批里其余文件照常更新。
     #[test]
-    fn violating_edit_of_an_existing_file_keeps_its_old_nodes() {
+    fn a_file_that_breaks_keeps_its_last_readable_content() {
         let project = Project::new("existing-file");
         project.write_src("a.spg", &good("a_btn"));
         project.write_src("m.spg", &good("m_btn"));
         project.scan().expect("首次扫描合规");
-        let before = snapshot(&project.db());
 
-        // a.spg 先处理（合规的改动：换了组件），m.spg 随后违规
         project.write_src("a.spg", &good("a_btn_renamed"));
         project.write_src("m.spg", &bad("m_btn_renamed"));
-        assert_rejected_naming(project.scan(), "m.spg");
+        assert_only_skips(&project, "m.spg", WRONG_LENGTH);
         let after = snapshot(&project.db());
-        assert_eq!(after, before, "失败的扫描不得改动图与文件状态");
-        assert_eq!(
-            after
-                .nodes
-                .iter()
-                .any(|node| node.contains("comp:m.spg|m_btn\"")),
-            true,
-            "违规文件的旧节点必须还在"
-        );
-        assert_eq!(
-            after
-                .nodes
-                .iter()
-                .any(|node| node.contains("a_btn_renamed")),
-            false,
-            "同批合规文件的新内容也不得落库"
-        );
+        assert!(has_node(&after, "comp:m.spg|m_btn"));
+        assert!(!has_node(&after, "comp:m.spg|m_btn_renamed"));
+        assert!(has_node(&after, "comp:a.spg|a_btn_renamed"));
+        assert!(!has_node(&after, "comp:a.spg|a_btn"));
     }
 
-    /// 无名维度的 `.tbl` 经真实的 `.grafeo` 增量扫描：整批被拒，图与 FileState 原样不动，
-    /// 同批里排在前面的合规文件也不落库；错误点明文件、节点与原因。
+    /// 没有名称的列给不出身份：这张表读不成，其余文件照常入图。
     #[test]
-    fn tbl_with_an_unnamed_dimension_changes_nothing() {
+    fn a_table_with_an_unnamed_column_is_skipped() {
         let project = Project::new("tbl-empty-name");
-        project.write_src("m.spg", &good("m_btn"));
-        project.scan().expect("首次扫描合规");
-        let before = snapshot(&project.db());
-
         project.write_src("a_ok.spg", &good("ok_btn"));
         project.write_src(
             "orders.tbl",
@@ -922,44 +913,20 @@ mod failed_scan_leaves_graph_untouched {
             })
             .to_string(),
         );
-        let message = format!("{:#}", project.scan().expect_err("无名维度必须让扫描报错"));
-        for expected in ["orders.tbl", "field:orders.tbl|", "empty"] {
-            assert_eq!(
-                message.contains(expected),
-                true,
-                "缺少 {expected}：{message}"
-            );
-        }
-        assert_eq!(
-            snapshot(&project.db()),
-            before,
-            "失败的扫描不得改动图与文件状态"
-        );
+        assert_only_skips(&project, "orders.tbl", "empty");
+        let after = snapshot(&project.db());
+        assert!(has_node(&after, "comp:a_ok.spg|ok_btn"));
+        assert!(!has_node(&after, "model:orders.tbl"));
     }
 
-    /// 失败的首次扫描不发布任何一代图；修好后下一次扫描与干净扫描相同（不会残留失败那次写下的节点）。
+    /// 首次扫描就有写坏的文件；修好后与干净扫描相同（不残留失败那次的内容）。
     #[test]
-    fn violating_first_scan_rolls_back_to_an_empty_graph() {
+    fn a_broken_file_in_the_first_scan_leaves_nothing_behind() {
         let project = Project::new("first-scan");
         project.write_src("a_ok.spg", &good("ok_btn"));
         project.write_src("z_bad.spg", &bad("bad_btn"));
-        let message = format!("{:#}", project.scan().expect_err("违规的首次扫描必须报错"));
-        for expected in ["z_bad.spg", "meta 键 length 类型不符"] {
-            assert_eq!(
-                message.contains(expected),
-                true,
-                "缺少 {expected}：{message}"
-            );
-        }
-        let pointer =
-            metadata_checker::grafeo_generation::ActivePointer::for_database(&project.db());
-        assert_eq!(
-            pointer.read().expect("read pointer"),
-            None,
-            "失败的首次扫描不得发布任何一代图"
-        );
+        assert_only_skips(&project, "z_bad.spg", WRONG_LENGTH);
 
-        // 修复后产出的节点比失败那次更少：a_ok.spg 去掉一个组件，z_bad.spg 修好
         project.write_src("z_bad.spg", &good("bad_btn_fixed"));
         project.scan().expect("修复后扫描成功");
         let recovered = snapshot(&project.db());
@@ -980,7 +947,7 @@ mod failed_scan_leaves_graph_untouched {
 
         project.write_src("a.spg", &good("a_btn_renamed"));
         project.write_src("m.spg", &bad("m_btn_renamed"));
-        project.scan().expect_err("违规");
+        assert_only_skips(&project, "m.spg", WRONG_LENGTH);
         // 修复：产出的节点比失败那次更少（没有 m_btn_renamed 之外的残留可言）
         project.write_src("m.spg", &good("m_btn_fixed"));
         project.scan().expect("修复后扫描成功");

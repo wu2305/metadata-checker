@@ -850,22 +850,16 @@ fn unchanged_snapshot_after_success_is_not_redelivered() {
     assert_eq!(second.checkpoint, report.checkpoint);
 }
 
-/// 坏 SPG（非法 JSON）是**整轮失败**，不是部分成功——与坏 TBL 的语义必须分清。
+/// 坏 SPG（非法 JSON）与坏 TBL 同样处理：只跳过这个文件，报告解析失败，水位不推进。
 ///
-/// `indexer.rs` 对 `.spg` 解析失败直接 `?` 上抛（整轮 `Err`），只有 `.tbl` 走
-/// `ParseFailure`（保留旧图、保持脏、下轮重试）。两者不能混为一谈：
-/// - 坏 SPG ⇒ `refresh_once` 返回 `Err`，**checkpoint 不推进、旧图不变**，
-///   且 `commit_indexed_hashes` 不会被执行（没有成功轮可言）；
-/// - 每轮都响亮报错，直到远端修好，不会静默把失败固化。
-///
-/// 独立预期：失败轮 Err 且 durable 无水位、旧节点仍在；修好后正常入图并推进。
+/// 独立预期：失败轮报告坏文件、durable 无水位、其余文件照常入图；修好后正常入图并推进。
 #[test]
-fn bad_spg_fails_whole_round_and_recovers_after_fix() {
+fn bad_spg_is_skipped_and_retried_until_fixed() {
     let (manager, session_dir, manifest, db_path, binding) =
         setup_bootstrap_session("spg-fail-retry", &good_table(&["order_id", "amount"]));
     assert!(durable_checkpoint(&db_path, &binding).is_none());
 
-    // 内容按**路径**提供服务：整轮失败会中途 abort，队列顺序不可依赖。
+    // 内容按**路径**提供服务，不依赖取文件的顺序。
     let provider = PathProvider::new();
     let content = provider.handle();
     content
@@ -891,21 +885,18 @@ fn bad_spg_fails_whole_round_and_recovers_after_fix() {
     );
     orchestrator.set_one_shot_mode(true);
 
-    // 轮 1：整轮 Err，水位不推进，旧图保留
-    let first = orchestrator.refresh_once();
-    assert!(
-        first.is_err(),
-        "坏 SPG 必须是整轮失败（响亮），不得降级成部分成功：{:?}",
-        first.map(|report| report.parse_failures)
-    );
+    // 轮 1：坏页面跳过并报告，水位不推进，其余文件不受影响
+    let first = orchestrator.refresh_once().expect("round 1");
+    assert_eq!(first.parse_failures, ["app/page_a.spg"]);
+    assert!(parse_failed_visible(orchestrator.runtime()));
     assert_eq!(
         durable_checkpoint(&db_path, &binding),
         None,
-        "整轮失败不得推进水位"
+        "有文件没读成的一轮不得推进水位"
     );
     assert!(
         field_present(&db_path, &binding, "field:data/tables/orders.tbl|amount"),
-        "整轮失败不得破坏旧图"
+        "坏页面不得影响其余文件"
     );
 
     // 轮 2：远端修好 ⇒ 正常入图并推进水位

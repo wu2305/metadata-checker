@@ -95,8 +95,27 @@ fn run_gql_read_only(
     }
     let reader = metadata_checker::graph_grafeo::GrafeoQueryReader::open_active(db_path, binding)
         .map_err(|error| anyhow::anyhow!("failed to open Grafeo graph: {error}"))?;
-    print_gql_result(args, reader.query_gql_read_only(query, args.gql_max_rows))?;
+    let mut result = reader.query_gql_read_only(query, args.gql_max_rows);
+    if let (Ok(table), Some(project_dir)) = (&mut result, &args.project_dir) {
+        table.warnings.extend(staleness(project_dir, db_path));
+    }
+    print_gql_result(args, result)?;
     Ok(true)
+}
+
+/// 图比 `project_dir` 里的文件旧时要说明：照旧内容给出的答案看不出已经过时。
+#[cfg(feature = "grafeo-store")]
+fn staleness(project_dir: &std::path::Path, db_path: &std::path::Path) -> Option<String> {
+    match scanner::indexer::ProjectIndexer::is_graph_current(project_dir, db_path) {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "the files in {} changed after this graph was built, or it was built by another version of this tool, or one of them could not be parsed; run --build-graph to bring it up to date and to see why a file was skipped",
+            project_dir.display()
+        )),
+        Err(error) => Some(format!(
+            "could not check whether the graph is up to date: {error:#}"
+        )),
+    }
 }
 
 /// 输出一次 GQL 的结果。失败输出结构化 `{ok:false,error:{code,message}}`，

@@ -3,7 +3,7 @@
     "action_flows_count": 14,
     "data_sources_count": 27,
     "entrypoints_count": 14,
-    "navigation_count": 3,
+    "navigation_count": 2,
     "page_inputs_count": 2,
     "visibility_rules_count": 0,
     "write_targets_count": 18
@@ -74,11 +74,6 @@
       "edge_type": "Triggers"
     },
     {
-      "claim": "Navigation action:app/actions_test.spg|buttonCloseDialog|actionCloseDialog -> comp:app/actions_test.spg|buttonCloseDialog (ActionControlsComponent)",
-      "confidence": "High",
-      "edge_type": "ActionControlsComponent"
-    },
-    {
       "claim": "Navigation action:app/actions_test.spg|buttonShowDialog|actionShowDialog -> comp:app/actions_test.spg|dialog1 (ActionControlsComponent)",
       "confidence": "High",
       "edge_type": "ActionControlsComponent"
@@ -99,7 +94,7 @@
       "edge_type": "Triggers"
     },
     {
-      "claim": "Page page:app/actions_test.spg has 3 navigation relations",
+      "claim": "Page page:app/actions_test.spg has 2 navigation relations",
       "confidence": "High",
       "edge_type": "Navigation"
     },
@@ -555,7 +550,7 @@
         ]
       }
     ],
-    "navigation_count": 3,
+    "navigation_count": 2,
     "page_embed_count": 0,
     "page_id": "page:app/actions_test.spg",
     "page_jump_count": 0,
@@ -875,17 +870,6 @@
         "source_file": "app/actions_test.spg",
         "to": "comp:app/actions_test.spg|dialog1",
         "to_name": "dialog1",
-        "type": "ActionControlsComponent"
-      },
-      {
-        "edge_type": "ActionControlsComponent",
-        "field_path": null,
-        "from": "action:app/actions_test.spg|buttonCloseDialog|actionCloseDialog",
-        "json_path": "canvas.components[id='buttonCloseDialog'].actions[id='actionCloseDialog'].targetComponent[*]",
-        "raw_expr": null,
-        "source_file": "app/actions_test.spg",
-        "to": "comp:app/actions_test.spg|buttonCloseDialog",
-        "to_name": "buttonCloseDialog",
         "type": "ActionControlsComponent"
       }
     ],

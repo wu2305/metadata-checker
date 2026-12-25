@@ -610,30 +610,43 @@ impl Resolver<'_, '_> {
             }
         };
         let value = node.value;
+        // 该是列表或文字的地方写了别的东西：不写进图，报告这一处
+        let written = |pointer: &str, is_expected: fn(&Value) -> bool| {
+            let written = value.pointer(pointer).filter(|value| !value.is_null())?;
+            if !is_expected(written) {
+                let place = pointer.replace('/', ".");
+                self.report(
+                    &format!("{json_path}{place}"),
+                    "setting is not readable: a list or a text was expected".to_string(),
+                );
+                return None;
+            }
+            Some(written.clone())
+        };
         let comment = text(value, "comment").or_else(|| text(value, "note"));
         keep("comment", comment.map(|comment| json!(comment)));
         match node.kind {
             "Join" => keep("joins", Some(joins(value))),
             "Union" => keep("union_type", value.get("unionType").cloned()),
             "Distinct" => {
-                keep("distinct_by", value.get("distinctFields").cloned());
+                keep("distinct_by", written("/distinctFields", Value::is_array));
                 let sorts = items(value, "distinctSorts").filter_map(|sort| {
                     let direction = text(sort, "type").unwrap_or("asc");
                     Some(json!(format!("{} {direction}", text(sort, "exp")?)))
                 });
                 keep("keep_first_by", Some(sorts.collect()));
             }
-            "Agg" => keep("group_by", value.get("groupFields").cloned()),
+            "Agg" => keep("group_by", written("/groupFields", Value::is_array)),
             "RowToCol" => {
-                let kept = value.pointer("/rowToColInfo/retainFields");
-                keep("group_by", kept.cloned());
+                let kept = written("/rowToColInfo/retainFields", Value::is_array);
+                keep("group_by", kept);
             }
             "Sql" => {
-                keep("sql", value.get("sql").cloned());
-                keep("datasource", value.get("datasource").cloned());
+                keep("sql", written("/sql", Value::is_string));
+                keep("datasource", written("/datasource", Value::is_string));
             }
-            "FileInput" => keep("file_name", value.get("fileName").cloned()),
-            "Script" => keep("script_name", value.get("scriptName").cloned()),
+            "FileInput" => keep("file_name", written("/fileName", Value::is_string)),
+            "Script" => keep("script_name", written("/scriptName", Value::is_string)),
             _ => {}
         }
         let changes = items(value, "steps").filter(|change| {
@@ -1178,9 +1191,7 @@ impl Resolver<'_, '_> {
             found.push(expression);
         };
         for (column, field) in columns(definition, self.own.target.identity) {
-            let Some(name) = text(field, "name") else {
-                continue;
-            };
+            let name = text(field, "name").unwrap_or(&column);
             let location = self.location(name);
             let attributes = Map::from_iter([("column".to_string(), json!(name))]);
             if self.is_table_expression(field)

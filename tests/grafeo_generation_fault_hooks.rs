@@ -55,6 +55,7 @@ fn grafeo_manifest_writer_persists_side_state_digests() -> Result<(), Box<dyn st
         &[],
         Some((2, 2)),
         None,
+        None,
     )?;
     if (manifest.generation, manifest.commit_seq) != (2, 2) {
         return Err("generation mismatch".into());
@@ -87,6 +88,7 @@ fn grafeo_manifest_writer_fault_preserves_previous_manifest()
         &[],
         Some((1, 1)),
         None,
+        None,
     )?;
     let old = fs::read(target.with_extension("manifest.json"))?;
     let error = write_existing_grafeo_manifest_with_fault(
@@ -95,6 +97,7 @@ fn grafeo_manifest_writer_fault_preserves_previous_manifest()
         Some(ledger),
         &[],
         Some((2, 2)),
+        None,
         Some(ManifestWriteFault::ManifestWrite),
     );
     if error.is_ok() {

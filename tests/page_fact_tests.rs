@@ -1,0 +1,630 @@
+//! 页面上写着什么、按钮会做什么：图里记的每一条都要与平台实际执行的一致。
+//!
+//! 期望值按平台规则从夹具内容手工推出，不取自扫描结果。
+#![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
+
+#[path = "support/active_grafeo.rs"]
+mod active_grafeo;
+
+use metadata_checker::graph_grafeo::GrafeoQueryReader;
+use metadata_checker::ownership::ProjectBinding;
+use metadata_checker::scanner::indexer::ProjectIndexer;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+const PAGE: &str = "app/a.app/page.spg";
+const OTHER: &str = "app/a.app/other.spg";
+
+struct Project {
+    root: PathBuf,
+    /// 源文件所在的文件夹名。
+    folder: String,
+    binding: ProjectBinding,
+}
+
+impl Project {
+    fn new(case: &str) -> Self {
+        Self::named(case, "project", "grafeo-tests")
+    }
+
+    fn named(case: &str, folder: &str, project_ref: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("mc-facts-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = Self {
+            root,
+            folder: folder.to_string(),
+            binding: ProjectBinding::new(project_ref).expect("binding"),
+        };
+        for (path, columns) in [
+            ("data/tables/orders.tbl", ["id", "amount", "status"]),
+            ("data/tables/archive.tbl", ["id", "total", "owner"]),
+        ] {
+            let columns = columns.map(|name| json!({"name": name, "dbfield": name}));
+            project.write(path, &json!({"dimensions": columns, "properties": {}}));
+        }
+        project
+    }
+
+    fn sources(&self) -> PathBuf {
+        self.root.join(&self.folder)
+    }
+
+    fn db(&self) -> PathBuf {
+        self.root.join("db").join("graph.grafeo")
+    }
+
+    fn write_text(&self, path: &str, text: &str) {
+        let path = self.sources().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create folder");
+        std::fs::write(path, text).expect("write file");
+    }
+
+    fn write(&self, path: &str, content: &Value) {
+        self.write_text(path, &content.to_string());
+    }
+
+    fn scan_folder(&self, folder: &Path) {
+        std::fs::create_dir_all(self.db().parent().expect("parent")).expect("db folder");
+        ProjectIndexer::scan_with_diagnostics_for_project(folder, &self.db(), &self.binding)
+            .expect("scan project");
+    }
+
+    fn scan(&self) {
+        self.scan_folder(&self.sources());
+    }
+
+    /// 只有一个页面 [`PAGE`] 时的扫描。
+    fn with_page(case: &str, components: Value) -> Self {
+        let project = Self::new(case);
+        project.write(PAGE, &page(components));
+        project.scan();
+        project
+    }
+
+    fn table(&self, query: &str) -> Value {
+        let reader =
+            GrafeoQueryReader::open_active(&self.db(), Some(&self.binding)).expect("open graph");
+        let table = reader.query_gql_read_only(query, 10_000).expect("query");
+        table.to_json()
+    }
+
+    fn rows(&self, query: &str) -> Vec<Vec<Value>> {
+        serde_json::from_value(self.table(query)["rows"].clone()).expect("rows")
+    }
+
+    fn meta(&self, id: &str) -> Value {
+        let rows = self.rows(&format!("MATCH (n:Node) WHERE n.id = '{id}' RETURN n.meta"));
+        assert_eq!(rows.len(), 1, "没有节点 {id}");
+        serde_json::from_str(rows[0][0].as_str().expect("meta")).expect("json")
+    }
+
+    /// `owner` 出发的全部边，写成 `<边类型> <目标 id>`；省略本页前缀。
+    fn links(&self, owner: &str) -> BTreeSet<String> {
+        let rows = self.rows(&format!(
+            "MATCH (a:Node)-[r]->(b:Node) WHERE a.id = '{owner}' RETURN type(r), b.id"
+        ));
+        let text = |value: &Value| value.as_str().expect("text").to_string();
+        rows.iter()
+            .map(|row| {
+                let target = text(&row[1]).replace(&format!("{PAGE}|"), "");
+                format!("{} {target}", text(&row[0]))
+            })
+            .collect()
+    }
+
+    /// 每个有诊断的文件：`(路径, 诊断原文)`。
+    fn diagnostics(&self) -> Vec<(String, String)> {
+        let rows = self.rows(
+            "MATCH (s:IndexState) WHERE s.key STARTS WITH 'scanner_entry:' \
+             RETURN s.key, s.value ORDER BY s.key",
+        );
+        let text = |value: &Value| value.as_str().expect("text").to_string();
+        rows.iter()
+            .map(|row| {
+                let key = text(&row[0]);
+                let path = key.trim_start_matches("scanner_entry:").to_string();
+                (path, text(&row[1]))
+            })
+            .collect()
+    }
+
+    /// 读不成而被跳过的文件。
+    fn skipped(&self) -> Vec<String> {
+        let entries = self.diagnostics().into_iter();
+        entries
+            .filter(|(_, entry)| entry.contains("SCANNER_FILE_PARSE_FAILED"))
+            .map(|(path, _)| path)
+            .collect()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        // 临时目录，清理失败不影响结果
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn page(components: Value) -> Value {
+    json!({
+        "params": [
+            {"id": "param1", "name": "order_id", "value": "42"},
+            {"id": "param2", "name": "reply"}
+        ],
+        "sources": [
+            {"id": "model1", "modelType": "dwtable", "path": "$DATA:/orders.tbl"},
+            {"id": "model2", "modelType": "dwtable", "path": "$DATA:/archive.tbl"}
+        ],
+        "canvas": {"id": "canvas", "type": "canvas", "components": components}
+    })
+}
+
+fn component(id: &str) -> String {
+    format!("comp:{PAGE}|{id}")
+}
+
+fn action(id: &str) -> String {
+    format!("action:{PAGE}|button1|{id}")
+}
+
+/// 一个带这些动作的按钮。
+fn button(actions: Value) -> Value {
+    json!({"id": "button1", "type": "button", "actions": actions})
+}
+
+fn set(links: &[&str]) -> BTreeSet<String> {
+    links.iter().map(|link| link.to_string()).collect()
+}
+
+/// 目的：禁用条件不能读成「可用条件」，意思正好相反；开关没选「条件」的不入图。
+#[test]
+fn conditions_say_what_they_do_and_only_when_switched_on() {
+    let project = Project::with_page(
+        "conditions",
+        json!([
+            {"id": "input1", "type": "input"},
+            {"id": "button1", "type": "button",
+             "visible": "condition", "visibleCondition": "input1.value='1'",
+             "disable": "condition", "disableCondition": "input1.value='2'"},
+            {"id": "button2", "type": "button",
+             "visible": "true", "visibleCondition": "input1.value='3'",
+             "disableCondition": "input1.value='4'"}
+        ]),
+    );
+    let rows = project
+        .rows("MATCH (n:Node) WHERE n.node_type = 'Condition' RETURN n.id, n.meta ORDER BY n.id");
+    let found: Vec<(String, String, String)> = rows
+        .iter()
+        .map(|row| {
+            let meta: Value = serde_json::from_str(row[1].as_str().expect("meta")).expect("json");
+            let text = |value: &Value| value.as_str().expect("text").to_string();
+            (
+                text(&row[0]).replace(&format!("cond:{PAGE}|"), ""),
+                text(&meta["condition_type"]),
+                text(&meta["raw_expr"]),
+            )
+        })
+        .collect();
+    let expected = [
+        (
+            "button1#disableCondition#1",
+            "DisableCondition",
+            "input1.value='2'",
+        ),
+        (
+            "button1#visibleCondition#0",
+            "VisibleCondition",
+            "input1.value='1'",
+        ),
+    ];
+    let expected = expected.map(|(id, kind, text)| (id.into(), kind.into(), text.into()));
+    assert_eq!(found, expected);
+}
+
+/// 目的：`matchAll: false` 是「或」；右值是列表、数字时也要看得到；没有填右值的条件平台不执行。
+#[test]
+fn filters_keep_their_alternatives_and_values() {
+    let project = Project::new("filters");
+    let mut content = page(json!([]));
+    content["sources"][0]["filter"] = json!({"matchAll": false, "clauses": [
+        {"leftExp": "model1.status", "operator": "in", "rightValue": ["1", "2"]},
+        {"leftExp": "model1.amount", "operator": ">", "rightValue": 100},
+        {"leftExp": "model1.id", "operator": "=", "rightValue": ""}
+    ]});
+    content["sources"][1]["filter"] = json!({"matchAll": true, "clauses": [
+        {"leftExp": "model2.owner", "operator": "=", "rightValue": "a"},
+        {"leftExp": "model2.total", "operator": "is not null"}
+    ]});
+    project.write(PAGE, &content);
+    project.scan();
+    let filters = |source: &str| -> Vec<(String, Value)> {
+        let rows = project.rows(&format!(
+            "MATCH (n:Node) WHERE n.id STARTS WITH 'cond:{PAGE}|{source}#filter#' \
+             RETURN n.meta ORDER BY n.id"
+        ));
+        let metas = rows.iter().map(|row| {
+            serde_json::from_str::<Value>(row[0].as_str().expect("meta")).expect("json")
+        });
+        metas
+            .map(|meta| {
+                let text = meta["raw_expr"].as_str().expect("text").to_string();
+                (text, meta["combined_with"].clone())
+            })
+            .collect()
+    };
+    assert_eq!(
+        filters("model1"),
+        [
+            ("model1.status in ('1', '2')".to_string(), json!("OR")),
+            ("model1.amount > 100".to_string(), json!("OR")),
+        ]
+    );
+    assert_eq!(
+        filters("model2"),
+        [
+            ("model2.owner = 'a'".to_string(), Value::Null),
+            ("model2.total is not null".to_string(), Value::Null),
+        ]
+    );
+}
+
+/// 目的：关闭弹窗的动作连到它关掉的那一层，不连到按钮自己。
+#[test]
+fn closing_a_dialog_points_at_the_nearest_dialog() {
+    let close = json!([{"id": "a1", "actionType": "closeDialog"}]);
+    let project = Project::with_page(
+        "dialogs",
+        json!([
+            {"id": "dialog1", "type": "dialog", "name": "外层", "components": [
+                {"id": "dialog2", "type": "dialog", "name": "选择客户", "components": [
+                    {"id": "panel1", "type": "panel", "components": [button(close.clone())]}
+                ]}
+            ]},
+            {"id": "button2", "type": "button", "actions": close}
+        ]),
+    );
+    assert_eq!(
+        project.links(&action("a1")),
+        set(&["ActionControlsComponent comp:dialog2"])
+    );
+    // 不在弹窗里：关掉的是打开本页的那一层，本页说不出是哪一个
+    assert_eq!(
+        project.links(&format!("action:{PAGE}|button2|a1")),
+        BTreeSet::new()
+    );
+    assert_eq!(
+        project.meta(&component("dialog2"))["properties"]["name"],
+        json!("选择客户")
+    );
+}
+
+/// 目的：更新、删除影响哪些行必须看得出来；没有写明时是当前行，不是全表。
+#[test]
+fn updates_and_deletes_say_which_rows() {
+    let keys = json!([{"name": "id", "value": "param1", "valueType": "exp"}]);
+    let project = Project::with_page(
+        "rows",
+        json!([button(json!([
+            {"id": "a1", "actionType": "deleteData", "dataSet": "model2"},
+            {"id": "a2", "actionType": "updateData", "dataSet": "model2",
+             "dataRange": "primaryKey", "primaryKeyFieldValues": keys,
+             "fieldValues": [{"name": "total", "value": "1", "valueType": "const"}]},
+            {"id": "a3", "actionType": "deleteData", "dataSet": "model2", "dataRange": "all",
+             "primaryKeyFieldValues": keys}
+        ]))]),
+    );
+    let settings = |id: &str| project.meta(&action(id))["settings"].clone();
+    assert_eq!(
+        settings("a1"),
+        json!({"dataSet": "model2", "dataRange": "currentRow"})
+    );
+    assert_eq!(
+        settings("a2"),
+        json!({"dataSet": "model2", "dataRange": "primaryKey", "primaryKeyFieldValues": keys})
+    );
+    // 换回「全部」以后，以前填的主键条件仍在文件里，但不起作用
+    assert_eq!(
+        settings("a3"),
+        json!({"dataSet": "model2", "dataRange": "all"})
+    );
+}
+
+/// 目的：参数由谁赋值要能从图里查到，包括接口返回值、识别结果和内嵌页面。
+#[test]
+fn every_writer_of_a_parameter_is_linked() {
+    let project = Project::new("setters");
+    project.write(
+        OTHER,
+        &json!({
+            "params": [{"id": "p1", "name": "customer"}],
+            "canvas": {"id": "canvas", "type": "canvas"}
+        }),
+    );
+    let mut content = page(json!([
+        {"id": "input1", "type": "input"},
+        {"id": "embed1", "type": "embedsuperpage", "resPath": 0,
+         "params": [{"name": "customer", "value": "input1.value"}]},
+        button(json!([
+            {"id": "a1", "actionType": "webAPI", "url": "/api/x?key=hidden",
+             "setResponseToVar": true, "responseToVarName": "param2",
+             "params": [{"name": "token", "value": "hidden"}]},
+            {"id": "a2", "actionType": "webAPI", "url": "/api/x",
+             "responseToVarName": "param2"},
+            {"id": "a3", "actionType": "ocr", "setCompValue": true, "compValues": [
+                {"name": "input1", "value": "number", "type": "field"},
+                {"name": "param1", "value": "name", "type": "field"}
+            ]}
+        ]))
+    ]));
+    content["referenceResources"] = json!(["other.spg"]);
+    project.write(PAGE, &content);
+    project.scan();
+    let sets = "ActionSetsParam param:order_id";
+    let replies = "ActionSetsParam param:reply";
+    assert!(project.links(&action("a1")).contains(replies));
+    assert!(!project.links(&action("a2")).contains(replies));
+    let recognised = project.links(&action("a3"));
+    assert!(recognised.contains(sets), "{recognised:#?}");
+    assert!(recognised.contains("ActionControlsComponent comp:input1"));
+    let embedded = project.links(&component("embed1"));
+    let passes = format!("PassesParam param:{OTHER}|customer");
+    assert!(embedded.contains(&passes), "{embedded:#?}");
+
+    let everything = project.rows("MATCH (n:Node) RETURN n.meta");
+    let edges = project.rows("MATCH (:Node)-[r]->(:Node) RETURN r.meta");
+    let stored = format!("{everything:?}{edges:?}");
+    assert!(!stored.contains("hidden"), "接口的密钥不得入图");
+    assert_eq!(
+        project.meta(&format!("param:{PAGE}|order_id"))["defaultValue"],
+        json!("42")
+    );
+}
+
+/// 目的：刷新动作没有选数据源时刷新全部，图里不能是「什么也没刷新」。
+#[test]
+fn refreshing_without_a_choice_refreshes_every_source() {
+    let project = Project::with_page(
+        "refresh",
+        json!([button(json!([
+            {"id": "a1", "actionType": "refreshModels"},
+            {"id": "a2", "actionType": "refreshModels", "models": ["model2"]}
+        ]))]),
+    );
+    let loads = |id: &str| -> BTreeSet<String> {
+        let links = project.links(&action(id)).into_iter();
+        links.filter(|link| link.contains("Loads")).collect()
+    };
+    assert_eq!(
+        loads("a1"),
+        set(&[
+            "ActionLoadsData model:data/tables/archive.tbl",
+            "ActionLoadsData model:data/tables/orders.tbl",
+            "ActionLoadsData model:model1",
+            "ActionLoadsData model:model2",
+        ])
+    );
+    assert_eq!(
+        loads("a2"),
+        set(&[
+            "ActionLoadsData model:data/tables/archive.tbl",
+            "ActionLoadsData model:model2",
+        ])
+    );
+}
+
+/// 目的：使用者看到的文字和输入限制要能查到：标题、必填、禁用、选项、提示。
+#[test]
+fn what_the_user_sees_is_in_the_graph() {
+    let options = json!([["1", "同意"], ["2", "拒绝"]]);
+    let project = Project::with_page(
+        "texts",
+        json!([
+            {"id": "input1", "type": "input", "title": {"value": "审批意见"}, "notNull": true,
+             "disable": "true", "validEnabled": true, "validExp": "len(input1.value)>3",
+             "validMessage": "至少四个字"},
+            {"id": "input2", "type": "input", "validMessage": "没有启用", "notNull": false},
+            {"id": "radio1", "type": "radio", "options": options},
+            button(json!([
+                {"id": "a1", "actionType": "showMessage", "message": "已提交"},
+                {"id": "a2", "actionType": "setComponentProperty", "targetComponent": "input1",
+                 "propertyName": "disable", "propertyValue": "false"},
+                {"id": "a3", "actionType": "deleteData", "dataSet": "model1",
+                 "confirmMsg": "没有启用"}
+            ]))
+        ]),
+    );
+    let shown = project.meta(&component("input1"))["properties"].clone();
+    for (key, expected) in [
+        ("title", "审批意见"),
+        ("notNull", "true"),
+        ("disable", "true"),
+        ("validMessage", "至少四个字"),
+    ] {
+        assert_eq!(shown[key], json!(expected), "{key}：{shown}");
+    }
+    let unset = project.meta(&component("input2"))["properties"].clone();
+    assert_eq!(unset.get("validMessage"), None);
+    assert_eq!(unset.get("notNull"), None);
+    assert_eq!(project.meta(&component("radio1"))["options"], options);
+    let settings = |id: &str| project.meta(&action(id))["settings"].clone();
+    assert_eq!(settings("a1"), json!({"message": "已提交"}));
+    assert_eq!(settings("a2")["propertyName"], json!("disable"));
+    assert_eq!(settings("a2")["propertyValue"], json!("false"));
+    assert_eq!(settings("a3").get("confirmMsg"), None);
+}
+
+/// 目的：`/项目名/…` 按绑定的项目名解析，与检出的文件夹叫什么、从哪一层扫描无关。
+#[test]
+fn absolute_paths_follow_the_project_name_not_the_folder() {
+    let mut content = page(json!([]));
+    content["sources"][0]["path"] = json!("/sales/data/tables/orders.tbl");
+    let reads = |project: &Project| -> usize {
+        let rows = project.rows(
+            "MATCH (a:Node)-[r]->(b:Node) WHERE a.path = 'app/a.app/page.spg' \
+             AND b.id ENDS WITH 'data/tables/orders.tbl' RETURN b.id",
+        );
+        assert_eq!(project.skipped(), Vec::<String>::new());
+        rows.len()
+    };
+    let same = Project::named("folder-same", "sales", "sales");
+    same.write(PAGE, &content);
+    same.scan();
+    let expected = reads(&same);
+    assert!(expected > 0);
+
+    let renamed = Project::named("folder-renamed", "checkout-1", "customer/sales");
+    renamed.write(PAGE, &content);
+    renamed.scan();
+    assert_eq!(reads(&renamed), expected);
+}
+
+/// 目的：写坏的文件只影响自己；每个都在诊断里，其余页面照常入图。
+#[test]
+fn broken_files_are_skipped_and_named() {
+    let project = Project::new("broken");
+    project.write(PAGE, &page(json!([button(json!([]))])));
+    project.write_text("app/a.app/bad1.spg", "{ not json");
+    let broken = [
+        (
+            "app/a.app/bad2.spg",
+            json!([{"id": "a|b", "type": "button"}]),
+        ),
+        (
+            "app/a.app/bad3.spg",
+            json!([{"id": ["b"], "type": "button"}]),
+        ),
+        (
+            "app/a.app/bad4.spg",
+            json!([{"id": "b", "type": "button", "actions": [{"id": "x"}, "y"]}]),
+        ),
+    ];
+    for (path, components) in &broken {
+        project.write(path, &page(components.clone()));
+    }
+    project.scan();
+    let mut expected = vec!["app/a.app/bad1.spg"];
+    expected.extend(broken.iter().map(|(path, _)| *path));
+    assert_eq!(project.skipped(), expected);
+    assert_eq!(
+        project.links(&component("canvas")),
+        set(&["Contains comp:button1"])
+    );
+}
+
+/// 目的：列名、动作 id 以 `#` 结尾是合法的（`SERIAL#`），不能使构建中止。
+#[test]
+fn names_may_end_with_the_separator_of_condition_ids() {
+    let project = Project::new("hash");
+    project.write(
+        "data/tables/serial.tbl",
+        &json!({"properties": {}, "dimensions": [
+            {"name": "号", "dbfield": "ID"},
+            {"name": "序列", "dbfield": "SERIAL#", "exp": "left(号,4)"},
+            {"dbfield": "NAMELESS", "exp": "left(号,2)", "desc": null}
+        ]}),
+    );
+    project.write(
+        PAGE,
+        &page(json!([button(json!([
+            {"id": "#", "actionType": "refreshModels", "enabled": "condition",
+             "conditionExp": "param1='1'"}
+        ]))])),
+    );
+    project.scan();
+    assert_eq!(project.skipped(), Vec::<String>::new());
+    let column = "field:data/tables/serial.tbl|SERIAL#";
+    assert_eq!(
+        project.links(column),
+        set(&["DerivesFrom cond:data/tables/serial.tbl|$table#column.SERIAL##0"])
+    );
+}
+
+/// 目的：查询里写错的名称要说出来，否则「0 行」会被读成「没有」。
+#[test]
+fn misspelled_names_in_a_query_are_reported() {
+    let project = Project::with_page("names", json!([button(json!([]))]));
+    let warnings = |query: &str| -> Vec<String> {
+        let table = project.table(query);
+        let warnings = table.get("warnings").cloned().unwrap_or(json!([]));
+        serde_json::from_value(warnings).expect("warnings")
+    };
+    for query in [
+        "MATCH (n:Node) WHERE n.node_type = 'Component' RETURN n.id, n.meta",
+        "MATCH (a:Node)-[r:Contains]->(b:Node) RETURN r.meta, b.name",
+        "MATCH (s:IndexState) RETURN s.key",
+    ] {
+        assert_eq!(warnings(query), Vec::<String>::new(), "{query}");
+    }
+    for (query, expected) in [
+        (
+            "MATCH (n:Component) RETURN n.id",
+            "n.node_type = 'Component'",
+        ),
+        (
+            "MATCH (n:Node)-[:Contain]->(m:Node) RETURN m.id",
+            "Contains",
+        ),
+        (
+            "MATCH (n:Node) WHERE n.node_type = 'component' RETURN n.id",
+            "did you mean Component?",
+        ),
+        ("MATCH (n:Node) RETURN n.raw_expr", "a key inside meta"),
+        ("MATCH (n:Node) RETURN n.nmae", "its properties are"),
+    ] {
+        let found = warnings(query);
+        assert_eq!(found.len(), 1, "{query}：{found:?}");
+        assert!(found[0].contains(expected), "{query}：{found:?}");
+    }
+}
+
+/// 目的：源文件改过、增删过，图就是旧的；只碰了时间戳的不算。
+#[test]
+fn a_graph_older_than_its_files_is_recognised() {
+    let project = Project::with_page("stale", json!([]));
+    let is_current =
+        || ProjectIndexer::is_graph_current(&project.sources(), &project.db()).expect("compare");
+    assert!(is_current());
+    project.write(PAGE, &page(json!([])));
+    assert!(is_current(), "内容没变");
+    project.write(PAGE, &page(json!([button(json!([]))])));
+    assert!(!is_current(), "页面改了");
+    project.scan();
+    assert!(is_current());
+    project.write(OTHER, &page(json!([])));
+    assert!(!is_current(), "多了一个页面");
+    project.scan();
+    std::fs::remove_file(project.sources().join(OTHER)).expect("remove page");
+    assert!(!is_current(), "少了一个页面");
+}
+
+/// 目的：每次构建都整份写一个图库；旧的要删，只留当前和上一代。
+#[test]
+fn only_the_current_and_the_previous_graph_are_kept() {
+    let project = Project::new("generations");
+    for number in 0..5 {
+        project.write(
+            PAGE,
+            &page(json!([{"id": format!("input{number}"), "type": "input"}])),
+        );
+        project.scan();
+    }
+    let folder = project.db().parent().expect("parent").to_path_buf();
+    let names: Vec<String> = std::fs::read_dir(folder)
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+    let graphs = names.iter().filter(|name| name.ends_with(".grafeo"));
+    assert_eq!(graphs.count(), 2, "{names:?}");
+    assert!(
+        project
+            .links(&component("canvas"))
+            .contains("Contains comp:input4")
+    );
+}
