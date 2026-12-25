@@ -118,6 +118,9 @@ impl<'v> PageSettings<'v> {
                         | "confirmMsg"
                         | "successMsg"
                         | "errorMsg"
+                        | "showSuccessMsg"
+                        | "showErrorMsg"
+                        | "successCondition"
                         | "closeWhenSuccess"
                 )
             });

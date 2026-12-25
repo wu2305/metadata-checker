@@ -1143,25 +1143,23 @@ impl Resolver<'_, '_> {
             });
             return Ok(());
         }
-        // 显式写出的别名必须唯一命中。失效时按列名猜测会让输入顺序左右血缘。
-        let named = if let Some(alias) = text(field, "inputNode") {
-            let mut matches = node.inputs.iter().enumerate().filter_map(|(at, input)| {
-                input
-                    .is_some_and(|input| self.nodes[input].alias == alias)
-                    .then_some(at)
-            });
-            match (matches.next(), matches.next()) {
-                (Some(at), None) => Some(at),
-                (None, _) => return Err(format!("step {} has no input named {alias}", node.alias)),
-                _ => {
+        // 与平台的 `convertInputField` 一致：先按「步骤.列」找，步骤名对不上时退回按列名找。
+        // 有的文件写的是更上游的步骤名。列名同时出现在几个输入里时下面会报错，不按输入顺序猜。
+        let named = match text(field, "inputNode") {
+            Some(alias) => {
+                let mut matches = node.inputs.iter().enumerate().filter(|(_, input)| {
+                    input.is_some_and(|input| self.nodes[input].alias == alias)
+                });
+                let first = matches.next();
+                if matches.next().is_some() {
                     return Err(format!(
                         "step {} has multiple inputs named {alias}",
                         node.alias
                     ));
                 }
+                first.map(|(at, _)| at)
             }
-        } else {
-            None
+            None => None,
         };
         if node.kind == "Union"
             && let Some(row) = union_row(node.value, named, input)

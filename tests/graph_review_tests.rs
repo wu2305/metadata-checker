@@ -170,6 +170,28 @@ fn a_missing_join_alias_is_not_a_column_match() {
     }
 }
 
+/// 平台按「步骤.列」找不到时退回按列名找，写着更上游步骤名的列照样能取到。
+#[test]
+fn a_column_naming_an_earlier_step_still_reaches_its_source() {
+    let p = Project::new("earlier");
+    p.write("a.tbl", table("id"));
+    p.write(
+        "out.tbl",
+        json!({"dimensions":[{"name":"key","dbfield":"K"}],"dataFlow":{"nodes":{
+          "a":feed("a.tbl","A","id"),
+          "s":{"type":"Select","alias":"middle","inputNodes":["a"],
+               "fields":[{"name":"id","dbfield":"id","inputField":"id","inputNode":"A"}]},
+          "o":{"type":"Select","alias":"last","inputNodes":["s"],
+               "fields":[{"name":"key","dbfield":"K","inputField":"id","inputNode":"A"}]}
+        }}}),
+    );
+    assert!(!p.build(DB).contains(UNRESOLVED));
+    assert_eq!(
+        p.rows(DB, ORIGINS),
+        json!([["field:out.tbl|K", "field:a.tbl|ID"]])
+    );
+}
+
 /// 扫描器已经拒绝的失效别名，解释器也不能按相同的列名重新推出血缘。
 #[test]
 fn explain_does_not_guess_a_rejected_input() {
@@ -314,6 +336,7 @@ fn web_api_settings_do_not_persist_credentials() {
     p.write("page.spg",page(json!({"id":"model1","modelType":"dwtable","path":"src.tbl"}),json!({
         "id":"button1","type":"button","actions":[
             {"id":"a1","actionType":"webAPI","url":"https://user:DummySecret@example.invalid/a?key=DummyQuery",
+             "showSuccessMsg":false,"showErrorMsg":true,"successCondition":"response.ok",
              "params":[{"name":"key","value":"DummyParam"}],
              "headers":{"Authorization":"DummyHeader"}},
             {"id":"a2","actionType":"webAPI","url":"https://example.invalid/b#DummyFragment","enabled":"false"}
@@ -325,6 +348,10 @@ fn web_api_settings_do_not_persist_credentials() {
     );
     assert_eq!(rows.as_array().expect("actions").len(), 2);
     assert!(rows.to_string().contains("https://example.invalid/a"));
+    // 提示与成功条件是行为设置，不是凭据，照常留在图里
+    for kept in ["showSuccessMsg", "showErrorMsg", "successCondition"] {
+        assert!(rows.to_string().contains(kept), "{kept}");
+    }
     for text in [
         report,
         rows.to_string(),
