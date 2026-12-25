@@ -749,3 +749,70 @@ fn updating_equals_rebuilding_whichever_file_goes_or_returns() {
         assert_eq!(project.scan().content(), complete, "放回 {path} 之后");
     }
 }
+
+/// 目的：字段清单分成维度和度量时，表达式的位置必须指回各自数组，序号独立。
+#[test]
+fn computed_columns_preserve_their_definition_locations() {
+    let project = Project::new("split-field-lists");
+    project.write(
+        REPORT,
+        json!({
+            "dataFlow":{"nodes":{"n":{
+                "type":"Select","alias":"计算",
+                "dimensions":[{"name":"dim","dbfield":"D","exp":"1"}],
+                "measures":[{"name":"metric","dbfield":"M","exp":"2"}]
+            }}},
+            "dimensions":[{"name":"dim","dbfield":"D"}],
+            "measures":[{"name":"metric","dbfield":"M"}]
+        }),
+    );
+    let graph = project.scan();
+    for (key, list) in [("D", "dimensions"), ("M", "measures")] {
+        let id = format!("cond:{REPORT}|n#column.{key}#0");
+        assert_eq!(
+            graph.meta(&id)["json_path"],
+            format!("dataFlow.nodes.n.{list}[0]")
+        );
+    }
+}
+
+/// 目的：公式按输入找列时，两个输入同名必须报告，显式指定的别名仍然有效。
+#[test]
+fn a_formula_never_takes_the_first_matching_join_input() {
+    let project = Project::new("join-expression");
+    for order in [["a", "b"], ["b", "a"]] {
+        project.write(REPORT, json!({
+            "dataFlow":{"nodes":{
+                "a":{"type":"ModelTable","alias":"A","moduleTablePath":"orders.tbl","fields":[from("id","编号","A")]},
+                "b":{"type":"ModelTable","alias":"B","moduleTablePath":"dim/shops.tbl","fields":[passed("ID")]},
+                "j":{"type":"Join","alias":"joined","inputNodes":order,"fields":[
+                    {"name":"unqualified","dbfield":"U","exp":"[id]+1"},
+                    {"name":"qualified","dbfield":"Q","exp":"[B].[ID]+1"}
+                ]}
+            }},
+            "dimensions":[{"name":"unqualified","dbfield":"U"},{"name":"qualified","dbfield":"Q"}]
+        }));
+        let graph = project.scan();
+        let fields = |key| {
+            graph
+                .targets(
+                    &format!("cond:{REPORT}|j#column.{key}#0"),
+                    EdgeType::DependsOn,
+                )
+                .into_iter()
+                .map(|(_, id)| id)
+                .filter(|id| id.starts_with("field:"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fields("Q"), [format!("field:{SHOPS}|ID")]);
+        assert!(fields("U").is_empty());
+        assert!(
+            graph
+                .unresolved
+                .iter()
+                .any(|detail| detail.contains("multiple inputs") && detail.contains("id")),
+            "{:?}",
+            graph.unresolved
+        );
+    }
+}
