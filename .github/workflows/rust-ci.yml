@@ -29,15 +29,23 @@ jobs:
           set -eu
           cargo build --locked --manifest-path baseline/Cargo.toml --bin metadata-checker
           cp "$CARGO_TARGET_DIR/debug/metadata-checker" /tmp/old
+          cargo clean -p metadata-checker
           cargo build --locked --bin metadata-checker
           cp "$CARGO_TARGET_DIR/debug/metadata-checker" /tmp/new
-          for name in test_project ui_project browser-offscreen-real-project/project m59_grafeo_source_facts cross_page_project; do
+          if cmp -s /tmp/old /tmp/new; then echo 'expected different binaries'; exit 1; fi
+          mkdir -p tests/fixtures/legacy_union
+          cd tests/fixtures/legacy_union
+          echo '{"dimensions":[{"name":"id","dbfield":"ID"}]}' > a.tbl
+          cp a.tbl b.tbl
+          echo '{"dimensions":[{"name":"id","dbfield":"ID"}],"dataFlow":{"nodes":{"a":{"type":"ModelTable","moduleTablePath":"a.tbl","alias":"A","fields":[{"name":"id","inputField":"id"}]},"b":{"type":"ModelTable","moduleTablePath":"b.tbl","alias":"B","fields":[{"name":"id","inputField":"id"}]},"u":{"type":"Union","inputNodes":["a","b"],"fields":[{"name":"id","inputNode":"A","inputField":"id"}]}}}}' > result.tbl
+          cd ../../..
+          for name in legacy_union test_project ui_project browser-offscreen-real-project/project m59_grafeo_source_facts cross_page_project; do
             echo "Comparing $name"
             out=$(mktemp -d)
             for tool in old new; do
               /tmp/$tool --project-dir "tests/fixtures/$name" --project-ref check --build-graph --graph-db-path "$out/$tool.grafeo" > "$out/$tool.json"
             done
-            python3 tools/graph-diff.py --binary /tmp/new --project-ref check --examples 0 "$out/old.grafeo" "$out/new.grafeo"
+            python3 tools/graph-diff.py --binary /tmp/new --project-ref check --examples 3 "$out/old.grafeo" "$out/new.grafeo"
           done
       - name: Exercise updates and damaged files
         run: |
