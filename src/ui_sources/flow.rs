@@ -285,6 +285,14 @@ struct NodeField<'v> {
 }
 
 impl<'v> Node<'v> {
+    /// 全部字段均被平台剔除时，不能按“没有提供字段清单”透传上游列。
+    fn unlisted(&self) -> bool {
+        self.fields.is_empty()
+            && ["fields", "dimensions", "measures"]
+                .iter()
+                .all(|list| items(self.value, list).next().is_none())
+    }
+
     fn field(&self, name: &str) -> Option<&NodeField<'v>> {
         let position = self.positions.get(&name.to_lowercase())?;
         self.fields.get(*position)
@@ -366,7 +374,7 @@ fn nodes(definition: &Value) -> Vec<Node<'_>> {
             .filter_map(|input| found.get(*input));
         let feeds: Vec<&Node> = feeds.collect();
         let given = |name: &str| {
-            let has = |feed: &&Node| feed.fields.is_empty() || feed.field(name).is_some();
+            let has = |feed: &&Node| feed.unlisted() || feed.field(name).is_some();
             feeds.is_empty() || feeds.iter().any(has)
         };
         let fields = node_fields(key, kind(key), value, given);
@@ -504,6 +512,11 @@ fn node_fields<'v>(
             items(node, list)
                 .enumerate()
                 .map(move |(at, field)| ((list, at), field))
+        })
+        // DataFlowNodeImpl.loadFields 仍加载由原表变化引起的失效字段。
+        // 先 enumerate 再过滤，诊断和公式位置继续指向原文件。
+        .filter(|(_, field)| {
+            !flag(field, "invalid", false) || flag(field, "isOriginalFieldInvalid", false)
         })
         .map(|(location, value)| {
             let mut formula = text(value, "exp");
@@ -1134,7 +1147,7 @@ impl Resolver<'_, '_> {
             // 没有列清单的步骤原样输出它的输入
             let mut inputs = node.inputs.iter().flatten();
             return match inputs.next() {
-                Some(input) if node.fields.is_empty() && inputs.next().is_none() => {
+                Some(input) if node.unlisted() && inputs.next().is_none() => {
                     self.trace_into(*input, column, visited, origins)
                 }
                 _ => Err(format!("step {} has no column {column}", node.alias)),
@@ -1148,10 +1161,12 @@ impl Resolver<'_, '_> {
             return Ok(());
         }
         let (written, field) = (field.input, field.value);
-        let is_input = node.inputs.iter().flatten().next().is_none();
-        // 读表的步骤没有写来源时，列名就是表里的列名
-        let unnamed = text(field, "name").filter(|_| is_input);
-        let Some(input) = written.or(unnamed) else {
+        let is_input = node.inputs.is_empty();
+        // DwUtilDataFlow.createDwTableField 为没有公式和来源的普通列补上列名。
+        let Some(input) = written
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| text(field, "name"))
+        else {
             return Err(format!(
                 "step {} does not say where column {column} comes from",
                 node.alias
@@ -1170,12 +1185,60 @@ impl Resolver<'_, '_> {
             });
             return Ok(());
         }
-        // 与平台的 `convertInputField` 一致：先按「步骤.列」找，步骤名对不上时退回按列名找。
-        // 有的文件写的是更上游的步骤名。列名同时出现在几个输入里时下面会报错，不按输入顺序猜。
-        let named = match text(field, "inputNode") {
+        let alias = text(field, "inputNode").filter(|name| !name.trim().is_empty());
+        // 旧版 Join 把限定名整体写在 inputField 中。只接受完整的两段名称，
+        // 不拆已指定 inputNode 的字面列名，也不把表达式中的一段当来源。
+        let qualified = if node.kind == "Join" && alias.is_none() && input.contains('.') {
+            Some(qualified_input(input)?)
+        } else {
+            None
+        };
+        let (alias, input) = match qualified.as_ref() {
+            Some((side, column)) => (Some(side.as_str()), column.as_str()),
+            None => (alias, input),
+        };
+        if node.kind == "Union" {
+            let row = union_row(node, self.nodes, alias, input)?;
+            let mut matched = false;
+            for (index, branch) in node.inputs.iter().enumerate() {
+                let source = match row.map(|values| &values[index]) {
+                    None => input, // 旧格式：每个输入分别按列名取值
+                    Some(Value::Null) => continue,
+                    Some(Value::String(name)) if name.is_empty() => continue,
+                    Some(Value::String(name)) => name.as_str(),
+                    Some(_) => {
+                        return Err(format!(
+                            "invalid mapping of union {} for {input}",
+                            node.alias
+                        ));
+                    }
+                };
+                let Some(branch) = branch else {
+                    // 缺失的步骤已在 step 中单独报告，其余输入仍可取值。
+                    continue;
+                };
+                let upstream = &self.nodes[*branch];
+                if !upstream.unlisted() && upstream.field(source).is_none() {
+                    // sortFields 给缺列的分支补 NULL，不丢掉其它分支的真实来源。
+                    continue;
+                }
+                self.trace_into(*branch, source, visited, origins)?;
+                matched = true;
+            }
+            return if matched {
+                Ok(())
+            } else {
+                Err(format!(
+                    "no input of union {} has column {input}",
+                    node.alias
+                ))
+            };
+        }
+        // convertInputField 先按「步骤.列」找，步骤名对不上时退回按列名找。
+        let named = match alias {
             Some(alias) => {
                 let mut matches = node.inputs.iter().enumerate().filter(|(_, input)| {
-                    input.is_some_and(|input| self.nodes[input].alias == alias)
+                    input.is_some_and(|input| self.nodes[input].alias.eq_ignore_ascii_case(alias))
                 });
                 let first = matches.next();
                 if matches.next().is_some() {
@@ -1188,23 +1251,6 @@ impl Resolver<'_, '_> {
             }
             None => None,
         };
-        if node.kind == "Union" && node.value.get("unionMapArray").is_some() {
-            let row = union_row(node, named, input)?;
-            for (branch, source) in node.inputs.iter().zip(row) {
-                // 空位表示这个分支没有该列，不能把它移到下一个分支。
-                if source.is_null() || source.as_str() == Some("") {
-                    continue;
-                }
-                let (Some(branch), Some(source)) = (branch, source.as_str()) else {
-                    return Err(format!(
-                        "invalid union input of step {} for {input}",
-                        node.alias
-                    ));
-                };
-                self.trace_into(*branch, source, visited, origins)?;
-            }
-            return Ok(());
-        }
         let source = match named {
             Some(named) => node.inputs[named],
             None => self.unique_input(node, None, input)?,
@@ -1457,47 +1503,87 @@ fn unpivoted_column(node: &Value, column: &str) -> Option<String> {
     (!values.is_empty()).then(|| values.join(", "))
 }
 
-/// 平台的 Union 按输入位置存列名，自动匹配时会转大写。没有直接步骤名时，同一行的
-/// 多个同名分支仍是一个映射；命中多行才有歧义。旧文件未写 visible 时沿用原有映射。
+/// 与服务端 MapUtils 读取元数据布尔开关的方式一致。
+fn flag(value: &Value, key: &str, default: bool) -> bool {
+    match value.get(key) {
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(Value::String(enabled)) => enabled.eq_ignore_ascii_case("true"),
+        Some(Value::Number(enabled)) => enabled.as_f64() != Some(0.0),
+        _ => default,
+    }
+}
+
+/// 旧 Join 的 inputField 允许 A.B 或 [A].[B]，方括号内可含点。
+fn qualified_input(input: &str) -> Result<(String, String), String> {
+    let input = input.trim();
+    let names = expression::names(input)?;
+    if let [name] = names.as_slice()
+        && name.span == (0..input.len())
+        && let [alias, column] = name.chain.as_slice()
+    {
+        return Ok((alias.clone(), column.clone()));
+    }
+    Err(format!("invalid qualified join input {input}"))
+}
+
+/// loadUnionMap 用每行首个非空位置的「输入别名.列」作键，后写覆盖前写。
+/// 没有映射表的旧文件由 sortFields 在每个分支直接找同名列。
 fn union_row<'v>(
     node: &Node<'v>,
-    branch: Option<usize>,
+    nodes: &[Node<'_>],
+    alias: Option<&str>,
     input: &str,
-) -> Result<&'v [Value], String> {
+) -> Result<Option<&'v [Value]>, String> {
+    let Some(mapping) = node
+        .value
+        .get("unionMapArray")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    let Some(rows) = mapping.as_array() else {
+        return Err(format!("invalid mapping of union {}", node.alias));
+    };
+    let Some(alias) = alias else {
+        return Err(format!(
+            "missing input alias of union {} for {input}",
+            node.alias
+        ));
+    };
     let key = input.to_uppercase();
-    let matches = |value: &Value| {
-        value
-            .as_str()
-            .is_some_and(|name| name.to_uppercase() == key)
-    };
-    let mut rows = items(node.value, "unionMapArray")
-        .filter(|row| row.get("visible") != Some(&Value::Bool(false)))
-        .filter_map(|row| row.get("values")?.as_array())
-        .filter(|values| match branch {
-            Some(at) => values.get(at).is_some_and(matches),
-            None => values.iter().any(matches),
-        });
-    let Some(row) = rows.next() else {
-        return Err(format!(
-            "no visible mapping of union {} for {input}",
-            node.alias
-        ));
-    };
-    if rows.next().is_some() {
-        return Err(format!(
-            "multiple mappings of union {} for {input}",
-            node.alias
-        ));
+    for row in rows.iter().rev().filter(|row| flag(row, "visible", true)) {
+        let Some(values) = row.get("values").and_then(Value::as_array) else {
+            continue;
+        };
+        let Some((index, name)) = values.iter().enumerate().find_map(|(index, value)| {
+            let name = value.as_str().filter(|name| !name.is_empty())?;
+            Some((index, name))
+        }) else {
+            continue;
+        };
+        if name.to_uppercase() != key {
+            continue;
+        }
+        let Some(Some(branch)) = node.inputs.get(index) else {
+            continue;
+        };
+        if !nodes[*branch].alias.eq_ignore_ascii_case(alias) {
+            continue;
+        }
+        if values.len() != node.inputs.len() {
+            return Err(format!(
+                "union {} has {} inputs but {} entries for {input}",
+                node.alias,
+                node.inputs.len(),
+                values.len()
+            ));
+        }
+        return Ok(Some(values));
     }
-    if row.len() != node.inputs.len() {
-        return Err(format!(
-            "union {} has {} inputs but {} entries for {input}",
-            node.alias,
-            node.inputs.len(),
-            row.len()
-        ));
-    }
-    Ok(row)
+    Err(format!(
+        "no visible mapping of union {} for {alias}.{input}",
+        node.alias
+    ))
 }
 
 fn joins(node: &Value) -> Value {
