@@ -394,7 +394,7 @@ fn names_that_match_nothing_are_reported_once_per_place() {
     );
 }
 
-/// 同一处引用已由主流程连过时不重复建边。
+/// 目的：同一列用在两个属性里是两件事，各有一条边；同一处引用不重复建边。
 #[test]
 fn a_reference_is_linked_once() {
     let project = Project::new("once");
@@ -410,13 +410,16 @@ fn a_reference_is_linked_once() {
          RETURN r.meta",
         component("input1")
     ));
-    let fields: Vec<Value> = rows
+    let fields: BTreeSet<String> = rows
         .iter()
         .map(|row| serde_json::from_str::<Value>(row[0].as_str().expect("meta")).expect("json"))
-        .map(|meta| meta["source_field"].clone())
+        .map(|meta| meta["source_field"].to_string())
         .collect();
-    // 主流程按属性各记一条；补充的引用不再添第三条
-    assert_eq!(fields.len(), 2, "{fields:?}");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        fields,
+        BTreeSet::from([r#""exp""#, r#""value""#].map(String::from))
+    );
 }
 
 /// 目的：停用的动作只留下节点；其余动作带着顺序、名称和等待条件，步骤可以从图里排出来。
@@ -613,4 +616,213 @@ fn both_kinds_of_resource_links_reach_their_page() {
     assert_eq!(links("a1"), opens);
     assert_eq!(links("a2"), opens);
     assert_eq!(links("a3"), BTreeSet::new());
+}
+
+/// 页面的诊断：`(json_path, 说明)`。
+fn reports(project: &Project) -> Vec<(String, String)> {
+    let rows = project.rows(&format!(
+        "MATCH (s:IndexState) WHERE s.key = 'scanner_entry:{DETAIL}' RETURN s.value"
+    ));
+    let entry: Value = serde_json::from_str(rows[0][0].as_str().expect("value")).expect("json");
+    let items = entry["occurrences"].as_array().expect("occurrences");
+    let text = |value: &Value| value.as_str().expect("text").to_string();
+    items
+        .iter()
+        .map(|item| (text(&item["location"]["json_path"]), text(&item["detail"])))
+        .collect()
+}
+
+/// 写在 `json_path` 的条件：它的 id 与 `referenced_symbols`。
+fn condition_at(project: &Project, json_path: &str) -> (String, Value) {
+    let rows = project.rows(&format!(
+        "MATCH (n:Node) WHERE n.node_type = 'Condition' AND n.path = '{DETAIL}' RETURN n.id, n.meta"
+    ));
+    let mut found = rows.iter().filter_map(|row| {
+        let meta: Value = serde_json::from_str(row[1].as_str()?).ok()?;
+        (meta["json_path"] == json_path).then(|| {
+            let id = row[0].as_str().expect("id").to_string();
+            (id, meta["referenced_symbols"].clone())
+        })
+    });
+    let condition = found.next().expect("condition");
+    assert!(found.next().is_none(), "{json_path} 只应有一个条件");
+    condition
+}
+
+/// 目的：显示文字、关键字和字符串里的词不是组件；条件记下的引用与组件连出去的边一致。
+#[test]
+fn words_around_an_expression_are_not_components() {
+    let project = Project::new("words");
+    project.write(
+        DETAIL,
+        &detail_page(json!([
+            {"id": "text1", "type": "text", "value": "手机号：${model1.customer}"},
+            {"id": "text2", "type": "text",
+             "exp": "CASE WHEN input1.value='gone1.value' THEN model1.status END"},
+            {"id": "input1", "type": "input", "visibleCondition": "input1.value=$user.id"}
+        ])),
+    );
+    project.scan();
+
+    for (json_path, expected) in [
+        (
+            "canvas.components[0].value",
+            json!(["model:model1.customer"]),
+        ),
+        (
+            "canvas.components[1].exp",
+            json!(["component:input1.value", "model:model1.status"]),
+        ),
+        // 引用自己的值：条件如实记下，组件之间不算依赖
+        (
+            "canvas.components[2].visibleCondition",
+            json!(["component:input1.value", "user:user.id"]),
+        ),
+    ] {
+        assert_eq!(condition_at(&project, json_path).1, expected, "{json_path}");
+    }
+    let depends = format!("DependsOn {}", component("input1"));
+    assert!(!project.links(&component("input1")).contains(&depends));
+    assert_eq!(reports(&project), []);
+}
+
+/// 目的：下拉选项的过滤用的是选项表的列，不是页面数据源的列；说不清选项来自哪里时报告。
+#[test]
+fn option_filters_use_the_columns_of_the_option_table() {
+    let project = Project::new("options");
+    let mut orders = table(&["amount", "customer", "status"]);
+    orders["dimensions"][1]["dimensionPath"] = json!("$DATA:/customers.tbl");
+    project.write("data/tables/orders.tbl", &orders);
+    project.write("data/tables/customers.tbl", &table(&["name", "level"]));
+    project.write(
+        DETAIL,
+        &detail_page(json!([
+            {"id": "input1", "type": "input"},
+            // 字段有维表：选项来自维表
+            {"id": "box1", "type": "combobox", "dimension": "model1.customer",
+             "itemFilter": "LEVEL=1 and NAME=input1.value"},
+            // 字段没有维表：选项来自字段所在的表
+            {"id": "box2", "type": "combobox", "submitField": "model1.status", "itemFilter": "STATUS!='0'"},
+            {"id": "box3", "type": "combobox", "dimension": "model1.customer", "itemFilter": "AMOUNT>1"},
+            {"id": "box4", "type": "combobox", "itemFilter": "LEVEL=1"}
+        ])),
+    );
+    project.scan();
+
+    let options = ["field:customers.tbl|LEVEL", "field:customers.tbl|NAME"];
+    let (condition, symbols) = condition_at(&project, "canvas.components[1].itemFilter");
+    assert_eq!(
+        symbols,
+        json!(["option:LEVEL", "option:NAME", "component:input1.value"])
+    );
+    for (owner, verb) in [(component("box1"), "Reads"), (condition, "DependsOn")] {
+        let links = project.links(&owner);
+        for column in options {
+            assert!(links.contains(&format!("{verb} {column}")), "{links:#?}");
+        }
+    }
+    has(
+        &project.links(&component("box2")),
+        &["Reads field:orders.tbl|STATUS"],
+    );
+    let reported = reports(&project);
+    let places: Vec<&str> = reported.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(
+        places,
+        [
+            "canvas.components[3].itemFilter",
+            "canvas.components[4].itemFilter"
+        ]
+    );
+    assert!(
+        reported[0].1.contains("have no column AMOUNT"),
+        "{reported:?}"
+    );
+    assert!(
+        reported[1].1.contains("does not say which field"),
+        "{reported:?}"
+    );
+}
+
+/// 目的：动作指向页面上没有的组件时，图里不补造组件，也不留边，只有诊断。
+#[test]
+fn actions_on_missing_components_are_reported() {
+    let project = Project::new("missing");
+    let action = |id: &str, kind: &str, key: &str, target: Value| json!({"id": id, "triggerType": "click", "type": kind, key: target});
+    project.write(
+        DETAIL,
+        &detail_page(json!([
+            {"id": "dialog1", "type": "dialog"},
+            {"id": "button1", "type": "button", "actions": [
+                action("a1", "showDialog", "dialog", json!("dialog1")),
+                action("a2", "showDialog", "dialog", json!("gone1")),
+                action("a3", "switchPanel", "panelbook", json!("gone2")),
+                action("a4", "hideComponent", "targetComponent", json!(["gone3"])),
+                action("a5", "loadData", "submitComponent", json!(["gone4"]))
+            ]}
+        ])),
+    );
+    project.scan();
+
+    has(
+        &project.links(&format!("action:{DETAIL}|button1|a1")),
+        &["ActionControlsComponent comp:dialog1"],
+    );
+    let mut reported: Vec<String> = reports(&project)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
+    reported.sort();
+    let missing = |id: &str| format!("component '{id}' does not exist on this page");
+    assert_eq!(reported, ["gone1", "gone2", "gone3", "gone4"].map(missing));
+    assert!(
+        !project
+            .node_ids("comp:")
+            .iter()
+            .any(|id| id.contains("gone"))
+    );
+}
+
+/// 目的：一列属于哪张表只说一次，不论多少页面用到它；否则数列数会数出好几倍。
+#[test]
+fn a_column_is_contained_once_however_many_pages_use_it() {
+    let project = Project::new("contained");
+    let page = detail_page(json!([{"id": "text1", "type": "text", "value": "${model1.amount}"}]));
+    project.write(DETAIL, &page);
+    project.write("app/a.app/other.spg", &page);
+    project.scan();
+    let rows = project.rows(
+        "MATCH (a:Node)-[r]->(b:Node) WHERE type(r) = 'Contains' \
+         AND b.id = 'field:data/tables/orders.tbl|AMOUNT' RETURN a.id",
+    );
+    assert_eq!(rows, [[json!("model:data/tables/orders.tbl")]]);
+}
+
+/// 目的：两个数据源同名时各有节点，名称指第一个，并且说明这一点。
+#[test]
+fn data_sources_with_the_same_name_stay_apart() {
+    let project = Project::new("same-source");
+    let mut page = detail_page(json!([
+        {"id": "text1", "type": "text", "value": "${model1.amount}"}
+    ]));
+    page["sources"][1]["id"] = json!("model1");
+    project.write(DETAIL, &page);
+    project.scan();
+
+    let models = project.node_ids(&format!("model:{DETAIL}"));
+    let expected = ["model1", "model1@2", "model3"].map(|id| format!("model:{DETAIL}|{id}"));
+    assert_eq!(models, BTreeSet::from(expected));
+    let links = project.links(&component("text1"));
+    assert!(
+        links.contains("Reads field:orders.tbl|AMOUNT"),
+        "{links:#?}"
+    );
+    let reported: Vec<String> = reports(&project)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(
+        reported,
+        ["another data source is also called model1; names refer to the first one"]
+    );
 }

@@ -416,7 +416,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             opt(
                 "declared",
                 Bool,
-                "On a page parameter: true when the page declares it. False means another page passes a parameter that a dashboard or report does not have; absent when it is not known.",
+                "On a page parameter: true when the page declares it. False means another page passes this parameter but the page does not declare it, so the page cannot use the value.",
             ),
             opt(
                 "defaultValue",
@@ -607,7 +607,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             req(
                 "referenced_symbols",
                 Array,
-                "Array of symbols (model:..., component:..., param:...) the expression references. On dashboards and reports also cell:<address or range>, item:<data item id>, option:<column of the option list's table> and user:<property>.",
+                "Array of symbols (model:..., component:..., param:..., option:<column of the option list's table>, user:<property>, system:<name>) the expression references. On dashboards and reports also cell:<address or range> and item:<data item id>.",
             ),
             opt(
                 "property",

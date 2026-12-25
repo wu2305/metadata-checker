@@ -95,7 +95,7 @@ A table field, or a non-table symbol: a page parameter, a user property or a sys
   - `dbfield` (string): Physical column name.
   - `isDimension` (bool): Whether the field is a dimension; false on a measure.
   - `param_id` (string): On a declared page parameter: the internal id (param1) that expressions on the page use for it. The node is named by the parameter's name, which is what other pages pass.
-  - `declared` (bool): On a page parameter: true when the page declares it. False means another page passes a parameter that a dashboard or report does not have; absent when it is not known.
+  - `declared` (bool): On a page parameter: true when the page declares it. False means another page passes this parameter but the page does not declare it, so the page cannot use the value.
   - `defaultValue` (any): On a parameter of a table or dataflow: the value used when none is passed; may hold ${...}.
   - `desc` (any): Description, as written in the file.
   - `length` (number or null): Declared length; null on some dimensions copied from a page-embedded dataflow.
@@ -172,7 +172,7 @@ An expression with a semantic role: a component's exp / visibleCondition / disab
   - `left` (string): JoinCondition: alias of the left input.
   - `right` (string): JoinCondition: alias of the right input.
   - `split` (object): SplitColumn: how the source column is cut into parts.
-  - `referenced_symbols` (array, always present): Array of symbols (model:..., component:..., param:...) the expression references. On dashboards and reports also cell:<address or range>, item:<data item id>, option:<column of the option list's table> and user:<property>.
+  - `referenced_symbols` (array, always present): Array of symbols (model:..., component:..., param:..., option:<column of the option list's table>, user:<property>, system:<name>) the expression references. On dashboards and reports also cell:<address or range> and item:<data item id>.
   - `property` (string): Dashboards and reports: the property path that holds the expression (measure, title.value, C5.filters, ...).
   - `item_id` (string): Id of the data item (compField1, ...) the expression is on.
   - `role` (string): Role of the data item as authored: dimension, measure or dimensionOrMeasure.

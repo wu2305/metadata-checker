@@ -70,6 +70,17 @@
 - **性能基线**：[docs/milestones/performance/performance-baseline.md](docs/milestones/performance/performance-baseline.md) — 影响 bench 的 PR 须更新或说明 `Baseline impact`
 - 勿向 [docs/real-project-optimization-roadmap.md](docs/real-project-optimization-roadmap.md) 追加新里程碑（已拆分至 `docs/archive/roadmap/`）
 
+## 正确性
+
+**速度重要，正确是底线；测试没有覆盖到的地方也一样。** 改动图内容、图存储或查询前必读
+[docs/governance/correctness.md](docs/governance/correctness.md)，要点：
+
+- 一个事物一个节点，一个事实一条边；含义由平台决定，对不上的如实报告，不猜也不跳过；每个事实都能回到文件里核对
+- 能由程序判定的规则写进构建检查（`graph_invariants.rs`），不写成要人记住的条文。检查报错时修扫描器，不放宽规则
+- 同一段文字只由一处代码解释；核对脚本的期望值来自平台规则和源文件，不来自扫描器
+- 改动图内容的 PR 用 `tools/graph-diff.py` 与改动前的图逐类比较，每一类减少都说明原因
+- 加快查询的 PR 说明为什么对契约允许的任何图都给出同一个答案；说明不了就走慢的路
+
 ## 模块职责
 
 | 模块 | 职责 | 修改前必读 |
@@ -84,6 +95,7 @@
 | `graph_grafeo.rs` | Grafeo 图存储实现（`grafeo-store`，M59-3 C1+C2：图契约 + 索引状态/导入接线；C4：只读 GQL `query_gql_read_only`） | 存取路径只用直写 API；GQL 只经 `query_gql_read_only`（只读会话 + 形态闸，二者缺一不可，`LOAD` 会读本地文件）；改动须跑 B1 契约套件 + `m59_c1_grafeo_store_tests` + `m59_c2_grafeo_import_tests` + `m59_c4_grafeo_gql_tests` |
 | `graph_schema.rs` | 图 Schema 契约表（节点/边类型、端点组合、`meta` 键、解释规则）；`--graph-schema`、`--gql` long help、`docs/reference/graph-schema.md` 均由它生成；`node_violations` / `edge_violations` 是写入校验与整图一致性测试共用的唯一判定规则 | 新增/修改节点或边类型、`meta` 键必须同改此表，并运行 `tests/graph_schema_tests.rs`；改表后用 `UPDATE_GRAPH_SCHEMA_DOC=1` 重新生成参考文档 |
 | `graph_write_guard.rs` | 写入校验 `SchemaGuard`：扫描器写图前对照契约表拒收违规节点/边（端点类型不符、缺必需 `meta` 键、未登记类型），违规即让扫描报错，不丢弃不吞 | 装在 `scanner/spg.rs`、`scanner/tbl.rs` 两个入口上；新增 `GraphWriteStore` 实现须实现 `node_type_of`；改动须跑 `tests/graph_write_validation_tests.rs` 与 `tests/graph_schema_tests.rs` |
+| `graph_invariants.rs` | 绑定项目的图每次构建都检查的规则：边两端都在、一个 id 一个定义、每个节点有定义它的文件、文件只陈述自己的事实、恰好一个容器；违反即构建失败，旧图保留 | 只收「文件内容不可能造成」的规则，文件能造成的情况记诊断；改动须跑 `tests/graph_invariant_tests.rs` 并在真实语料上构建 |
 | `graph_store.rs` | GraphReadStore / GraphWriteStore / IndexStateStore 抽象 | query 层不得重新绑定具体 redb 实现 |
 | `scanner.rs` | 目录扫描、增量更新（mtime+size+hash）、SPG/TBL 处理、扫描诊断（SCANNER_*）持久化 | 增量逻辑涉及文件状态比较，改动需谨慎 |
 | `query.rs` | 图查询接口：`query_model`/`query_page`/`query_cross`/`query_dataflow` | DataFlow 子图展开涉及字段级追溯，较复杂 |

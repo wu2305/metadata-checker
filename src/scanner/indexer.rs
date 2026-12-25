@@ -13,6 +13,7 @@ use super::{
 };
 use crate::graph::{EdgeType, FileState, GraphDB, Node, NodeType};
 use crate::graph_identity::NodeIdKind;
+use crate::graph_invariants::StrictFileGraph;
 use crate::graph_store::{
     GraphReadStore, GraphStoreError, GraphStoreResult, GraphWriteStore, IndexCommit, IndexReport,
     IndexStateStore,
@@ -65,7 +66,9 @@ pub struct IndexPlan {
 ///   指不到表文件的路径和表里没有的列改记诊断。只影响绑定项目的图。
 /// - 12：数据流的每个步骤、过滤、关联、公式都有节点，输出列连到来源列或公式，列连到维表；
 ///   表自己的公式、过滤、默认值与装载设置入图。只影响绑定项目的图。
-const SCANNER_SEMANTICS_VERSION: u32 = 12;
+/// - 13：条件与组件、动作用同一份引用解释，显示文字不再被当成组件；下拉选项的过滤连到选项表；
+///   指向不存在组件的动作改记诊断；列属于哪张表只由表文件说明一次。只影响绑定项目的图。
+const SCANNER_SEMANTICS_VERSION: u32 = 13;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
@@ -122,7 +125,7 @@ fn ledger_from_parsed_content(
 ) -> Result<FileContributionLedger> {
     let identity = PageIdentityMode::InProject(project);
     let schema = crate::graph_schema::schema();
-    let mut temporary = crate::memory_graph_store::MemoryGraphStore::new();
+    let mut temporary = StrictFileGraph::new(logical_path);
     match content {
         ParsedGraphContent::Spg(value) => {
             process_spg_file_in_catalog(
@@ -145,6 +148,7 @@ fn ledger_from_parsed_content(
         }
     }
     process_script_links(&mut temporary, logical_path, script_links)?;
+    let temporary = temporary.into_graph();
     let mut ledger = FileContributionLedger::new(logical_path, "");
     let nodes: Vec<Node> = temporary.iter_nodes()?.collect();
 
@@ -285,6 +289,7 @@ fn apply_ownership_changes(
     store: &mut dyn IndexScanStore,
     mut ledgers: BTreeMap<String, FileContributionLedger>,
     updates: &[ParsedGraphUpdate],
+    failures: &[ParseFailure],
     deleted: &[DeletedFile],
     catalog: &PageCatalog,
     project: &UiProject<'_>,
@@ -310,6 +315,11 @@ fn apply_ownership_changes(
     for (logical_path, _) in deleted {
         ledgers.remove(logical_path);
     }
+    let unreadable: Vec<&str> = failures
+        .iter()
+        .map(|failure| failure.logical_path.as_str())
+        .collect();
+    crate::graph_invariants::check_ledgers(&ledgers, &unreadable)?;
     let conflicts = crate::ownership::rebuild_graph_from_ledgers(store, &ledgers)?;
     let node_ids = updates
         .iter()
@@ -1964,6 +1974,7 @@ impl ProjectIndexer {
                     store,
                     ledgers,
                     &updates,
+                    &parse_failures,
                     &plan.deleted,
                     &catalog,
                     &project,
@@ -2390,6 +2401,7 @@ impl ProjectIndexer {
                 &mut graph,
                 ledgers,
                 &updates,
+                &parse_failures,
                 &plan.deleted,
                 &catalog,
                 &project,

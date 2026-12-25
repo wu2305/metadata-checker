@@ -2,33 +2,197 @@
 //!
 //! 主流程按固定的属性表建边，并带上各自的说明；这里补上它没连到的引用，已经连过的不重复写。
 
-use super::{PageScope, add_edge_with_meta, add_node, add_own_param, link_model_reference};
+use super::{
+    PageScope, add_edge_with_meta, add_identified_node, add_node, add_own_param,
+    ensure_referenced_nodes, link_model_reference,
+};
+use crate::conditions::{ConditionRecord, OwnerType};
 use crate::graph::{EdgeType, NodeType};
 use crate::graph_store::GraphWriteStore;
 use crate::graph_write_guard::SchemaGuard;
-use crate::superpage::SuperPageMetadata;
 use crate::superpage::references::{
-    PageReference, ReferenceOwner, ReferenceTarget, ReferenceUse, page_references,
+    PageReference, PageReferences, ReferenceOwner, ReferenceTarget, ReferenceUse, SourceExpression,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::json;
+use std::collections::{HashMap, HashSet};
 
 /// 为页面里的每个「所属对象 -> 目标」补一条边。
 pub(super) fn link_references(
     graph: &mut SchemaGuard<'_>,
-    meta: &SuperPageMetadata,
+    references: &PageReferences,
     scope: &PageScope<'_>,
 ) -> Result<()> {
-    for reference in &page_references(meta).found {
-        link_reference(graph, reference, scope)?;
+    let mut linked = Linked::default();
+    for reference in references.found.iter().filter(|found| !found.to_itself) {
+        link_reference(graph, reference, scope, &mut linked)?;
     }
     Ok(())
+}
+
+/// 引用收集连过的边，以及各自来自哪些属性。
+#[derive(Default)]
+struct Linked(HashMap<(String, String, EdgeType), HashSet<String>>);
+
+impl Linked {
+    /// 这处引用是否要连边：主流程已经连过的不再连；同一对象在几个属性里引用同一目标，
+    /// 每个属性一条边（`source_field` 不同），用到目标组件的几个属性也各一条；动作只连一条。
+    fn is_new(
+        &mut self,
+        graph: &SchemaGuard<'_>,
+        (from, to, edge_type): (&str, &str, &EdgeType),
+        reference: &PageReference,
+    ) -> bool {
+        let link = (from.to_string(), to.to_string(), edge_type.clone());
+        let place = match &reference.target {
+            target @ ReferenceTarget::Component { .. } => {
+                format!("{}:{}", reference.key, target.symbol())
+            }
+            _ => reference.key.clone(),
+        };
+        match self.0.get_mut(&link) {
+            Some(places) => {
+                matches!(reference.owner, ReferenceOwner::Component(_)) && places.insert(place)
+            }
+            None if graph.has_edge(from, to, edge_type) => false,
+            None => {
+                self.0.insert(link, HashSet::from([place]));
+                true
+            }
+        }
+    }
+}
+
+/// 条件表达式引用的对象，按写下的次序，不重复。
+///
+/// 条件与组件、动作的引用用同一份解释，图里不会对同一条表达式有两种说法。
+///
+/// # Errors
+///
+/// 引用收集没有读过这条表达式时报错：此时说「没有引用」等于丢掉它们。
+pub(super) fn condition_targets(
+    condition: &ConditionRecord,
+    references: &PageReferences,
+    sources: &[SourceExpression],
+) -> Result<Vec<ReferenceTarget>> {
+    let mut targets: Vec<ReferenceTarget> = Vec::new();
+    if condition.raw_expr.trim().is_empty() {
+        return Ok(targets);
+    }
+    let path = &condition.json_path;
+    let not_read = || format!("the expression at {path} was not searched for references");
+    let mut add = |target: &ReferenceTarget| {
+        if !targets.contains(target) {
+            targets.push(target.clone());
+        }
+    };
+    if condition.owner_type == OwnerType::ModelSource {
+        let mut sources = sources.iter();
+        let found = sources.find(|expression| expression.json_path == *path);
+        // `raw_expr` 是「左值 运算符 右值」，以空格开头说明没有写左值，自然没有引用
+        if found.is_none() && !condition.raw_expr.starts_with(' ') {
+            anyhow::bail!(not_read());
+        }
+        for (_, target) in found.iter().flat_map(|found| &found.references) {
+            add(target);
+        }
+    } else {
+        for reference in references.at(path).with_context(not_read)? {
+            add(&reference.target);
+        }
+    }
+    Ok(targets)
+}
+
+/// 为条件引用的每个对象连一条 `DependsOn`。
+pub(super) fn link_condition(
+    graph: &mut dyn GraphWriteStore,
+    condition_id: &str,
+    condition: &ConditionRecord,
+    targets: &[ReferenceTarget],
+    scope: &PageScope<'_>,
+) -> Result<()> {
+    for target in targets {
+        let symbol = target.symbol();
+        let mut meta = json!({
+            "reason": format!(
+                "Condition '{}' depends on symbol '{symbol}'",
+                condition.condition_id
+            ),
+            "actor_kind": "condition",
+            "actor_id": condition.condition_id,
+            "operation": "DependsOn",
+            "source_expr": condition.raw_expr,
+            "json_path": condition.json_path,
+        });
+        let nodes = match target {
+            ReferenceTarget::Model { source, field } => {
+                let field = field.as_deref().unwrap_or_default();
+                let nodes = ensure_referenced_nodes(graph, source, field, scope)?;
+                nodes.field_id.into_iter().chain([nodes.model_id]).collect()
+            }
+            ReferenceTarget::OptionColumn {
+                source,
+                field,
+                column,
+            } => option_column_nodes(graph, source, field, column, scope)?,
+            other => {
+                if let ReferenceTarget::Component {
+                    property: Some(property),
+                    ..
+                } = other
+                {
+                    meta["target_property"] = json!(property);
+                }
+                vec![target_symbol(graph, other, scope, false)?.0]
+            }
+        };
+        for node in nodes {
+            let (symbol, meta) = (Some(symbol.clone()), Some(meta.clone()));
+            add_edge_with_meta(
+                graph,
+                condition_id,
+                &node,
+                EdgeType::DependsOn,
+                symbol,
+                meta,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// 选项列表的列与它所在的表；表或列找不到时为空，由扫描诊断报告。
+fn option_column_nodes(
+    graph: &mut dyn GraphWriteStore,
+    source: &str,
+    field: &str,
+    column: &str,
+    scope: &PageScope<'_>,
+) -> Result<Vec<String>> {
+    let Ok((table, key, name)) = scope.sources.option_column(source, field, column) else {
+        return Ok(Vec::new());
+    };
+    let nodes = [
+        (table.field_node_id(key), NodeType::Field, name),
+        (table.node_id(), NodeType::Model, table.name.as_str()),
+    ];
+    let mut ids = Vec::new();
+    for (id, node_type, name) in nodes {
+        if graph.node_type_of(&id)?.is_none() {
+            let (path, name) = (table.path.clone(), name.to_string());
+            add_identified_node(graph, id.clone(), node_type, path, name, None)?;
+        }
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 fn link_reference(
     graph: &mut SchemaGuard<'_>,
     reference: &PageReference,
     scope: &PageScope<'_>,
+    linked: &mut Linked,
 ) -> Result<()> {
     let page = scope.page;
     let from = reference.owner.node_id(page);
@@ -41,7 +205,9 @@ fn link_reference(
             EdgeType::ActionControlsComponent
         }
         (_, true) => EdgeType::ActionReads,
-        (ReferenceTarget::Model { .. }, false) => EdgeType::Reads,
+        (ReferenceTarget::Model { .. } | ReferenceTarget::OptionColumn { .. }, false) => {
+            EdgeType::Reads
+        }
         (_, false) => EdgeType::DependsOn,
     };
     // 一个页面有上千条这样的边，边的两端、类型和 field_path 已经说明的内容不再重复写。
@@ -68,7 +234,7 @@ fn link_reference(
             };
             (id, on_field)
         };
-        if graph.has_edge(&from, &target, &target_edge) {
+        if !linked.is_new(graph, (&from, &target, &target_edge), reference) {
             return Ok(());
         }
         edge_meta["target_model"] = json!(source);
@@ -85,8 +251,23 @@ fn link_reference(
         return link_model_reference(graph, &from, source, field, edge_types, &edge_meta, scope);
     }
 
+    if let ReferenceTarget::OptionColumn {
+        source,
+        field,
+        column,
+    } = &reference.target
+    {
+        for node in option_column_nodes(graph, source, field, column, scope)? {
+            if linked.is_new(graph, (&from, &node, &edge_type), reference) {
+                let (written, meta) = (Some(column.clone()), Some(edge_meta.clone()));
+                add_edge_with_meta(graph, &from, &node, edge_type.clone(), written, meta)?;
+            }
+        }
+        return Ok(());
+    }
+
     let (target, field_path) = target_symbol(graph, &reference.target, scope, is_action)?;
-    if graph.has_edge(&from, &target, &edge_type) {
+    if !linked.is_new(graph, (&from, &target, &edge_type), reference) {
         return Ok(());
     }
     // 控制类的边只说明动作作用于哪个组件，契约里没有 field_path。
@@ -134,10 +315,7 @@ pub(super) fn target_symbol(
         ReferenceTarget::UserProperty(property) => {
             let name = format!("${property}");
             let id = format!("user:{property}");
-            (
-                system_field(id, format!("$user.{property}"), "user_property")?,
-                name,
-            )
+            (system_field(id, name.clone(), "user_property")?, name)
         }
         ReferenceTarget::SystemVar(name) => {
             let id = format!("system:{name}");
@@ -146,6 +324,8 @@ pub(super) fn target_symbol(
                 format!("${name}"),
             )
         }
-        ReferenceTarget::Model { .. } => anyhow::bail!("model references have their own edges"),
+        ReferenceTarget::Model { .. } | ReferenceTarget::OptionColumn { .. } => {
+            anyhow::bail!("references to columns have their own edges")
+        }
     })
 }

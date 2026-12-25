@@ -221,6 +221,7 @@ pub fn ledger_definition_conflicts(
 ///
 /// 先收集定义、引用和完整事实，再一次性交给图库，避免扫描顺序决定
 /// 共享目标的最终 metadata；定义消失但引用仍在时，保留 PhysicalTable 占位。
+/// 传给一个页面、它却没有声明的参数标为 `declared: false`。
 /// 同一 id 出现多个 Definition 时按确定性规则择一，但必须通过返回值报告冲突。
 ///
 /// 支持 [`replace_graph`](crate::graph_store::GraphWriteStore::replace_graph) 的后端只写
@@ -231,6 +232,7 @@ pub fn rebuild_graph_from_ledgers(
 ) -> Result<Vec<OwnershipConflict>> {
     let nodes = desired_nodes(ledgers);
     let mut edges = desired_edges(ledgers);
+    let expected = (nodes.len(), edges.len());
     if !graph.replace_graph(&nodes, &edges)? {
         let current_ids: Vec<String> = graph.iter_nodes()?.map(|node| node.id).collect();
         graph.remove_nodes_by_ids(&current_ids)?;
@@ -242,6 +244,7 @@ pub fn rebuild_graph_from_ledgers(
             graph.add_edge(edge.clone())?;
         }
     }
+    crate::graph_invariants::check_stored(expected, (graph.node_count()?, graph.edge_count()?))?;
     Ok(ledger_definition_conflicts(ledgers))
 }
 
@@ -274,9 +277,13 @@ fn desired_nodes(ledgers: &BTreeMap<String, FileContributionLedger>) -> Vec<Cow<
                 .iter()
                 .find(|contribution| contribution.kind == ContributionKind::Reference)?
                 .node;
-            if node.node_type != crate::graph::NodeType::Model {
+            let (key, value) = if node.node_type == crate::graph::NodeType::Model {
+                ("modelType", serde_json::json!("PhysicalTable"))
+            } else if node.id.starts_with("param:") {
+                ("declared", serde_json::json!(false))
+            } else {
                 return Some(Cow::Borrowed(node));
-            }
+            };
             let mut placeholder = node.clone();
             match placeholder
                 .meta
@@ -284,11 +291,9 @@ fn desired_nodes(ledgers: &BTreeMap<String, FileContributionLedger>) -> Vec<Cow<
                 .and_then(|value| value.as_object_mut())
             {
                 Some(meta) => {
-                    meta.insert("modelType".to_string(), serde_json::json!("PhysicalTable"));
+                    meta.insert(key.to_string(), value);
                 }
-                None => {
-                    placeholder.meta = Some(serde_json::json!({"modelType": "PhysicalTable"}));
-                }
+                None => placeholder.meta = Some(serde_json::json!({ key: value })),
             }
             Some(Cow::Owned(placeholder))
         })

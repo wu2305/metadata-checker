@@ -348,7 +348,9 @@ pub(super) fn process_table_file(
                     );
                 }
             }
+        }
 
+        if !nodes.is_empty() {
             // Store all DataFlow metadata for subGraph expansion.
             let mut enriched_meta = serde_json::json!({"modelType": model_type});
             if let Some(obj) = enriched_meta.as_object_mut() {

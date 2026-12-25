@@ -22,6 +22,7 @@ pub mod graph;
 #[cfg(feature = "grafeo-store")]
 pub mod graph_grafeo;
 pub mod graph_identity;
+pub mod graph_invariants;
 #[cfg(feature = "cli-local")]
 pub mod graph_redb;
 #[cfg(feature = "cli-local")]

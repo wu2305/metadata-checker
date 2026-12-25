@@ -1,4 +1,4 @@
-//! 页面里重复的组件 id。
+//! 页面里重复的组件、动作和数据源 id。
 //!
 //! 复制面板、列表列时，平台不会改内部组件的 id，一个页面里因此会有几个 id 相同的组件。
 //! 图按 id 建节点，不区分它们就会把几个组件的属性和动作并到一个节点上。
@@ -14,15 +14,20 @@ const CONTAINER_KEYS: [&str; 4] = ["components", "panels", "steps", "comps"];
 /// 原 id 留给页面里按 id 引用时指的那一个。类型带点的组件（`list.column`、
 /// `floatpanel.panel`）在平台里的完整 id 是 `<所属组件>.<id>`，不会被单独的 id 引用到，
 /// 所以优先留给第一个类型不带点的组件；都带点时留给第一个。
+///
+/// 页面的数据源、同一组件的动作若有重复 id，同样编号，原 id 留给第一个。
 pub(super) fn number_repeated_ids(page: &mut Value) {
+    number_repeated_in(page.get_mut("sources"));
     let Some(canvas) = page.get_mut("canvas") else {
         return;
     };
     let mut occurrences: HashMap<String, Vec<bool>> = HashMap::new();
-    visit_components(canvas, &mut |id, component_type| {
-        let is_part = component_type.contains('.');
-        occurrences.entry(id.to_string()).or_default().push(is_part);
-        None
+    visit_components(canvas, &mut |component| {
+        number_repeated_in(component.get_mut("actions"));
+        if let Some((id, component_type)) = identity(component) {
+            let is_part = component_type.contains('.');
+            occurrences.entry(id.to_string()).or_default().push(is_part);
+        }
     });
     let mut taken: HashSet<String> = occurrences.keys().cloned().collect();
     // 每个重复 id：保留原 id 的是第几次出现，以及已经遇到几次
@@ -37,53 +42,82 @@ pub(super) fn number_repeated_ids(page: &mut Value) {
     if repeated.is_empty() {
         return;
     }
-    visit_components(canvas, &mut |id, _| {
-        let (keeper, seen) = repeated.get_mut(id)?;
+    visit_components(canvas, &mut |component| {
+        let Some((id, _)) = identity(component) else {
+            return;
+        };
+        let Some((keeper, seen)) = repeated.get_mut(id) else {
+            return;
+        };
         *seen += 1;
-        if *seen == *keeper + 1 {
-            return None;
+        if *seen != *keeper + 1 {
+            let unique = unused_id(id, &mut taken);
+            component.insert("id".to_string(), unique);
         }
-        (2..)
-            .map(|number| format!("{id}@{number}"))
-            .find(|unique| taken.insert(unique.clone()))
     });
 }
 
-/// 按组件提取的顺序访问每个组件；`rename` 返回新 id 时写回。
+/// 组件的 id 与类型；缺一个就不是组件。
+fn identity(object: &Map<String, Value>) -> Option<(&str, &str)> {
+    let text = |key| {
+        let value = object.get(key).and_then(Value::as_str);
+        value.filter(|text| !text.is_empty())
+    };
+    Some((text("id")?, text("type")?))
+}
+
+/// `id` 后面第一个没有用过的编号。
+fn unused_id(id: &str, taken: &mut HashSet<String>) -> Value {
+    let mut number = 2;
+    while !taken.insert(format!("{id}@{number}")) {
+        number += 1;
+    }
+    Value::String(format!("{id}@{number}"))
+}
+
+/// 给一个数组里重复的 id 编号，原 id 留给第一个。
+fn number_repeated_in(list: Option<&mut Value>) {
+    let Some(items) = list.and_then(Value::as_array_mut) else {
+        return;
+    };
+    let ids = items.iter().filter_map(|item| item.get("id")?.as_str());
+    let mut taken: HashSet<String> = ids.map(str::to_string).collect();
+    let mut seen = HashSet::new();
+    for item in items.iter_mut().filter_map(Value::as_object_mut) {
+        let id = item.get("id").and_then(Value::as_str);
+        let Some(id) = id.filter(|id| !id.is_empty()).map(str::to_string) else {
+            continue;
+        };
+        if !seen.insert(id.clone()) {
+            item.insert("id".to_string(), unused_id(&id, &mut taken));
+        }
+    }
+}
+
+/// 按组件提取的顺序访问画布里的每个对象，组件和装着组件的对象都算。
 ///
 /// 遍历范围与 [`super::extract_components`] 相同，否则编号会落到不建节点的对象上。
-fn visit_components(node: &mut Value, rename: &mut impl FnMut(&str, &str) -> Option<String>) {
+fn visit_components(node: &mut Value, visit: &mut impl FnMut(&mut Map<String, Value>)) {
     let Some(object) = node.as_object_mut() else {
         return;
     };
-    let text = |object: &Map<String, Value>, key: &str| {
-        let value = object.get(key).and_then(Value::as_str);
-        value.filter(|text| !text.is_empty()).map(str::to_string)
-    };
-    if let (Some(id), Some(component_type)) = (text(object, "id"), text(object, "type"))
-        && let Some(unique) = rename(&id, &component_type)
-    {
-        object.insert("id".to_string(), Value::String(unique));
-    }
+    visit(object);
     for key in CONTAINER_KEYS {
-        visit_children(object.get_mut(key), rename);
+        visit_children(object.get_mut(key), visit);
     }
     for (key, value) in object.iter_mut() {
         if !CONTAINER_KEYS.contains(&key.as_str())
             && !NON_COMPONENT_CONTAINER_KEYS.contains(&key.as_str())
             && is_component_array(value)
         {
-            visit_children(Some(value), rename);
+            visit_children(Some(value), visit);
         }
     }
 }
 
-fn visit_children(
-    children: Option<&mut Value>,
-    rename: &mut impl FnMut(&str, &str) -> Option<String>,
-) {
+fn visit_children(children: Option<&mut Value>, visit: &mut impl FnMut(&mut Map<String, Value>)) {
     for child in children.and_then(Value::as_array_mut).into_iter().flatten() {
-        visit_components(child, rename);
+        visit_components(child, visit);
     }
 }
 
@@ -126,6 +160,33 @@ mod tests {
             "panel1@2"
         );
         assert_eq!(page["canvas"]["components"][1]["id"], "panel1");
+    }
+
+    /// 目的：同名的数据源各自保留；动作 id 只要求在所属组件内唯一，不同组件的同名动作不动。
+    #[test]
+    fn repeated_sources_and_actions_are_numbered() {
+        let mut page = json!({
+            "sources": [{"id": "model1"}, {"id": "model1"}, {"path": "x.tbl"}],
+            "canvas": {"components": [
+                {"id": "button1", "type": "button", "actions": [
+                    {"id": "action1"}, {"id": "action1@2"}, {"id": "action1"}
+                ]},
+                {"id": "button2", "type": "button", "actions": [{"id": "action1"}]},
+            ]}
+        });
+        number_repeated_ids(&mut page);
+        assert_eq!(
+            page,
+            json!({
+                "sources": [{"id": "model1"}, {"id": "model1@2"}, {"path": "x.tbl"}],
+                "canvas": {"components": [
+                    {"id": "button1", "type": "button", "actions": [
+                        {"id": "action1"}, {"id": "action1@2"}, {"id": "action1@3"}
+                    ]},
+                    {"id": "button2", "type": "button", "actions": [{"id": "action1"}]},
+                ]}
+            })
+        );
     }
 
     /// 目的：没有重复、没有画布，以及动作等非组件对象同名时都保持原样。

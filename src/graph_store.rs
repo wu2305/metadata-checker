@@ -42,6 +42,8 @@ pub enum GraphStoreError {
     /// 写入的节点或边违反 `graph_schema.rs` 契约表（L0 写入校验）；
     /// `message` 已含源文件、节点或边与具体原因。
     SchemaViolation { message: String },
+    /// 图违反了 [`crate::graph_invariants`] 的规则：扫描器自己的错误，不是文件的错误。
+    InvariantViolation { message: String },
 }
 
 impl GraphStoreError {
@@ -60,6 +62,7 @@ impl GraphStoreError {
             GraphStoreError::Corrupted { .. } => "GRAPH_DB_CORRUPTED",
             GraphStoreError::UnsupportedOperation { .. } => "GRAPH_DB_UNSUPPORTED_OPERATION",
             GraphStoreError::SchemaViolation { .. } => "GRAPH_SCHEMA_VIOLATION",
+            GraphStoreError::InvariantViolation { .. } => "GRAPH_INVARIANT_VIOLATION",
         }
     }
 }
@@ -103,6 +106,11 @@ impl fmt::Display for GraphStoreError {
             GraphStoreError::SchemaViolation { message } => {
                 write!(f, "Graph schema violation: {}", message)
             }
+            GraphStoreError::InvariantViolation { message } => write!(
+                f,
+                "The graph would not be correct, so it was not saved. \
+                 This is a mistake in the tool, not in the project files. {message}"
+            ),
         }
     }
 }

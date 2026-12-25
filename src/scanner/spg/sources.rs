@@ -4,9 +4,10 @@
 //! 结果，两边不会对「哪些引用连得上」给出不同的答案。
 
 use super::PageIdentityMode;
+use crate::superpage::references::{PageReferences, ReferenceTarget};
 use crate::superpage::{SpgSource, SuperPageMetadata};
 use crate::ui_sources::flow::{self, FlowLogic};
-use crate::ui_sources::{ModelFields, ModelTarget, TableIdentity, flow_inputs};
+use crate::ui_sources::{ModelFields, ModelTarget, TableIdentity, UiProject, flow_inputs};
 use anyhow::Result;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -49,11 +50,15 @@ pub(super) enum Column<'a> {
     Unlisted,
 }
 
+/// `(数据源, 字段)` 的选项所在的表，或找不到的原因。
+type OptionTables = HashMap<(String, String), Result<Arc<ModelFields>, String>>;
+
 #[derive(Default)]
 pub(super) struct PageSources {
     tables: HashMap<String, SourceTable>,
     flows: HashMap<String, EmbeddedFlow>,
     pub(super) unresolved: Vec<UnresolvedTable>,
+    option_tables: OptionTables,
     /// 解析时查过的表文件，含不存在的：它们出现、消失或改动时要重新解析本页。
     pub(super) consulted: BTreeSet<String>,
 }
@@ -62,6 +67,7 @@ impl PageSources {
     pub(super) fn resolve(
         page: &str,
         meta: &SuperPageMetadata,
+        references: &PageReferences,
         identity: PageIdentityMode<'_>,
     ) -> Result<Self> {
         let mut found = Self::default();
@@ -78,7 +84,75 @@ impl PageSources {
                 found.read_flow(page, source, content, &json_path, identity)?;
             }
         }
+        if let PageIdentityMode::InProject(project) = identity {
+            for reference in &references.found {
+                if let ReferenceTarget::OptionColumn { source, field, .. } = &reference.target {
+                    let key = (source.clone(), field.clone());
+                    if !found.option_tables.contains_key(&key) {
+                        let table = found.option_table(page, source, field, project)?;
+                        found.option_tables.insert(key, table);
+                    }
+                }
+            }
+        }
         Ok(found)
+    }
+
+    /// 选项来自字段的维表；字段没有维表时来自字段所在的表。
+    fn option_table(
+        &mut self,
+        page: &str,
+        source: &str,
+        field: &str,
+        project: &UiProject<'_>,
+    ) -> Result<Result<Arc<ModelFields>, String>> {
+        let Some(fields) = self.fields_of(source) else {
+            return Ok(Err(format!("the table of {source} cannot be read")));
+        };
+        let Some(key) = fields.column_or_display_name(field) else {
+            return Ok(Err(format!("{source} has no column {field}")));
+        };
+        let from = match self.tables.get(source) {
+            Some(table) => table.target.path.clone(),
+            None => page.to_string(),
+        };
+        let Some(reference) = fields.dimension_table(key) else {
+            return Ok(Ok(Arc::new(fields.clone())));
+        };
+        let reference = reference.to_string();
+        if let Ok(path) = project.resolve_path(&from, &reference) {
+            self.consulted.insert(path);
+        }
+        Ok(match project.resolve_table(&from, &reference) {
+            Ok(target) => project
+                .table(&target.path)
+                .map_err(|problem| format!("{problem:#}")),
+            Err(problem) => Err(format!("dimension table of {source}.{field}: {problem}")),
+        })
+    }
+
+    /// 选项列表的列在哪张表、叫什么：`(表, 列标识, 显示名)`。
+    pub(super) fn option_column(
+        &self,
+        source: &str,
+        field: &str,
+        column: &str,
+    ) -> Result<(&ModelTarget, &str, &str), String> {
+        let key = (source.to_string(), field.to_string());
+        let table = match self.option_tables.get(&key) {
+            Some(Ok(table)) => table,
+            Some(Err(problem)) => return Err(problem.clone()),
+            None => return Err(format!("the options of {source}.{field} were not read")),
+        };
+        // `ORG_ID.名称` 是先取选项表的列，再取那一列的维表属性
+        let written = column.split('.').next().unwrap_or(column);
+        let Some(found) = table.column_or_display_name(written) else {
+            let holder = &table.target.path;
+            return Err(format!(
+                "the options of {source}.{field} have no column {written} (columns are defined in {holder})"
+            ));
+        };
+        Ok((&*table.target, found, table.display_name(found)))
     }
 
     fn read_flow(

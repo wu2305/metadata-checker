@@ -10,6 +10,7 @@
 | [planning.md](governance/planning.md) | 里程碑 INDEX、spec/plan 流程 |
 | [documentation.md](governance/documentation.md) | 四类文档放哪、如何归档 |
 | [pr-template.md](governance/pr-template.md) | PR 描述模板 |
+| [correctness.md](governance/correctness.md) | 图与查询的正确性：原则、构建时的检查、查询优化何时算同一个答案 |
 
 ## 当前活跃里程碑
 

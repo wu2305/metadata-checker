@@ -462,7 +462,7 @@ pub(crate) fn scan_page_reference_failures(
     let page = logical_path.replace('\\', "/");
     let references = crate::superpage::references::page_references(&meta);
     if identity_mode.page_local() {
-        report_tables(&page, value, &meta, &references.found, identity_mode, diags)?;
+        report_tables(&page, value, &meta, &references, identity_mode, diags)?;
     }
     for name in references.unresolved {
         diags.record_unresolved_reference(
@@ -483,18 +483,54 @@ fn report_tables(
     page: &str,
     value: &serde_json::Value,
     meta: &crate::superpage::SuperPageMetadata,
-    references: &[crate::superpage::references::PageReference],
+    references: &crate::superpage::references::PageReferences,
     identity_mode: PageIdentityMode<'_>,
     diags: &mut ScanDiagnostics,
 ) -> Result<()> {
     use crate::superpage::references::{ReferenceTarget, SourceRole};
 
-    let sources = PageSources::resolve(page, meta, identity_mode)?;
+    let sources = PageSources::resolve(page, meta, references, identity_mode)?;
+    let custom_fields = custom_fields(value);
+    // 目标列不在表里时的说明
+    let missing_column = |target: &ReferenceTarget| match target {
+        ReferenceTarget::Model {
+            source,
+            field: Some(field),
+        } => {
+            let column = field.split('.').next().unwrap_or(field);
+            let missing = sources.column(source, column) == Column::Missing
+                && !custom_fields.contains(&format!("{source}.{column}"));
+            let table = sources.table_of(source);
+            let holder = table.map_or(page, |table| &table.target.path);
+            missing.then(|| {
+                format!("{source} has no column {column} (columns are defined in {holder})")
+            })
+        }
+        ReferenceTarget::OptionColumn {
+            source,
+            field,
+            column,
+        } => sources.option_column(source, field, column).err(),
+        _ => None,
+    };
     let location = |node_id: String, json_path: &str| crate::output::Location {
         source_file: Some(page.to_string()),
         node_id: Some(node_id),
         json_path: Some(json_path.to_string()),
     };
+    for source in &meta.sources {
+        // 重复的 id 在解析时已编号为 `id@2`，见 `superpage::component_ids`
+        let repeated = source.id.rsplit_once('@').filter(|(id, number)| {
+            number.parse::<usize>().is_ok() && meta.sources.iter().any(|other| other.id == *id)
+        });
+        if let Some((id, _)) = repeated {
+            let node = ModelTarget::embedded(page, &source.id, identity_mode.tables())?;
+            diags.record_unresolved_reference(
+                location(node.node_id(), "sources"),
+                format!("another data source is also called {id}; names refer to the first one"),
+            );
+        }
+    }
     for problem in &sources.unresolved {
         let source = ModelTarget::embedded(page, &problem.source, identity_mode.tables())?;
         diags.record_unresolved_reference(
@@ -505,7 +541,9 @@ fn report_tables(
     for expression in crate::superpage::references::source_expressions(meta) {
         let source = ModelTarget::embedded(page, &expression.source, identity_mode.tables())?;
         let location = location(source.node_id(), &expression.json_path);
-        for detail in expression.unresolved {
+        let targets = expression.references.iter();
+        let missing = targets.filter_map(|(_, target)| missing_column(target));
+        for detail in expression.unresolved.iter().cloned().chain(missing) {
             diags.record_unresolved_reference(location.clone(), detail);
         }
         if let SourceRole::Param(name) = &expression.role
@@ -516,24 +554,11 @@ fn report_tables(
             diags.record_unresolved_reference(location, detail);
         }
     }
-    let custom_fields = custom_fields(value);
-    for reference in references {
-        let ReferenceTarget::Model {
-            source,
-            field: Some(field),
-        } = &reference.target
-        else {
-            continue;
-        };
-        let column = field.split('.').next().unwrap_or(field);
-        if sources.column(source, column) == Column::Missing
-            && !custom_fields.contains(&format!("{source}.{column}"))
-        {
-            let table = sources.table_of(source);
-            let holder = table.map_or(page, |table| &table.target.path);
+    for reference in &references.found {
+        if let Some(detail) = missing_column(&reference.target) {
             diags.record_unresolved_reference(
                 location(reference.owner.node_id(page), &reference.json_path),
-                format!("{source} has no column {column} (columns are defined in {holder})"),
+                detail,
             );
         }
     }
@@ -1021,6 +1046,7 @@ fn ensure_model_field(
     path: &str,
     (model_id, model_name): (&str, &str),
     field: Option<(&str, &str)>,
+    contains: bool,
 ) -> Result<()> {
     add_identified_node(
         graph,
@@ -1041,7 +1067,10 @@ fn ensure_model_field(
         field_name.to_string(),
         None,
     )?;
-    add_edge_with_meta(graph, model_id, field_id, EdgeType::Contains, None, None)
+    if contains {
+        add_edge_with_meta(graph, model_id, field_id, EdgeType::Contains, None, None)?;
+    }
+    Ok(())
 }
 
 /// 模型字段引用的 field_path 文案：字段名为空时只写模型名，避免 `modelN.` 尾点。
@@ -1112,7 +1141,7 @@ fn ensure_referenced_nodes(
         column => Some(scope.field_id(model, column)?),
     };
     let local_field = field_id.as_deref().map(|id| (id, column));
-    ensure_model_field(graph, &model_path, (&model_id, model), local_field)?;
+    ensure_model_field(graph, &model_path, (&model_id, model), local_field, true)?;
     let mut nodes = ReferencedNodes {
         model_id,
         field_id,
@@ -1138,6 +1167,9 @@ fn ensure_referenced_nodes(
         table_path,
         (&table_id, &table.name),
         table_field.as_deref().map(|id| (id, column)),
+        // 列属于哪张表由表文件自己说明；页面再写一遍，同一事实在图里就会重复几十次。
+        // `*` 不是表文件里的列，只有页面能说明它。
+        !scope.enabled || column == "*",
     )?;
     if let (Some(local), Some(physical)) = (&nodes.field_id, &table_field) {
         add_edge_with_meta(
@@ -1373,7 +1405,12 @@ pub fn process_spg_file_in_catalog(
         .iter()
         .map(|source| source.id.clone())
         .collect();
-    let sources = PageSources::resolve(&page_key, &meta, identity_mode)?;
+    let references = if identity_mode.page_local() {
+        crate::superpage::references::page_references(&meta)
+    } else {
+        Default::default()
+    };
+    let sources = PageSources::resolve(&page_key, &meta, &references, identity_mode)?;
     let scope = PageScope {
         page: &page_key,
         local_models: &local_models,
@@ -1483,6 +1520,8 @@ pub fn process_spg_file_in_catalog(
     }
     let component_id_set: std::collections::HashSet<&str> =
         meta.components.iter().map(|c| c.id.as_str()).collect();
+    // 项目图不为不存在的组件造节点，这类引用由扫描诊断报告；旧图保持原有行为
+    let undeclared = |id: &str| scope.enabled && !component_id_set.contains(id);
     // 页面 param 集合（M58.3 复核返修 P1-6）：裸 `${paramN}` 是参数引用而非数据
     // 上下文字段，不得落入下方「裸字段 + 继承 dataSet」的 Reads 建边分支
     let param_id_set: std::collections::HashSet<&str> =
@@ -1574,8 +1613,10 @@ pub fn process_spg_file_in_catalog(
             )?;
         }
 
-        // Process expressions (reads)
-        if let Some(exprs) = expr_map.get(comp.id.as_str()) {
+        // 项目图里组件表达式的引用全部由 `link_references` 解释；这里只服务旧图
+        if !scope.enabled
+            && let Some(exprs) = expr_map.get(comp.id.as_str())
+        {
             for expr in exprs {
                 if expr.field == "value"
                     && let Some(bare_symbol) = extract_single_bare_symbol(&expr.raw_expr)
@@ -2139,7 +2180,8 @@ pub fn process_spg_file_in_catalog(
                     }
                 }
                 "showComponent" | "hideComponent" => {
-                    for target_comp in &action.target_component {
+                    let targets = action.target_component.iter();
+                    for target_comp in targets.filter(|id| !undeclared(id)) {
                         let target_comp_id =
                             format!("comp:{}|{}", rel_path.replace(r"\", "/"), target_comp);
                         let ctrl_meta = serde_json::json!({
@@ -2161,7 +2203,7 @@ pub fn process_spg_file_in_catalog(
                     }
                 }
                 "showDialog" => {
-                    if let Some(ref dialog_id) = action.dialog {
+                    if let Some(dialog_id) = action.dialog.as_ref().filter(|id| !undeclared(id)) {
                         let dialog_comp_id =
                             format!("comp:{}|{}", rel_path.replace(r"\", "/"), dialog_id);
                         // 通过 upsert 确保目标节点存在；None meta 不覆盖已有节点 meta。
@@ -2209,7 +2251,7 @@ pub fn process_spg_file_in_catalog(
                     )?;
                 }
                 "switchPanel" => {
-                    if let Some(ref pb) = action.panelbook {
+                    if let Some(pb) = action.panelbook.as_ref().filter(|id| !undeclared(id)) {
                         let panelbook_id = format!("comp:{}|{}", rel_path.replace(r"\", "/"), pb);
                         // 通过 upsert 确保目标节点存在；None meta 不覆盖已有节点 meta。
                         add_node(
@@ -2282,7 +2324,7 @@ pub fn process_spg_file_in_catalog(
                         }
                     }
                     if targets.is_empty() && !action.submit_component.is_empty() {
-                        for sc in &action.submit_component {
+                        for sc in action.submit_component.iter().filter(|id| !undeclared(id)) {
                             let comp_full_id =
                                 format!("comp:{}|{}", rel_path.replace(r"\", "/"), sc);
                             let load_meta = serde_json::json!({
@@ -2392,7 +2434,22 @@ pub fn process_spg_file_in_catalog(
 
     // 写入 condition 节点和依赖边
     let conditions = crate::conditions::scan_conditions(&meta, Some(rel_path));
+    let source_expressions = if scope.enabled {
+        crate::superpage::references::source_expressions(&meta)
+    } else {
+        Vec::new()
+    };
     for cond in &conditions {
+        // 旧图没有统一的引用收集，沿用条件自己解析出的符号
+        let targets = scope
+            .enabled
+            .then(|| references::condition_targets(cond, &references, &source_expressions))
+            .transpose()
+            .with_context(|| format!("{page_key}: condition {}", cond.condition_id))?;
+        let symbols: Vec<String> = match &targets {
+            Some(targets) => targets.iter().map(|target| target.symbol()).collect(),
+            None => cond.referenced_symbols.clone(),
+        };
         let cond_node_id = format!("cond:{}|{}", rel_path.replace(r"\", "/"), cond.condition_id);
         let cond_name = format!("{:?}:{}", cond.condition_type, cond.condition_id);
         let cond_meta = serde_json::json!({
@@ -2404,7 +2461,7 @@ pub fn process_spg_file_in_catalog(
             "json_path": cond.json_path,
             "owner_type": format!("{:?}", cond.owner_type),
             "owner_id": cond.owner_id,
-            "referenced_symbols": cond.referenced_symbols,
+            "referenced_symbols": symbols,
         });
         add_node(
             graph,
@@ -2460,6 +2517,10 @@ pub fn process_spg_file_in_catalog(
         )?;
 
         // condition -> upstream dependency 边
+        if let Some(targets) = &targets {
+            references::link_condition(graph, &cond_node_id, cond, targets, &scope)?;
+            continue;
+        }
         for sym in &cond.referenced_symbols {
             let sym_parts: Vec<&str> = sym.splitn(2, ':').collect();
             if sym_parts.len() < 2 {
@@ -2477,7 +2538,6 @@ pub fn process_spg_file_in_catalog(
             // 静默丢弃——整整三个类别的 cond→依赖边悬挂。这里按与组件表达式路径
             // 完全一致的 id / NodeType / meta 补建节点（add_node 幂等），符号本身
             // 就是事实，不存在凭空造节点的问题。
-            let mut condition_fields = Vec::new();
             let (target_node_id, target_property) = match kind {
                 "param" => {
                     let param_id = add_own_param(graph, &scope, target_id)?;
@@ -2492,20 +2552,13 @@ pub fn process_spg_file_in_catalog(
                             .get(owner)
                             .and_then(|ctx| ctx.inherited_data_context_data_set.as_deref()),
                     };
-                    let (model_name, field) = match data_set {
+                    let (model_name, _) = match data_set {
                         _ if !scope.rejects(model_name) => (model_name, field),
                         // 没写数据源的名称是外层数据集的字段
                         Some(data_set) if !scope.rejects(data_set) => (data_set, target_id),
                         // 对不上任何声明：不造模型节点，由扫描诊断报告
                         _ => continue,
                     };
-                    if scope.enabled
-                        && !field.is_empty()
-                        && let Some(field_id) =
-                            ensure_referenced_nodes(graph, model_name, field, &scope)?.field_id
-                    {
-                        condition_fields.push(field_id);
-                    }
                     (scope.model_id(model_name)?, None)
                 }
                 "component" => {
@@ -2555,17 +2608,14 @@ pub fn process_spg_file_in_catalog(
             {
                 obj.insert("target_property".to_string(), serde_json::json!(prop));
             }
-            condition_fields.push(target_node_id);
-            for target in &condition_fields {
-                add_edge_with_meta(
-                    graph,
-                    &cond_node_id,
-                    target,
-                    EdgeType::DependsOn,
-                    Some(sym.clone()),
-                    Some(dep_edge_meta.clone()),
-                )?;
-            }
+            add_edge_with_meta(
+                graph,
+                &cond_node_id,
+                &target_node_id,
+                EdgeType::DependsOn,
+                Some(sym.clone()),
+                Some(dep_edge_meta),
+            )?;
         }
     }
 
@@ -2624,7 +2674,7 @@ pub fn process_spg_file_in_catalog(
         for param in &meta.params {
             add_own_param(&mut guard, &scope, &param.id)?;
         }
-        references::link_references(&mut guard, &meta, &scope)?;
+        references::link_references(&mut guard, &references, &scope)?;
         node_ids.extend(source_logic::write_source_logic(&mut guard, &meta, &scope)?);
     }
 
