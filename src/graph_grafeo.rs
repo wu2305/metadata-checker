@@ -291,6 +291,8 @@ fn run_gql_read_only(db: &GrafeoDB, query: &str, max_rows: usize) -> Result<GqlR
 /// 退出留下的 WAL 由引擎在内存里回放，路径写错时报错而不是新建一个空库。
 pub struct GrafeoQueryReader {
     db: GrafeoDB,
+    /// 只读句柄实际打开的文件。后续检查不能把新发布的图当成本次查询所读的图。
+    pub(crate) candidate: PathBuf,
 }
 
 impl GrafeoQueryReader {
@@ -308,7 +310,10 @@ impl GrafeoQueryReader {
             path: path.display().to_string(),
             reason: err.to_string(),
         })?;
-        let reader = Self { db };
+        let reader = Self {
+            db,
+            candidate: path,
+        };
         let markers = reader.ownership_markers()?;
         match binding {
             Some(binding) => check_ownership_markers(markers, binding)?,

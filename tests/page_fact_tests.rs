@@ -618,6 +618,23 @@ fn a_graph_older_than_its_files_is_recognised() {
     assert!(!is_current(), "少了一个页面");
 }
 
+/// 目的：旧只读句柄的查询结果，不能由刚刚发布的新一代图替它证明有效。
+#[test]
+fn a_query_is_checked_against_the_generation_it_read() {
+    let project = Project::with_page("query-generation", json!([]));
+    let reader =
+        GrafeoQueryReader::open_active(&project.db(), Some(&project.binding)).expect("open");
+    let current = || {
+        ProjectIndexer::is_query_current(&project.sources(), &project.db(), &reader)
+            .expect("compare")
+    };
+    assert!(current());
+    project.write(OTHER, &page(json!([])));
+    project.scan();
+    assert!(ProjectIndexer::is_graph_current(&project.sources(), &project.db()).expect("new"));
+    assert!(!current());
+}
+
 /// 目的：每次构建都整份写一个图库；旧的要删，只留当前和上一代。
 #[test]
 fn only_the_current_and_the_previous_graph_are_kept() {
