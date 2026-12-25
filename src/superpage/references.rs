@@ -286,14 +286,9 @@ pub fn source_expressions(meta: &SuperPageMetadata) -> Vec<SourceExpression> {
                 read(SourceRole::Param(name), raw, json_path);
             }
         }
-        let clauses = source.pointer("/filter/clauses").and_then(Value::as_array);
-        for (at, clause) in clauses.into_iter().flatten().enumerate() {
-            // `rightValue` 是常量，不是表达式
-            for key in ["exp", "leftExp"] {
-                if let Some(raw) = text(clause, key) {
-                    let json_path = format!("sources[{index}].filter.clauses[{at}].{key}");
-                    read(SourceRole::Filter, raw, json_path);
-                }
+        for clause in crate::ui_sources::source_clauses(source, index) {
+            for (path, raw) in clause.operands {
+                read(SourceRole::Filter, raw.to_string(), path);
             }
         }
     }

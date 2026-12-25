@@ -107,11 +107,26 @@ impl<'v> PageSettings<'v> {
             .filter(|(key, value)| !value.is_null() && !is_elsewhere(key))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        if kind == "webAPI"
-            && let Some(Value::String(url)) = settings.get_mut("url")
-            && let Some(query) = url.find('?')
-        {
-            url.truncate(query);
+        if kind == "webAPI" {
+            // 请求头、请求体和未知扩展字段也可能携带凭据，只保存可展示的行为设置。
+            settings.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "setResponseToVar"
+                        | "responseToVarName"
+                        | "showConfirmDialog"
+                        | "confirmMsg"
+                        | "successMsg"
+                        | "errorMsg"
+                        | "closeWhenSuccess"
+                )
+            });
+            if let Some(url) = action.get("url").and_then(Value::as_str) {
+                settings.insert(
+                    "url".to_string(),
+                    json!(crate::scripts::public_api_url(url)),
+                );
+            }
         }
         // 没写时平台用的默认值；不写出来，「改一行」看起来就像没有说明
         let default = match kind {
