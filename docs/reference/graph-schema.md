@@ -737,5 +737,6 @@ A webAPI action, a dataflow Script node or a script import points at a backend s
 - Use the CONTAINS / STARTS WITH operators or =~ (the regex must match the whole value); there is no CONTAINS() function.
 - Pattern predicates such as NOT (n)--() are not supported; write NOT EXISTS { MATCH (n)--() }.
 - A path of several steps needs an upper bound: -[:DataflowInput*1..5]->. Without one the query is rejected.
+- Write a path from the node you know: MATCH (m:Node)<-[:Reads*1..3]-(u:Node) WHERE m.id = '...'. The same path written towards that node gives the same rows; a simple query is turned around for you, one with OPTIONAL MATCH, WITH, collect() or a path variable is not and can take seconds.
 - meta is JSON text, not a map: return it to read it, filter it with CONTAINS; n.meta.exp is a syntax error.
 - Match project nodes as (n:Node). The graph also holds IndexState records; match those as (s:IndexState) with s.key and s.value (JSON text), see the index records in the schema.

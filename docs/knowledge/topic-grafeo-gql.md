@@ -35,6 +35,8 @@
 **可查的图模式**（状态：与写入路径一致，标签与属性常量见 `src/graph_grafeo.rs:41`–`src/graph_grafeo.rs:56`）
 
 - 项目节点：`(:Node {id, node_type, path, name, meta, origin_file})`。`node_type` 是 `NodeType` 变体名，共 7 个：`Page / Component / Model / Field / Action / Condition / Script`。
+- **路径从已知的一端查起**：引擎按书写顺序展开路径。`MATCH (u)-[…]->(m) WHERE m.id = '…'` 这类已知节点在末端的简单查询，由 `src/gql_known_end.rs` 倒过来写再执行；哪些写法会改、为什么对任何图答案都不变，见该文件开头。不能确认等价的写法（`collect`、`WITH`、`OPTIONAL MATCH`、路径变量等）照原样执行，需要快就自己从已知节点写起。
+- **图库不留 `id` 属性索引**：引擎每次打开后都要用全部节点重建索引内容，命令行一次只查一条，直接扫 `id` 列更快。
 - 索引侧状态：标签 `IndexState`（file state / scanner 诊断 / checkpoint）与项目节点同库。查项目图请始终写 `(n:Node)`，否则会扫到这些内部记录。
 - 边：`(a:Node)-[r:Reads]->(b:Node)`，边类型名即 `EdgeType` 变体名，共 **24** 种。
 
