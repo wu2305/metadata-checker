@@ -393,6 +393,8 @@ pub enum LinkVia {
     Action {
         component: String,
         action: String,
+        /// 文件里写的原始引用，例如 `$ANA:/明细.rpt`。
+        reference: String,
         params: Vec<PassedParam>,
     },
     /// 组件内嵌（iframe）。

@@ -557,3 +557,225 @@ fn a_switched_off_dashboard_action_has_no_effects() {
         assert_eq!(first["enabled"], json!("true"));
     }
 }
+
+/// 契约里标题以 `title` 开头的示例查询的结果；`(from, to)` 把示例里的条件换成本用例要查的。
+fn example_rows(workspace: &Workspace, title: &str, (from, to): (&str, &str)) -> Vec<Vec<Value>> {
+    let gql = metadata_checker::graph_schema::schema()
+        .examples
+        .iter()
+        .find(|example| example.title.starts_with(title))
+        .expect("documented example")
+        .gql;
+    assert!(gql.contains(from), "{gql}");
+    active_grafeo::open(&workspace.db)
+        .query_gql_read_only(&gql.replace(from, to), 100)
+        .expect("query")
+        .rows
+}
+
+/// 取出若干列的文字并排序，便于逐行比较。
+fn columns<const N: usize>(rows: &[Vec<Value>], wanted: [usize; N]) -> Vec<[String; N]> {
+    let mut picked: Vec<_> = rows
+        .iter()
+        .map(|row| wanted.map(|column| row[column].as_str().expect("text").to_string()))
+        .collect();
+    picked.sort();
+    picked
+}
+
+fn strings<const N: usize>(values: [&str; N]) -> [String; N] {
+    values.map(str::to_string)
+}
+
+/// 目的：内嵌与跳转各自成边；同一目标被多个组件引用时逐个留证据；传参表达式、原始引用、
+/// 组件及其上级的显示条件都查得到；没有动作的按钮不产生关系。查询用契约里的示例。
+#[test]
+fn embedded_and_opened_reports_keep_their_own_evidence() {
+    let workspace = Workspace::new("embed-and-open", BACKENDS[0]);
+    workspace.edit("ana/sales.dash", |document| {
+        document["canvas"]["components"]
+            .as_array_mut()
+            .expect("components")
+            .push(json!({
+                "id": "panel9", "type": "panel",
+                "visible": "condition", "visibleCondition": "combobox1.value='S1'",
+                "components": [
+                    {"id": "iframe2", "type": "iframe", "visible": "false",
+                     "url": "/ui_project/ana/detail.rpt?ny=${combobox1.value}&old=202601"},
+                    {"id": "iframe3", "type": "iframe", "url": "/ui_project/ana/gone.rpt?ny=1"},
+                    {"id": "button9", "type": "button", "value": "更多"},
+                ],
+            }));
+    });
+    let graph = workspace.scan();
+    let of_dashboard = ("d.path = 'ana/sales.dash'", "d.path = 'ana/sales.dash'");
+    let of_report = ("d.path = 'ana/sales.dash'", "t.path = 'ana/detail.rpt'");
+
+    let embeds = [
+        [
+            "ana/sales.dash",
+            "comp:ana/sales.dash|iframe1",
+            "ana/detail.rpt",
+        ],
+        [
+            "ana/sales.dash",
+            "comp:ana/sales.dash|iframe2",
+            "ana/detail.rpt",
+        ],
+    ]
+    .map(strings);
+    for filter in [of_dashboard, of_report] {
+        let rows = example_rows(
+            &workspace,
+            "Which reports or pages does a dashboard",
+            filter,
+        );
+        assert_eq!(columns(&rows, [0, 1, 3]), embeds);
+    }
+
+    let opens = strings([
+        "ana/sales.dash",
+        "comp:ana/sales.dash|kpi1",
+        "action:ana/sales.dash|kpi1|action1",
+        "ana/detail.rpt",
+    ]);
+    let rows = example_rows(&workspace, "Which pages open from a dashboard", of_report);
+    assert_eq!(columns(&rows, [0, 1, 3, 5]), [opens]);
+    let navigation: Value = serde_json::from_str(rows[0][6].as_str().expect("meta")).expect("json");
+    assert_eq!(navigation["reference"], json!("$ANA:/detail.rpt"));
+
+    let component = |id| ("comp:ana/sales.dash|iframe1", id);
+    let iframe2 = "comp:ana/sales.dash|iframe2";
+    let passed = example_rows(&workspace, "Which parameters does", component(iframe2));
+    assert_eq!(
+        columns(&passed, [0, 1, 2]),
+        [
+            ["ana/detail.rpt", "ny", "${combobox1.value}"],
+            ["ana/detail.rpt", "old", "202601"],
+        ]
+        .map(strings)
+    );
+    let around = example_rows(&workspace, "Is a component, or", component(iframe2));
+    assert_eq!(
+        columns(&around, [0]),
+        [
+            ["comp:ana/sales.dash|iframe2"],
+            ["comp:ana/sales.dash|panel9"]
+        ]
+        .map(strings)
+    );
+    let panel = &graph.meta("comp:ana/sales.dash|panel9")["properties"];
+    assert_eq!(panel["visibleCondition"], json!("combobox1.value='S1'"));
+    assert_eq!(graph.meta(iframe2)["properties"]["visible"], json!("false"));
+
+    // 目标文件不存在：没有边，留诊断；没有动作的按钮：没有动作节点
+    let missing = "comp:ana/sales.dash|iframe3";
+    assert!(graph.targets(missing, EdgeType::EmbedsPage).is_empty());
+    assert!(graph.targets(missing, EdgeType::PassesParam).is_empty());
+    let button = "comp:ana/sales.dash|button9";
+    assert!(graph.targets(button, EdgeType::Triggers).is_empty());
+    let diagnostics = active_grafeo::open(&workspace.db)
+        .query_gql_read_only(
+            "MATCH (s:IndexState) WHERE s.key = 'scanner_entry:ana/sales.dash' RETURN s.value",
+            10,
+        )
+        .expect("query")
+        .rows;
+    assert!(
+        diagnostics[0][0]
+            .as_str()
+            .expect("text")
+            .contains("ana/gone.rpt")
+    );
+
+    // 删掉一个内嵌组件后重扫：只少它那一条
+    workspace.edit("ana/sales.dash", |document| {
+        component_mut(document, "panel9").expect("panel9")["components"]
+            .as_array_mut()
+            .expect("components")
+            .remove(0);
+    });
+    workspace.scan();
+    let rows = example_rows(
+        &workspace,
+        "Which reports or pages does a dashboard",
+        of_report,
+    );
+    assert_eq!(columns(&rows, [0, 1, 3]), embeds[..1]);
+}
+
+/// 目的：从门户菜单一路查到被打开的页面。隐藏的菜单和组件仍在图里并带着证据，是否算数由使用方决定；
+/// 跳转被删、停用、失效后路径消失，只写在 `referenceResources` 里的不算。
+#[test]
+fn portal_to_opened_page_example_keeps_visibility_as_evidence() {
+    // 每行：门户、触发组件、目标页面
+    let title = "Which pages open with one click";
+    let rows = |workspace: &Workspace| {
+        workspace.scan();
+        example_rows(workspace, title, ("MATCH", "MATCH"))
+    };
+    let kpi = |portal| strings([portal, "comp:ana/sales.dash|kpi1", "ana/detail.rpt"]);
+    let list = |portal| {
+        strings([
+            portal,
+            "comp:ana/sales.dash|list1",
+            "app/portal.app/note.spg",
+        ])
+    };
+    let [tpg, mpg] = ["app/portal.app/index.tpg", "app/portal.app/index_PC.mpg"];
+    let workspace = Workspace::new("drill-down", BACKENDS[0]);
+    let all = vec![kpi(tpg), list(tpg), kpi(mpg), list(mpg)];
+    assert_eq!(columns(&rows(&workspace), [0, 3, 6]), all);
+
+    let dashboard = workspace.project().join("ana/sales.dash");
+    let original = std::fs::read(&dashboard).expect("read");
+    type Change = fn(&mut Value);
+    let changes: [(&str, Change); 3] = [
+        ("removed action", |kpi| {
+            kpi["actions"].as_array_mut().expect("actions").remove(0);
+        }),
+        ("switched-off action", |kpi| {
+            kpi["actions"][0]["enabled"] = json!(false);
+        }),
+        ("broken index", |kpi| {
+            kpi["actions"][0]["path"] = json!(99);
+        }),
+    ];
+    for (case, change) in changes {
+        workspace.edit("ana/sales.dash", |document| {
+            change(component_mut(document, "kpi1").expect("kpi1"));
+        });
+        let left = columns(&rows(&workspace), [0, 3, 6]);
+        assert_eq!(left, vec![list(tpg), list(mpg)], "{case}");
+        std::fs::write(&dashboard, &original).expect("restore");
+    }
+
+    // 组件和上级菜单被隐藏：路径都在，证据在各自的 meta 上
+    workspace.edit("ana/sales.dash", |document| {
+        component_mut(document, "kpi1").expect("kpi1")["visible"] = json!("false");
+    });
+    workspace.edit("app/portal.app/index.tpg", |document| {
+        document["resourceRoot"]["children"][0]["visible"] = json!(false);
+    });
+    let hidden = rows(&workspace);
+    assert_eq!(columns(&hidden, [0, 3, 6]), all);
+    for row in &hidden {
+        let has = |column: usize, part: &str| row[column].as_str().expect("text").contains(part);
+        assert_eq!(has(1, r#""visibility":"hidden""#), row[0] == json!(tpg));
+        assert_eq!(has(4, r#""visible":"false""#), has(3, "kpi1"));
+    }
+}
+
+/// 按 id 找到页面文件里的一个组件。
+fn component_mut<'a>(node: &'a mut Value, id: &str) -> Option<&'a mut Value> {
+    if node.get("type").is_some() && node.get("id") == Some(&json!(id)) {
+        return Some(node);
+    }
+    match node {
+        Value::Array(items) => items.iter_mut().find_map(|item| component_mut(item, id)),
+        Value::Object(object) => object
+            .values_mut()
+            .find_map(|value| component_mut(value, id)),
+        _ => None,
+    }
+}

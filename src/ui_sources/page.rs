@@ -812,9 +812,10 @@ impl Parser<'_, '_> {
                 ))
             })
             .collect();
-        let resolved = reference.and_then(|reference| self.link_target(&reference));
+        let resolved = reference
+            .and_then(|reference| self.link_target(&reference).map(|found| (reference, found)));
         match resolved {
-            Ok((kind, target)) => {
+            Ok((reference, (kind, target))) => {
                 let params = self.passed_params(kind, &target, values, json_path);
                 self.document.links.push(UiLink {
                     json_path: json_path.to_string(),
@@ -823,6 +824,7 @@ impl Parser<'_, '_> {
                     via: LinkVia::Action {
                         component: component.to_string(),
                         action: action.to_string(),
+                        reference,
                         params,
                     },
                 });

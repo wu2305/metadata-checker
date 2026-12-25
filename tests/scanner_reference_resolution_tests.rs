@@ -492,7 +492,7 @@ fn old_format_fingerprint_forces_a_rescan_after_a_semantics_change() -> anyhow::
     let current = states.get("a.spg").expect("a.spg 的文件状态").clone();
     assert_eq!(
         &current.file_hash[..4],
-        "s16-",
+        "s17-",
         "指纹应带扫描语义版本: {}",
         current.file_hash
     );
@@ -503,7 +503,7 @@ fn old_format_fingerprint_forces_a_rescan_after_a_semantics_change() -> anyhow::
 
     let mut legacy = states.clone();
     legacy.get_mut("a.spg").expect("a.spg").file_hash =
-        current.file_hash["s16-".len()..].to_string();
+        current.file_hash["s17-".len()..].to_string();
     let plan = ProjectIndexer::diff_file_states(&files, &legacy, &project_dir, &provider)?;
     assert_eq!(plan.dirty.len(), 1, "旧格式指纹 = 脏，需要按新规则重扫");
 

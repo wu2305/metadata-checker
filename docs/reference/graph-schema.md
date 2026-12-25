@@ -401,6 +401,7 @@ A link action opens another page.
   - `trigger` (string): Event that fires the action.
   - `reason` (string): Why the edge exists.
   - `target_model` (string): Target page name.
+  - `reference` (string): Dashboards and reports only: the target as the file writes it, for example $ANA:/sales/detail.rpt. field_path is what it resolves to.
 - produced by:
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A link action with targetType app whose path is an index into referenceResources that resolves to a .spg page path: the target Page node is upserted, then Action -> Page.
   - `scanner/ui.rs::process_ui_document`: A link action on a dashboard or report whose path resolves to a scanned page, dashboard, report or portal.
@@ -707,6 +708,7 @@ A webAPI action, a dataflow Script node or a script import points at a backend s
 - **switched-off-settings-are-left-out**: On .spg pages and dashboards the platform ignores a condition whose switch is not on: visibleCondition needs visible = condition, disableCondition needs disable = condition, conditionExp needs enabled = condition, validExp needs validEnabled. The editor keeps the unused text in the file; the graph leaves it out, so every condition you find is in force.
 - **model-filters-are-conditions**: Filters configured on a model are Condition nodes owned by that model (DependsOn edge with meta.operation = Conditions, json_path starting with sources[...].filter). Read their raw_expr for the filter fields and values. A row must match all filters of a source, unless their meta has combined_with OR: then one match is enough.
 - **portals-list-pages-and-decide-the-device**: An incoming OpensPage edge with meta.visibility other than hidden means a portal menu lists the page; meta.device on that edge says desktop or mobile, and a page listed by both kinds of portal is on both. File names and suffixes such as _H5 say nothing about the device. A page without such an edge is not unpublished or unused: business systems built from .spg pages leave many pages out of the portal on purpose and open them from another page (ActionNavigates, EmbedsPage) or by a direct link. Treating 'listed by a portal' as 'published' is a convention of some projects, for example a search over dashboards; do not assume it.
+- **embedded-and-opened-pages**: EmbedsPage and ActionNavigates are different facts. An embedded page is part of the page that shows it; an opened page is one the user goes to by an action. Never report one as the other, and never derive either from a similar file name or from an entry in referenceResources: a removed or switched-off action and a target that does not resolve have no edge. A page that a portal does not list can still open from a listed one (portal -OpensPage-> page -Contains-> component -Triggers-> action -ActionNavigates-> target); report that separately from being listed. The graph keeps these edges when the menu or the component is hidden, and keeps the evidence beside them: visibility and visible_conditions on OpensPage, properties.visible ("true", "false" or "condition") and visibleCondition on the component and on every component that contains it. Whether a hidden one counts is for the reader to decide. In an embedded address ${...} marks an expression and anything else is literal text; a value passed by an action is an expression.
 - **expressions-are-not-metrics**: A dashboard or report expression is a fact about that page: what it computes, from which fields, under which filters. The graph does not say which expressions are business metrics or whether two expressions mean the same metric. For the full calculation, combine the expression's own Condition node, the ComponentFilter and HavingFilter conditions next to it, the SourceFilterExp conditions of its source, and the filter controls that reach it.
 - **scripts-are-listed-not-read**: Script nodes and their ExecutesScript / LinksScript edges say that a script exists and who points at it. Nothing in the scan says what a script reads, writes or changes: a script without further edges is not known to be harmless, and a page whose script action is bound may still have its components changed at run time.
 
@@ -742,6 +744,16 @@ A webAPI action, a dataflow Script node or a script import points at a backend s
   `MATCH (c:Node)-[:DependsOn]->(f:Node) WHERE c.node_type = 'Condition' AND f.id = 'field:data/tables/sales/orders.tbl|amount' RETURN c.id, c.meta`
 - Which pages do portals list, and on which device:
   `MATCH (p:Node)-[r:OpensPage]->(t:Node) RETURN p.id, t.id, r.meta`
+- Which reports or pages does a dashboard embed, through which component (for the reverse, filter on t.path instead):
+  `MATCH (d:Node)-[:Contains]->{1,30}(c:Node)-[:EmbedsPage]->(t:Node) WHERE d.node_type IN ['Ui', 'Page'] AND d.path = 'ana/sales.dash' RETURN DISTINCT d.path, c.id, c.meta, t.path`
+- Which pages open from a dashboard by an action (for the reverse, filter on t.path instead):
+  `MATCH (d:Node)-[:Contains]->{1,30}(c:Node)-[:Triggers]->(a:Node)-[n:ActionNavigates]->(t:Node) WHERE d.node_type IN ['Ui', 'Page'] AND d.path = 'ana/sales.dash' RETURN DISTINCT d.path, c.id, c.meta, a.id, a.meta, t.path, n.meta`
+- Which parameters does an action or an embedding component pass, and with which values:
+  `MATCH (s:Node)-[r:PassesParam]->(f:Node) WHERE s.id = 'comp:ana/sales.dash|iframe1' RETURN f.path, f.name, r.field_path`
+- Is a component, or anything around it, hidden or shown on a condition:
+  `MATCH (h:Node)-[:Contains]->{0,30}(c:Node) WHERE c.id = 'comp:ana/sales.dash|iframe1' AND h.meta CONTAINS '"visible":' RETURN DISTINCT h.id, h.meta`
+- Which pages open with one click from a page that a portal lists, with the visibility of the menu (o.meta) and the component (c.meta):
+  `MATCH (p:Node)-[o:OpensPage]->(d:Node)-[:Contains]->{1,30}(c:Node)-[:Triggers]->(a:Node)-[:ActionNavigates]->(t:Node) RETURN DISTINCT p.path, o.meta, d.path, c.id, c.meta, a.id, t.path`
 - Which filters are configured on models:
   `MATCH (c:Node) WHERE c.node_type = 'Condition' AND c.id CONTAINS '#filter#' RETURN c.id, c.meta`
 
