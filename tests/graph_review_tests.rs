@@ -349,6 +349,40 @@ fn union_rows_use_visible_case_insensitive_unambiguous_mappings() {
     }
 }
 
+/// 映射本身可见时，隐藏的输出列仍然不参与取数。空输入只影响自己的位置。
+#[test]
+fn union_mapping_preserves_empty_slots_and_obeys_the_output_switch() {
+    let p = Project::new("union-slots");
+    p.write("a.tbl", table("id"));
+    p.write("b.tbl", table("code"));
+    for (inputs, values, hidden) in [
+        (json!(["a", null, "b"]), json!(["id", null, "code"]), false),
+        (json!(["a", "b"]), json!(["id", "code"]), true),
+        (json!(["a", "b"]), json!(["id", "missing"]), false),
+    ] {
+        let gap = inputs[1].is_null();
+        p.write("out.tbl", json!({"dimensions":[{"name":"key","dbfield":"K"}],"dataFlow":{"nodes":{
+            "a":feed("a.tbl","A","id"),"b":feed("b.tbl","B","code"),
+            "u":{"type":"Union","alias":"U","inputNodes":inputs,
+                 "unionMapArray":[{"visible":true,"values":values}],
+                 "fields":[{"name":"key","dbfield":"K","inputNode":"A","inputField":"id","hidden":hidden}]}
+        }}}));
+        let report = p.build(DB);
+        let expected = if hidden {
+            json!([])
+        } else if gap {
+            json!([
+                ["field:out.tbl|K", "field:a.tbl|ID"],
+                ["field:out.tbl|K", "field:b.tbl|ID"]
+            ])
+        } else {
+            json!([["field:out.tbl|K", "field:a.tbl|ID"]])
+        };
+        assert_eq!(p.rows(DB, ORIGINS), expected, "{report}");
+        assert_eq!(report.contains(UNRESOLVED), hidden || gap, "{report}");
+    }
+}
+
 /// 旧格式没有映射表，每个输入独立按名称取列；缺少此列的输入补空值。
 #[test]
 fn legacy_union_reads_every_matching_branch() {

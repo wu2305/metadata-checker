@@ -363,9 +363,9 @@ fn nodes(definition: &Value) -> Vec<Node<'_>> {
         let Some(value) = all.get(key) else {
             continue;
         };
-        let inputs: Vec<Option<usize>> = input_keys(key)
-            .iter()
-            .map(|input| position.get(input).copied())
+        // 遍历依赖时能略过非字符串，记录输入位置时必须保留空位，否则并集会串列。
+        let inputs: Vec<Option<usize>> = items(value, "inputNodes")
+            .map(|input| position.get(input.as_str()?).copied())
             .collect();
         // 输入排在前面，已经读过；没有列清单的输入说不准有没有这一列，当作有
         let feeds = inputs
@@ -1198,41 +1198,12 @@ impl Resolver<'_, '_> {
             None => (alias, input),
         };
         if node.kind == "Union" {
-            let row = union_row(node, self.nodes, alias, input)?;
-            let mut matched = false;
-            for (index, branch) in node.inputs.iter().enumerate() {
-                let source = match row.map(|values| &values[index]) {
-                    None => input, // 旧格式：每个输入分别按列名取值
-                    Some(Value::Null) => continue,
-                    Some(Value::String(name)) if name.is_empty() => continue,
-                    Some(Value::String(name)) => name.as_str(),
-                    Some(_) => {
-                        return Err(format!(
-                            "invalid mapping of union {} for {input}",
-                            node.alias
-                        ));
-                    }
-                };
-                let Some(branch) = branch else {
-                    // 缺失的步骤已在 step 中单独报告，其余输入仍可取值。
-                    continue;
-                };
-                let upstream = &self.nodes[*branch];
-                if !upstream.unlisted() && upstream.field(source).is_none() {
-                    // sortFields 给缺列的分支补 NULL，不丢掉其它分支的真实来源。
-                    continue;
-                }
-                self.trace_into(*branch, source, visited, origins)?;
-                matched = true;
+            // compileQuery 不输出隐藏的映射列，计算列已由前面的 computed 分支处理。
+            if flag(field, "hidden", false) {
+                return Err(format!("hidden output of union {}: {column}", node.alias));
             }
-            return if matched {
-                Ok(())
-            } else {
-                Err(format!(
-                    "no input of union {} has column {input}",
-                    node.alias
-                ))
-            };
+            let row = union_row(node, self.nodes, alias, input)?;
+            return self.trace_union(node, input, row, visited, origins);
         }
         // convertInputField 先按「步骤.列」找，步骤名对不上时退回按列名找。
         let named = match alias {
@@ -1261,6 +1232,51 @@ impl Resolver<'_, '_> {
                 "no input of step {} has column {input}",
                 node.alias
             )),
+        }
+    }
+
+    /// 并集的每个分支按原下标取值；旧格式没有映射表，按同名列取值。
+    fn trace_union(
+        &self,
+        node: &Node<'_>,
+        input: &str,
+        row: Option<&[Value]>,
+        visited: &mut HashSet<(usize, String)>,
+        origins: &mut Vec<Origin>,
+    ) -> Result<(), String> {
+        let mut matched = false;
+        for (index, branch) in node.inputs.iter().enumerate() {
+            let source = match row.map(|values| &values[index]) {
+                None => input, // 旧格式：每个输入分别按列名取值
+                Some(Value::Null) => continue,
+                Some(Value::String(name)) if name.is_empty() => continue,
+                Some(Value::String(name)) => name.as_str(),
+                Some(_) => {
+                    return Err(format!(
+                        "invalid mapping of union {} for {input}",
+                        node.alias
+                    ));
+                }
+            };
+            let Some(branch) = branch else {
+                // 缺失的步骤已在 step 中单独报告，其余输入仍可取值。
+                continue;
+            };
+            let upstream = &self.nodes[*branch];
+            if !upstream.unlisted() && upstream.field(source).is_none() {
+                // sortFields 给缺列的分支补 NULL，不丢掉其它分支的真实来源。
+                continue;
+            }
+            self.trace_into(*branch, source, visited, origins)?;
+            matched = true;
+        }
+        if matched {
+            Ok(())
+        } else {
+            Err(format!(
+                "no input of union {} has column {input}",
+                node.alias
+            ))
         }
     }
 
