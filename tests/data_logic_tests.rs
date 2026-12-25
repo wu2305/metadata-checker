@@ -658,7 +658,10 @@ fn page_dataflows_and_source_values_are_connected() {
     )));
     assert_eq!(
         graph.unresolved,
-        [format!("{PAGE} has no parameter 没有的参数")]
+        [
+            format!("{PAGE} has no parameter 没有的参数"),
+            format!("model2 has no column 没有的列 (columns are defined in {ORDERS})"),
+        ]
     );
 }
 
@@ -716,4 +719,33 @@ fn changing_a_source_table_updates_the_dataflows_that_use_it() {
         pairs(&[("门店表.店名", &format!("field:{SHOPS}|SHOP_NAME"))])
     );
     assert_eq!(graph.content(), project.scan_into("full.grafeo").content());
+}
+
+/// 目的：删掉、再放回任何一个文件，更新出来的图都和从零构建的完全一样。
+///
+/// 期望值不是写下来的结果，而是「更新与重建必须相同」这条规则，因此不会随扫描器的理解一起出错。
+#[test]
+fn updating_equals_rebuilding_whichever_file_goes_or_returns() {
+    let project = Project::new("update");
+    let files = [
+        (ORDERS, orders()),
+        (SHOPS, shops()),
+        (REPORT, report()),
+        (PAGE, page()),
+    ];
+    for (path, content) in &files {
+        project.write(path, content.clone());
+    }
+    let complete = project.scan().content();
+    for (index, (path, content)) in files.iter().enumerate() {
+        std::fs::remove_file(project.root.join("project").join(path)).expect("remove file");
+        let updated = project.scan();
+        let rebuilt = project.scan_into(&format!("full-{index}.grafeo"));
+        assert_eq!(updated.content(), rebuilt.content(), "删除 {path} 之后");
+        assert_eq!(updated.unresolved, rebuilt.unresolved, "删除 {path} 之后");
+        assert_ne!(updated.content(), complete, "删除 {path} 应当改变图");
+
+        project.write(path, content.clone());
+        assert_eq!(project.scan().content(), complete, "放回 {path} 之后");
+    }
 }

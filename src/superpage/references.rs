@@ -85,6 +85,12 @@ pub enum ReferenceTarget {
         source: String,
         field: Option<String>,
     },
+    /// 选项列表的一列，见 [`Items`]：`source.field` 的维表里的 `column`。
+    OptionColumn {
+        source: String,
+        field: String,
+        column: String,
+    },
     Component {
         id: String,
         property: Option<String>,
@@ -94,6 +100,24 @@ pub enum ReferenceTarget {
     UserProperty(String),
     /// `$now` 一类，含开头的 `$`。
     SystemVar(String),
+}
+
+impl ReferenceTarget {
+    /// 条件节点 `referenced_symbols` 里的写法。
+    pub fn symbol(&self) -> String {
+        let join = |kind: &str, id: &str, rest: &Option<String>| match rest {
+            Some(rest) => format!("{kind}:{id}.{rest}"),
+            None => format!("{kind}:{id}"),
+        };
+        match self {
+            Self::Model { source, field } => join("model", source, field),
+            Self::OptionColumn { column, .. } => format!("option:{column}"),
+            Self::Component { id, property } => join("component", id, property),
+            Self::Param(id) => format!("param:{id}"),
+            Self::UserProperty(property) => format!("user:{property}"),
+            Self::SystemVar(name) => format!("system:{name}"),
+        }
+    }
 }
 
 /// 所属对象对目标做什么。
@@ -118,6 +142,8 @@ pub struct PageReference {
     pub text: String,
     /// 名称没有写数据源，由外层的数据集补全。
     pub from_context: bool,
+    /// 组件引用自己的值（例如上传组件的 `value`）：条件要记，组件之间的依赖不算。
+    pub to_itself: bool,
 }
 
 /// 写成引用、但对不上本页任何声明的名称。
@@ -133,6 +159,19 @@ pub struct UnresolvedName {
 pub struct PageReferences {
     pub found: Vec<PageReference>,
     pub unresolved: Vec<UnresolvedName>,
+    /// 读过的全部文字的位置。
+    read: HashSet<String>,
+}
+
+impl PageReferences {
+    /// 写在 `json_path` 的表达式引用了什么；这个位置没有读过时为空，以区别于「没有引用」。
+    pub fn at(&self, json_path: &str) -> Option<impl Iterator<Item = &PageReference>> {
+        self.read.contains(json_path).then(|| {
+            self.found
+                .iter()
+                .filter(move |reference| reference.json_path == json_path)
+        })
+    }
 }
 
 /// 收集一个页面里组件与动作写到的全部引用。
@@ -173,9 +212,11 @@ pub enum SourceRole {
     },
     /// 传给表或数据流的参数。
     Param(String),
+    /// 数据源的过滤条件；它的节点由 [`crate::conditions`] 建立。
+    Filter,
 }
 
-/// 数据源的自定义字段与传出的参数。
+/// 数据源的自定义字段、传出的参数与过滤条件。
 pub fn source_expressions(meta: &SuperPageMetadata) -> Vec<SourceExpression> {
     let mut found = Vec::new();
     let sources = meta.raw.get("sources").and_then(Value::as_array);
@@ -193,7 +234,7 @@ pub fn source_expressions(meta: &SuperPageMetadata) -> Vec<SourceExpression> {
         };
         let mut read = |role: SourceRole, raw: String, json_path: String| {
             let expressions = match (&role, raw.strip_prefix('=')) {
-                (SourceRole::CustomField { .. }, _) => vec![raw.as_str()],
+                (SourceRole::CustomField { .. } | SourceRole::Filter, _) => vec![raw.as_str()],
                 (SourceRole::Param(_), Some(expression)) => vec![expression],
                 // 其余写法是普通文字，只有 `${...}` 是表达式
                 (SourceRole::Param(_), None) => expression::macros(&raw).into_iter().collect(),
@@ -245,11 +286,21 @@ pub fn source_expressions(meta: &SuperPageMetadata) -> Vec<SourceExpression> {
                 read(SourceRole::Param(name), raw, json_path);
             }
         }
+        let clauses = source.pointer("/filter/clauses").and_then(Value::as_array);
+        for (at, clause) in clauses.into_iter().flatten().enumerate() {
+            // `rightValue` 是常量，不是表达式
+            for key in ["exp", "leftExp"] {
+                if let Some(raw) = text(clause, key) {
+                    let json_path = format!("sources[{index}].filter.clauses[{at}].{key}");
+                    read(SourceRole::Filter, raw, json_path);
+                }
+            }
+        }
     }
     found
 }
 
-/// 数据源表达式里的一个名称。自定义字段里的裸名称是数据源自己的列。
+/// 数据源表达式里的一个名称。自定义字段和过滤条件里的裸名称是数据源自己的列。
 fn source_reference(
     meta: &SuperPageMetadata,
     source: &str,
@@ -278,7 +329,18 @@ fn source_reference(
             None => ReferenceTarget::SystemVar(first.clone()),
         });
     }
-    matches!(role, SourceRole::CustomField { .. }).then(|| model_field(source, &chain.join(".")))
+    (!matches!(role, SourceRole::Param(_))).then(|| model_field(source, &chain.join(".")))
+}
+
+/// `itemFilter` 过滤的选项来自哪里；其中的裸名称是选项列表的列。
+#[derive(Clone, Copy)]
+enum Items<'v> {
+    /// 整个数据源。
+    Source(&'v str),
+    /// 数据源某个字段的维表。
+    Field { source: &'v str, field: &'v str },
+    /// 组件没有写选项来自哪个字段。
+    Unknown,
 }
 
 /// 遍历到某一处时的上下文。
@@ -289,6 +351,8 @@ struct Scope<'v> {
     data_set: Option<&'v str>,
     /// 所在的动作；组件属性里为空。
     action: Option<&'v Map<String, Value>>,
+    /// 正在读 `itemFilter` 时，选项的来源。
+    items: Option<Items<'v>>,
 }
 
 impl<'v> Scope<'v> {
@@ -365,7 +429,15 @@ impl<'v> Collector<'v> {
                     || (key == "data" && scope.action_type() == "link"));
             let child_path = format!("{path}.{name}");
             match child {
+                Value::String(filter) if name == "itemFilter" && !filter.is_empty() => {
+                    let mut scope = scope.clone();
+                    scope.items = Some(self.items_of(object));
+                    self.result.read.insert(child_path.clone());
+                    let place = (name.as_str(), filter.as_str(), child_path.as_str());
+                    self.expression(filter, Reading::Expression, place, &scope);
+                }
                 Value::String(expression) if is_expression => {
+                    self.result.read.insert(child_path.clone());
                     self.expression(
                         expression,
                         Reading::Expression,
@@ -376,6 +448,21 @@ impl<'v> Collector<'v> {
                 _ => self.value(child, name, &child_path, &scope),
             }
         }
+    }
+
+    /// 选项来自 `dimension`；过滤栏里的组件写在 `field`，表单组件可以只写 `submitField`。
+    fn items_of(&self, component: &'v Map<String, Value>) -> Items<'v> {
+        let mut bindings = ["dimension", "field", "submitField"]
+            .iter()
+            .filter_map(|key| component.get(*key)?.as_str());
+        let from = bindings.find_map(|binding| match binding.split_once('.') {
+            _ if self.sources.contains(binding) => Some(Items::Source(binding)),
+            Some((source, field)) if self.sources.contains(source) => {
+                Some(Items::Field { source, field })
+            }
+            _ => None,
+        });
+        from.unwrap_or(Items::Unknown)
     }
 
     /// 数据集属性可以是单个 id，也可以是 id 数组。
@@ -415,6 +502,7 @@ impl<'v> Collector<'v> {
     }
 
     fn text(&mut self, text: &str, key: &str, path: &str, scope: &Scope<'v>) {
+        self.result.read.insert(path.to_string());
         let place = (key, text, path);
         // `operator` 的值是 `=`、`=~` 这样的比较符。
         if let Some(expression) = text.strip_prefix('=')
@@ -455,9 +543,11 @@ impl<'v> Collector<'v> {
             };
             return self.push(target, source_use(key, scope.action_type()), place, scope);
         }
-        if let Some(usage) = component_use(key)
-            && self.components.contains(text)
-        {
+        if let Some(usage) = component_use(key, scope.action.is_some()) {
+            if !self.components.contains(text) {
+                let detail = format!("component '{text}' does not exist on this page");
+                return self.unresolved(path, detail, scope);
+            }
             let target = ReferenceTarget::Component {
                 id: text.to_string(),
                 property: None,
@@ -522,6 +612,24 @@ impl<'v> Collector<'v> {
                 }
             } else if reading == Reading::Loose {
                 continue;
+            } else if let Some(items) = scope.items {
+                let column = name.chain.join(".");
+                match items {
+                    Items::Source(source) => model_field(source, &column),
+                    Items::Field { source, field } => ReferenceTarget::OptionColumn {
+                        source: source.to_string(),
+                        field: field.to_string(),
+                        column,
+                    },
+                    Items::Unknown => {
+                        let detail = format!(
+                            "'{column}' is a column of the option list, but the component does \
+                             not say which field the options come from"
+                        );
+                        self.unresolved(place.2, detail, scope);
+                        continue;
+                    }
+                }
             } else if let Some(source) = scope.data_set {
                 from_context = true;
                 model_field(source, &name.chain.join("."))
@@ -570,13 +678,10 @@ impl<'v> Collector<'v> {
         scope: &Scope<'v>,
     ) {
         let Some(owner) = &scope.owner else { return };
-        // 组件引用自己的值（例如上传组件的 `value`）不是依赖。
-        if let (ReferenceOwner::Component(own), ReferenceTarget::Component { id, .. }) =
-            (owner, &target)
-            && own == id
-        {
-            return;
-        }
+        let to_itself = matches!(
+            (owner, &target),
+            (ReferenceOwner::Component(own), ReferenceTarget::Component { id, .. }) if own == id
+        );
         self.result.found.push(PageReference {
             owner: owner.clone(),
             target,
@@ -585,6 +690,7 @@ impl<'v> Collector<'v> {
             json_path: json_path.to_string(),
             text: text.to_string(),
             from_context,
+            to_itself,
         });
     }
 }
@@ -620,9 +726,10 @@ fn source_use(key: &str, action_type: &str) -> ReferenceUse {
 }
 
 /// 整个值是组件 id 的属性，以及它对那个组件做什么。
-fn component_use(key: &str) -> Option<ReferenceUse> {
+fn component_use(key: &str, in_action: bool) -> Option<ReferenceUse> {
     match key {
         "compId" | "scrollComponent" => Some(ReferenceUse::Control),
+        "dialog" | "panelbook" | "targetComponent" if in_action => Some(ReferenceUse::Control),
         "submitComponent"
         | "dataComponent"
         | "listComponent"

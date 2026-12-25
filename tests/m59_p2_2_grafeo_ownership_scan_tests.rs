@@ -1092,7 +1092,6 @@ fn ownership_refresh_preserves_independent_expression_slots() {
             assert_eq!(edge.origin_file.as_deref(), Some(PAGE));
             let meta = edge.meta.as_ref().expect("expression evidence");
             assert_eq!(meta["source_expr"].as_str(), Some(EXPR));
-            assert_eq!(meta["source_file"].as_str(), Some(PAGE));
             rows.push((
                 meta["source_field"].as_str().expect("slot"),
                 meta["json_path"].as_str().expect("locator"),

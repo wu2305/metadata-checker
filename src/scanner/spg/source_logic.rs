@@ -20,7 +20,7 @@ pub(super) fn write_source_logic(
 ) -> Result<Vec<String>> {
     let mut written = Vec::new();
     for expression in source_expressions(meta) {
-        written.push(write_expression(graph, &expression, scope)?);
+        written.extend(write_expression(graph, &expression, scope)?);
     }
     Ok(written)
 }
@@ -29,10 +29,8 @@ fn write_expression(
     graph: &mut dyn GraphWriteStore,
     expression: &SourceExpression,
     scope: &PageScope<'_>,
-) -> Result<String> {
+) -> Result<Option<String>> {
     let source = &expression.source;
-    // 只为传参数或自定义字段声明的数据源，此前可能还没有节点
-    let owner = ensure_referenced_nodes(graph, source, "", scope)?.model_id;
     let (condition_type, effect_type, place) = match &expression.role {
         SourceRole::CustomField { column, .. } => (
             "CustomFieldExp",
@@ -40,7 +38,11 @@ fn write_expression(
             format!("customFields.{column}"),
         ),
         SourceRole::Param(name) => ("SourceParam", "PassParam", format!("params.{name}")),
+        // 由主流程和其他条件一起写
+        SourceRole::Filter => return Ok(None),
     };
+    // 只为传参数或自定义字段声明的数据源，此前可能还没有节点
+    let owner = ensure_referenced_nodes(graph, source, "", scope)?.model_id;
     let local = format!("{source}#{place}#0");
     let id = format!("cond:{}|{local}", scope.page);
     let symbols: Vec<&str> = expression
@@ -127,6 +129,7 @@ fn write_expression(
                 add_edge_with_meta(graph, &id, &param, EdgeType::PassesParam, value, None)?;
             }
         }
+        SourceRole::Filter => {}
     }
 
     for (written, target) in &expression.references {
@@ -150,5 +153,5 @@ fn write_expression(
             Some(meta),
         )?;
     }
-    Ok(id)
+    Ok(Some(id))
 }
