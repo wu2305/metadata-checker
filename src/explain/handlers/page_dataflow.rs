@@ -373,12 +373,6 @@ pub(in crate::explain) fn explain_dataflow_graph(
         .and_then(|m| m.get("nodeTypes"))
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
-    let dimensions: Vec<serde_json::Value> = raw_meta
-        .and_then(|m| m.get("dimensions"))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
     let internal_node_count = alias_map.len();
 
     // Build internal topology
@@ -411,9 +405,8 @@ pub(in crate::explain) fn explain_dataflow_graph(
     // Build field-level lineage from dimensions
     let mut lineage: Vec<serde_json::Value> = Vec::new();
     let mut diagnostics: Vec<crate::output::Diagnostic> = Vec::new();
-    for dim in &dimensions {
+    for (target_field, dim) in crate::graph_identity::defined_fields(node) {
         let dim_name = dim.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-        let target_field = crate::graph_identity::defined_field_id(&node.id, dim);
         let input_field = dim.get("inputField").and_then(|v| v.as_str());
         let exp = dim.get("exp").and_then(|v| v.as_str());
 

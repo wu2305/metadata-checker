@@ -40,8 +40,13 @@ impl ModelFields {
         let mut dimension_tables = HashMap::new();
         for (key, field) in super::columns(&fields, target.identity) {
             let text = |key: &str| field.get(key).and_then(Value::as_str);
-            let column = text("dbfield").unwrap_or(&key);
-            columns.insert(column.to_lowercase(), key.clone());
+            // 与 columns() 分配的身份一致，重复物理名的后续列只占用其显示名。
+            let column = text("dbfield")
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&key);
+            columns
+                .entry(column.to_lowercase())
+                .or_insert_with(|| key.clone());
             if let Some(name) = text("name").filter(|name| !name.is_empty()) {
                 display_names.insert(name.to_string(), key.clone());
                 names.insert(key.clone(), name.to_string());
@@ -49,7 +54,7 @@ impl ModelFields {
             if let Some(reference) = field.get("dimensionPath").and_then(Value::as_str)
                 && !reference.is_empty()
             {
-                dimension_tables.insert(column.to_lowercase(), reference.to_string());
+                dimension_tables.insert(key.to_lowercase(), reference.to_string());
             }
         }
         let params = items(&fields, "parameters")
