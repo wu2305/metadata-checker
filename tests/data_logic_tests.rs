@@ -816,3 +816,20 @@ fn a_formula_never_takes_the_first_matching_join_input() {
         );
     }
 }
+
+/// 目的：显示名大小写不同且物理列不同，精确引用可以定位，第三种拼法不能随机取一列。
+#[test]
+fn case_folded_column_lookup_requires_a_unique_display_name() {
+    use metadata_checker::ui_sources::{ModelFields, ModelTarget, TableIdentity};
+    let target = ModelTarget::table(ORDERS, TableIdentity::File).expect("table");
+    let fields = ModelFields::new(
+        target,
+        json!({"dimensions":[
+            {"name":"Code","dbfield":"A"},{"name":"CODE","dbfield":"B"},{"name":"Name","dbfield":"C"}
+        ]}),
+    );
+    assert_eq!(fields.column_named("Code"), Some("A"));
+    assert_eq!(fields.column_named("CODE"), Some("B"));
+    assert_eq!(fields.column_named("code"), None);
+    assert_eq!(fields.column_named("name"), Some("C"));
+}

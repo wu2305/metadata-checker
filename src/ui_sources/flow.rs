@@ -274,6 +274,8 @@ struct Node<'v> {
 
 struct NodeField<'v> {
     value: &'v Value,
+    /// 原始数组名与数组内下标，度量和维度分开保存时不能用合并后的下标。
+    location: (&'static str, usize),
     /// 列的公式，写在列上或新增它的加工步骤里。
     formula: Option<&'v str>,
     /// 列在输入里的名称。
@@ -491,15 +493,19 @@ fn node_fields<'v>(
     let mut used: HashMap<String, usize> = HashMap::new();
     let listed = items(node, "fields").next().is_some();
     // 有的文件只写了 `dimensions` 与 `measures`，内容与 `fields` 相同
-    let lists: &[&str] = if listed {
+    let lists: &[&'static str] = if listed {
         &["fields"]
     } else {
         &["dimensions", "measures"]
     };
     lists
         .iter()
-        .flat_map(|list| items(node, list))
-        .map(|value| {
+        .flat_map(|&list| {
+            items(node, list)
+                .enumerate()
+                .map(move |(at, field)| ((list, at), field))
+        })
+        .map(|(location, value)| {
             let mut formula = text(value, "exp");
             let mut input = text(value, "inputField");
             // 有的文件把来源写成最后的列名，输入里没有这一列；怎么来的只写在加工步骤里
@@ -521,6 +527,7 @@ fn node_fields<'v>(
                 });
             NodeField {
                 value,
+                location,
                 formula,
                 input,
                 computed,
@@ -801,14 +808,15 @@ impl Resolver<'_, '_> {
                 }
             }
         }
-        for (at, field) in node.fields.iter().enumerate() {
+        for field in &node.fields {
+            let (list, at) = field.location;
             let (Some(local), Some(name)) = (&field.computed, text(field.value, "name")) else {
                 continue;
             };
             let (local, formula) = (local.clone(), field.formula);
             let (input, field) = (field.input, field.value);
             let mut attributes = Map::from_iter([("column".to_string(), json!(name))]);
-            let path = format!("fields[{at}]");
+            let path = format!("{list}[{at}]");
             let own = Some(name);
             if let Some(raw) = formula {
                 let purpose = FlowPurpose::ComputedColumn;
@@ -920,6 +928,28 @@ impl Resolver<'_, '_> {
         expression.normalized = normalized.trim().to_string();
     }
 
+    /// 普通列和公式必须按同一规则选输入。步骤名限定了查找范围，剩下多项就报告歧义。
+    fn unique_input(
+        &self,
+        node: &Node<'_>,
+        alias: Option<&str>,
+        column: &str,
+    ) -> Result<Option<usize>, String> {
+        let mut matches = node.inputs.iter().flatten().copied().filter(|at| {
+            let source = &self.nodes[*at];
+            alias.is_none_or(|name| source.alias.eq_ignore_ascii_case(name))
+                && source.field(column).is_some()
+        });
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(format!(
+                "multiple inputs of step {} have column {column}",
+                node.alias
+            ));
+        }
+        Ok(first)
+    }
+
     /// 名称的来源。`sides` 表示表达式写在关联或更新条件里，第一段先当作输入的别名。
     fn resolve(
         &self,
@@ -933,39 +963,36 @@ impl Resolver<'_, '_> {
             return Ok(found);
         }
         let side = |allowed: bool| {
-            let column = name.chain.get(1).filter(|_| allowed)?;
-            let input = node.inputs.iter().flatten().find(|input| {
-                let input = &self.nodes[**input];
-                input.alias.eq_ignore_ascii_case(head) && input.field(column).is_some()
-            })?;
-            Some((*input, column.as_str(), &name.chain[2..]))
+            let Some(column) = name.chain.get(1).filter(|_| allowed) else {
+                return Ok::<_, String>(None);
+            };
+            Ok(self
+                .unique_input(node, Some(head), column)?
+                .map(|at| (at, column.as_str(), &name.chain[2..])))
         };
         let is_own = own_column.is_some_and(|own| own.eq_ignore_ascii_case(head));
-        let input_with = |column: &str| {
-            let mut inputs = node.inputs.iter().flatten().copied();
-            inputs.find(|input| self.nodes[*input].field(column).is_some())
-        };
+        let input_with = |column: &str| self.unique_input(node, None, column);
         let earlier = own_column
             .and_then(|own| node.earlier_names.get(&own.to_lowercase()))
             .map(|names| names.get(&head.to_lowercase()));
         let earlier = match earlier {
             Some(Some(EarlierColumn::Computed(name))) => Some((node.at, name.as_str())),
             Some(Some(EarlierColumn::Input(name))) => {
-                input_with(name).map(|input| (input, name.as_str()))
+                input_with(name)?.map(|input| (input, name.as_str()))
             }
             // 当时还没有动过的名称就是输入里的列
-            Some(None) => input_with(head).map(|input| (input, head)),
+            Some(None) => input_with(head)?.map(|input| (input, head)),
             Some(Some(EarlierColumn::Gone)) | None => None,
         };
-        let (at, column, attributes) = if let Some(found) = side(sides) {
+        let (at, column, attributes) = if let Some(found) = side(sides)? {
             found
         } else if let Some((at, column)) = earlier {
             (at, column, &name.chain[1..])
         } else if !is_own && node.field(head).is_some() {
             (node.at, head, &name.chain[1..])
-        } else if let Some(input) = input_with(head) {
+        } else if let Some(input) = input_with(head)? {
             (input, head, &name.chain[1..])
-        } else if let Some(found) = side(true) {
+        } else if let Some(found) = side(true)? {
             found
         } else if let Some(param) = self.params.get(&head.to_lowercase()) {
             let param = FlowTarget::Param(param.clone());
@@ -1180,22 +1207,7 @@ impl Resolver<'_, '_> {
         }
         let source = match named {
             Some(named) => node.inputs[named],
-            None => {
-                let mut inputs = node
-                    .inputs
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .filter(|other| self.nodes[*other].field(input).is_some());
-                let first = inputs.next();
-                if inputs.next().is_some() {
-                    return Err(format!(
-                        "multiple inputs of step {} have column {input}",
-                        node.alias
-                    ));
-                }
-                first
-            }
+            None => self.unique_input(node, None, input)?,
         };
         match source {
             Some(source) => self.trace_into(source, input, visited, origins),
