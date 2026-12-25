@@ -279,6 +279,9 @@ pub struct GrafeoCommitManifest {
     /// 开始读源文件的时刻，Unix 毫秒；此后改动的文件本代不一定读到。旧 manifest 没有这一项。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources_read_at: Option<u64>,
+    /// 候选的完整文件名。旧清单不能证明归属，自动回收会保留它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_file: Option<String>,
 }
 
 #[cfg(feature = "grafeo-store")]
@@ -445,6 +448,8 @@ fn commit_manifest(
             commit.file_states.keys().map(String::as_str),
         )?),
         sources_read_at,
+        candidate_file: sources_read_at
+            .and_then(|_| candidate.file_name()?.to_str().map(str::to_owned)),
     })
 }
 
@@ -513,36 +518,55 @@ pub(crate) fn active_candidate_with_manifest(
     Ok((candidate, manifest))
 }
 
-/// 删除不再需要的旧代：每次有改动的构建都整份复制图库，不清理就越积越多。
-///
-/// 留下上一代，正在用它回答的查询不受影响。没有 manifest 的候选是中途退出的构建留下的，
-/// 一天以上才删：较新的可能还在写。删不掉的留给下一次。
+/// 只回收这个逻辑库发布过的候选，保留当前和上一代。
+/// 无清单、无归属记录、文件被改名等情况均不能证明归属，宁可留下文件。
 #[cfg(feature = "grafeo-store")]
-pub(crate) fn remove_superseded_generations(db_name: &str, active: &Path, generation: u64) {
-    const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-
+pub(crate) fn remove_superseded_generations(
+    pointer: &ActivePointer,
+    active: &Path,
+    generation: u64,
+) {
+    // 从 <库名>.active 取得完整库名，库名本身可以含有 .candidate-。
+    let Some(db_name) = pointer.path().file_stem().and_then(|stem| stem.to_str()) else {
+        return;
+    };
     let prefix = format!("{db_name}.candidate-");
     let Ok(entries) = fs::read_dir(containing_dir(active)) else {
         return;
     };
     for candidate in entries.flatten().map(|entry| entry.path()) {
-        let name = candidate.file_name().and_then(|name| name.to_str());
-        let is_candidate =
-            name.is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".grafeo"));
-        if !is_candidate || !candidate.is_file() || candidate.file_name() == active.file_name() {
+        let Some(name) = candidate.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let suffix = name
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".grafeo"));
+        let Some((pid, nonce)) = suffix.and_then(|s| s.split_once('-')) else {
+            continue;
+        };
+        if pid.parse::<u32>().is_err()
+            || nonce.parse::<u128>().is_err()
+            || candidate.file_name() == active.file_name()
+            || !candidate.is_file()
+        {
             continue;
         }
         let manifest = manifest_path(&candidate);
-        let is_superseded = match fs::read(&manifest) {
-            Ok(bytes) => serde_json::from_slice::<GrafeoCommitManifest>(&bytes)
-                .is_ok_and(|manifest| manifest.generation + 1 < generation),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::metadata(&candidate)
-                .and_then(|metadata| metadata.modified())
-                .is_ok_and(|time| time.elapsed().is_ok_and(|age| age > ABANDONED_AFTER)),
-            Err(_) => false,
+        let Ok(bytes) = fs::read(&manifest) else {
+            continue;
         };
-        // 先删图库再删 manifest：中途退出时剩下的 manifest 不会被当成可用的一代
-        if is_superseded && fs::remove_file(&candidate).is_ok() {
+        let Ok(saved) = serde_json::from_slice::<GrafeoCommitManifest>(&bytes) else {
+            continue;
+        };
+        if saved.schema_version != 1
+            || saved.candidate_file.as_deref() != Some(name)
+            || !manifest_is_complete(&saved)
+            || saved.generation == 0
+            || saved.generation >= generation.saturating_sub(1)
+        {
+            continue;
+        }
+        if fs::remove_file(&candidate).is_ok() {
             let _ = fs::remove_file(&manifest);
             let _ = fs::remove_file(crate::graph_grafeo::wal_path(&candidate));
         }

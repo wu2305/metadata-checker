@@ -536,7 +536,7 @@ fn scanner_upgrade_retires_both_live_and_orphan_legacy_link_params() {
         let mut store = GraphDB::open(&db).expect("open");
         let mut states = store.load_file_states().expect("states");
         for state in states.values_mut() {
-            state.file_hash = state.file_hash.replacen("s14-", "s3-", 1);
+            state.file_hash = state.file_hash.replacen("s15-", "s3-", 1);
         }
         let canonical = "param:app/ghost.spg|order_id";
         let legacy = "param:ghost/order_id";
@@ -605,7 +605,7 @@ fn plant_legacy_stubs<S: GraphWriteStore + IndexStateStore>(store: &mut S) {
     let mut states: HashMap<String, FileState> =
         IndexStateStore::load_file_states(store).expect("states");
     for state in states.values_mut() {
-        state.file_hash = state.file_hash.replacen("s14-", "s2-", 1);
+        state.file_hash = state.file_hash.replacen("s15-", "s2-", 1);
     }
     let stub = |id: &str, node_type: NodeType, name: &str| Node {
         id: id.to_string(),

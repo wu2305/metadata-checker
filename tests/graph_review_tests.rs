@@ -13,8 +13,14 @@ struct Project(PathBuf);
 
 impl Project {
     fn new(tag: &str) -> Self {
-        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock");
-        let root = std::env::temp_dir().join(format!("mc-review-{tag}-{}-{}", std::process::id(), time.as_nanos()));
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock");
+        let root = std::env::temp_dir().join(format!(
+            "mc-review-{tag}-{}-{}",
+            std::process::id(),
+            time.as_nanos()
+        ));
         std::fs::create_dir(&root).expect("unique folder");
         Self(root)
     }
@@ -30,15 +36,21 @@ impl Project {
             .current_dir(&self.0)
             .args(["--graph-db-path", db, "--project-ref", "audit"])
             .args(args)
-            .output().expect("CLI");
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            .output()
+            .expect("CLI");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let answer: Value = serde_json::from_slice(&output.stdout).expect("JSON");
         assert_ne!(answer.get("ok"), Some(&Value::Bool(false)), "{answer}");
         answer
     }
 
     fn build(&self, db: &str) -> String {
-        self.run(db, &["--project-dir","project","--build-graph"]).to_string()
+        self.run(db, &["--project-dir", "project", "--build-graph"])
+            .to_string()
     }
 
     fn rows(&self, db: &str, query: &str) -> Value {
@@ -75,8 +87,10 @@ fn page(source: Value, component: Value) -> Value {
 }
 
 fn reads(column: &str) -> Value {
-    page(json!({"id":"model1","modelType":"dwtable","path":"src.tbl"}),
-         json!({"id":"text1","type":"text","exp":format!("model1.{column}")}))
+    page(
+        json!({"id":"model1","modelType":"dwtable","path":"src.tbl"}),
+        json!({"id":"text1","type":"text","exp":format!("model1.{column}")}),
+    )
 }
 
 /// M1：按原字节复原，增量图的来源必须跟重建一致。
@@ -86,9 +100,9 @@ fn restoring_the_original_bytes_restores_downstream_lineage() {
     p.write("src.tbl", table("id"));
     let mut out = table("id");
     out["dataFlow"] = json!({"nodes":{"n":feed("src.tbl","source","id")}});
-    p.write("out.tbl",out);
+    p.write("out.tbl", out);
     p.build(DB);
-    let expected = json!([["field:out.tbl|ID","field:src.tbl|ID"]]);
+    let expected = json!([["field:out.tbl|ID", "field:src.tbl|ID"]]);
     assert_eq!(p.rows(DB, ORIGINS), expected);
     p.broken_source();
     assert!(p.build(DB).contains(PARSE));
@@ -106,32 +120,51 @@ fn restoring_the_original_bytes_restores_downstream_lineage() {
 fn deleting_an_initially_broken_table_invalidates_dependents() {
     let p = Project::new("delete");
     p.broken_source();
-    p.write("out.tbl",json!({"dataFlow":{"nodes":{}},"dimensions":[],"properties":{"depends":["src.tbl"]}}));
+    p.write(
+        "out.tbl",
+        json!({"dataFlow":{"nodes":{}},"dimensions":[],"properties":{"depends":["src.tbl"]}}),
+    );
     assert!(p.build(DB).contains(PARSE));
     std::fs::remove_file(p.0.join("project/src.tbl")).expect("remove fixture");
     assert!(p.build("fresh.grafeo").contains(UNRESOLVED));
     let report = p.build(DB);
     assert!(report.contains(UNRESOLVED) && !report.contains(PARSE));
-    assert_eq!(p.rows(DB, "MATCH (n:Node) WHERE n.id = 'model:src.tbl' RETURN n.id"),json!([]));
+    assert_eq!(
+        p.rows(
+            DB,
+            "MATCH (n:Node) WHERE n.id = 'model:src.tbl' RETURN n.id"
+        ),
+        json!([])
+    );
 }
 
 /// M3：失效的输入别名不能被第一个同名列替代。
 #[test]
 fn a_missing_join_alias_is_not_a_column_match() {
     let p = Project::new("alias");
-    p.write("a.tbl",table("id"));
-    p.write("b.tbl",table("id"));
-    for (alias, order) in [("B",["a","b"]),("Gone",["a","b"]),("Gone",["b","a"])] {
-        p.write("out.tbl",json!({"dimensions":[{"name":"key","dbfield":"K"}],"dataFlow":{"nodes":{
-          "a":feed("a.tbl","A","id"), "b":feed("b.tbl","B","id"),
-          "j":{"type":"Join","alias":"joined","inputNodes":order,
-               "fields":[{"name":"key","dbfield":"K","inputField":"id","inputNode":alias}]}
-        }}}));
+    p.write("a.tbl", table("id"));
+    p.write("b.tbl", table("id"));
+    for (alias, order) in [
+        ("B", ["a", "b"]),
+        ("Gone", ["a", "b"]),
+        ("Gone", ["b", "a"]),
+    ] {
+        p.write(
+            "out.tbl",
+            json!({"dimensions":[{"name":"key","dbfield":"K"}],"dataFlow":{"nodes":{
+              "a":feed("a.tbl","A","id"), "b":feed("b.tbl","B","id"),
+              "j":{"type":"Join","alias":"joined","inputNodes":order,
+                   "fields":[{"name":"key","dbfield":"K","inputField":"id","inputNode":alias}]}
+            }}}),
+        );
         let report = p.build(DB);
         if alias == "B" {
-            assert_eq!(p.rows(DB, ORIGINS),json!([["field:out.tbl|K","field:b.tbl|ID"]]));
+            assert_eq!(
+                p.rows(DB, ORIGINS),
+                json!([["field:out.tbl|K", "field:b.tbl|ID"]])
+            );
         } else {
-            assert_eq!(p.rows(DB, ORIGINS),json!([]));
+            assert_eq!(p.rows(DB, ORIGINS), json!([]));
             assert!(report.contains(UNRESOLVED));
         }
     }
@@ -141,8 +174,8 @@ fn a_missing_join_alias_is_not_a_column_match() {
 #[test]
 fn explain_sees_both_renamed_union_inputs() {
     let p = Project::new("union");
-    p.write("a.tbl",table("编号"));
-    p.write("b.tbl",table("ID"));
+    p.write("a.tbl", table("编号"));
+    p.write("b.tbl", table("ID"));
     p.write("out.tbl",json!({"dimensions":[{"name":"键","dbfield":"K"}],"dataFlow":{"nodes":{
         "a":feed("a.tbl","订单","编号"),"b":feed("b.tbl","门店","ID"),
         "u":{"type":"Union","alias":"并集","inputNodes":["a","b"],"unionMapArray":[{"values":["编号","ID"]}],
@@ -151,23 +184,41 @@ fn explain_sees_both_renamed_union_inputs() {
     }}}));
     p.build(DB);
     let field = "field:out.tbl|K";
-    assert_eq!(p.rows(DB, ORIGINS), json!([[field,"field:a.tbl|ID"],[field,"field:b.tbl|ID"]]));
-    let answer = p.run(DB,&["--explain",field]);
-    assert!(!answer["diagnostics"].to_string().contains("LINEAGE_SOURCE_MISSING"),"{answer}");
-    let mut sources: Vec<_> = answer["details"]["lineage"].as_array().expect("lineage")
-        .iter().flat_map(|item| item["source_fields"].as_array().expect("sources"))
-        .map(|v| v.as_str().expect("field")).collect();
+    assert_eq!(
+        p.rows(DB, ORIGINS),
+        json!([[field, "field:a.tbl|ID"], [field, "field:b.tbl|ID"]])
+    );
+    let answer = p.run(DB, &["--explain", field]);
+    assert!(
+        !answer["diagnostics"]
+            .to_string()
+            .contains("LINEAGE_SOURCE_MISSING"),
+        "{answer}"
+    );
+    let mut sources: Vec<_> = answer["details"]["lineage"]
+        .as_array()
+        .expect("lineage")
+        .iter()
+        .flat_map(|item| item["source_fields"].as_array().expect("sources"))
+        .map(|v| v.as_str().expect("field"))
+        .collect();
     sources.sort_unstable();
-    assert_eq!(sources, ["field:a.tbl|ID","field:b.tbl|ID"]);
+    assert_eq!(sources, ["field:a.tbl|ID", "field:b.tbl|ID"]);
 }
 
 /// M5：使用本机分隔符发现子目录时，账本和对象 id 也必须对应。
 #[test]
 fn nested_table_ids_use_project_paths() {
     let p = Project::new("nested");
-    p.write("data/tables/orders.tbl",table("id"));
+    p.write("data/tables/orders.tbl", table("id"));
     p.build(DB);
-    assert_eq!(p.rows(DB, "MATCH (n:Node) WHERE n.id = 'model:data/tables/orders.tbl' RETURN n.id"),json!([["model:data/tables/orders.tbl"]]));
+    assert_eq!(
+        p.rows(
+            DB,
+            "MATCH (n:Node) WHERE n.id = 'model:data/tables/orders.tbl' RETURN n.id"
+        ),
+        json!([["model:data/tables/orders.tbl"]])
+    );
 }
 
 /// M6：第二次登记同一物理名的列已分配显示名，不得抢走第一列的 id。
@@ -175,9 +226,15 @@ fn nested_table_ids_use_project_paths() {
 fn repeated_column_names_keep_the_original_physical_key() {
     let p = Project::new("period");
     p.write("src.tbl",json!({"dimensions":[{"name":"开始","dbfield":"period"},{"name":"结束","dbfield":"PERIOD"}]}));
-    p.write("page.spg",reads("period"));
+    p.write("page.spg", reads("period"));
     p.build(DB);
-    assert_eq!(p.rows(DB, "MATCH (a:Node)-[:FieldAlias]->(b:Node) RETURN a.id, b.id"),json!([["field:page.spg|model1.period","field:src.tbl|period"]]));
+    assert_eq!(
+        p.rows(
+            DB,
+            "MATCH (a:Node)-[:FieldAlias]->(b:Node) RETURN a.id, b.id"
+        ),
+        json!([["field:page.spg|model1.period", "field:src.tbl|period"]])
+    );
 }
 
 /// M7：坏表不影响正常页。
@@ -185,9 +242,15 @@ fn repeated_column_names_keep_the_original_physical_key() {
 fn a_page_can_reference_an_unreadable_table() {
     let p = Project::new("unreadable");
     p.broken_source();
-    p.write("page.spg",reads("id"));
+    p.write("page.spg", reads("id"));
     assert!(p.build(DB).contains(PARSE));
-    assert_eq!(p.rows(DB, "MATCH (n:Node) WHERE n.id = 'page:page.spg' RETURN n.id"),json!([["page:page.spg"]]));
+    assert_eq!(
+        p.rows(
+            DB,
+            "MATCH (n:Node) WHERE n.id = 'page:page.spg' RETURN n.id"
+        ),
+        json!([["page:page.spg"]])
+    );
 }
 
 /// B1：清理旧代不得删除相似库名的活动代。
@@ -195,22 +258,22 @@ fn a_page_can_reference_an_unreadable_table() {
 fn generation_cleanup_is_private_to_its_database() {
     let p = Project::new("cleanup");
     let other = "sales.grafeo.candidate-copy.grafeo";
-    p.write("src.tbl",table("id"));
+    p.write("src.tbl", table("id"));
     p.build(other);
     let query = "MATCH (n:Node) RETURN n.id ORDER BY n.id";
-    let before = p.rows(other,query);
-    for name in ["one","two","three"] {
-        p.write("src.tbl",table(name));
+    let before = p.rows(other, query);
+    for name in ["one", "two", "three"] {
+        p.write("src.tbl", table(name));
         p.build(DB);
     }
-    assert_eq!(p.rows(other,query),before);
+    assert_eq!(p.rows(other, query), before);
 }
 
 /// B2：只有合成标记，查询图时不能留下任何 URL 凭据或参数。
 #[test]
 fn web_api_settings_do_not_persist_credentials() {
     let p = Project::new("url");
-    p.write("src.tbl",table("id"));
+    p.write("src.tbl", table("id"));
     p.write("page.spg",page(json!({"id":"model1","modelType":"dwtable","path":"src.tbl"}),json!({
         "id":"button1","type":"button","actions":[
             {"id":"a1","actionType":"webAPI","url":"https://user:DummySecret@example.invalid/a?key=DummyQuery",
@@ -218,9 +281,17 @@ fn web_api_settings_do_not_persist_credentials() {
             {"id":"a2","actionType":"webAPI","url":"https://example.invalid/b#DummyFragment","enabled":"false"}
         ]})));
     let report = p.build(DB);
-    let rows = p.rows(DB,"MATCH (n:Node) WHERE n.id STARTS WITH 'action:page.spg|' RETURN n.meta");
-    assert_eq!(rows.as_array().expect("actions").len(),2);
-    for text in [report, rows.to_string(),p.rows(DB,"MATCH (:Node)-[r]->(:Node) RETURN r.meta").to_string()] {
+    let rows = p.rows(
+        DB,
+        "MATCH (n:Node) WHERE n.id STARTS WITH 'action:page.spg|' RETURN n.meta",
+    );
+    assert_eq!(rows.as_array().expect("actions").len(), 2);
+    for text in [
+        report,
+        rows.to_string(),
+        p.rows(DB, "MATCH (:Node)-[r]->(:Node) RETURN r.meta")
+            .to_string(),
+    ] {
         assert!(!text.contains("Dummy"));
     }
 }
@@ -230,25 +301,45 @@ fn web_api_settings_do_not_persist_credentials() {
 fn filter_dependencies_include_expressions_on_the_right() {
     let p = Project::new("rhs");
     p.write("src.tbl",json!({"dimensions":[{"name":"amount","dbfield":"amount"},{"name":"threshold","dbfield":"threshold"}]}));
-    p.write("page.spg",page(json!({"id":"model1","modelType":"dwtable","path":"src.tbl","filter":{"clauses":[
-        {"leftExp":"model1.amount","operator":">","rightExp":"model1.threshold"},
-        {"leftExp":"model1.amount","operator":">","rightValue":"=model1.threshold"},
-        {"leftExp":"model1.amount","operator":">","rightValue":"model1.threshold"}
-    ]}}),json!({"id":"text1","type":"text"})));
+    p.write(
+        "page.spg",
+        page(
+            json!({"id":"model1","modelType":"dwtable","path":"src.tbl","filter":{"clauses":[
+                {"leftExp":"model1.amount","operator":">","rightExp":"model1.threshold"},
+                {"leftExp":"model1.amount","operator":">","rightValue":"=model1.threshold"},
+                {"leftExp":"model1.amount","operator":">","rightValue":"model1.threshold"}
+            ]}}),
+            json!({"id":"text1","type":"text"}),
+        ),
+    );
     p.build(DB);
     let rows = p.rows(DB,"MATCH (a:Node)-[:DependsOn]->(b:Node) WHERE b.id = 'field:page.spg|model1.threshold' RETURN a.id ORDER BY a.id");
-    assert_eq!(rows,json!([["cond:page.spg|model1#filter#0#clause"],["cond:page.spg|model1#filter#1#clause"]]));
+    assert_eq!(
+        rows,
+        json!([
+            ["cond:page.spg|model1#filter#0#clause"],
+            ["cond:page.spg|model1#filter#1#clause"]
+        ])
+    );
 }
 
 /// B4：两个工作树的时间戳都早于建图，同一组路径无法证明文件内容相同。
 #[test]
 fn different_checkouts_with_old_files_get_a_warning() {
     let p = Project::new("checkout");
-    p.write("src.tbl",table("alpha"));
+    p.write("src.tbl", table("alpha"));
     std::fs::create_dir(p.0.join("other")).expect("other tree");
-    std::fs::write(p.0.join("other/src.tbl"),table("beta").to_string()).expect("other table");
+    std::fs::write(p.0.join("other/src.tbl"), table("beta").to_string()).expect("other table");
     std::thread::sleep(std::time::Duration::from_millis(1500));
     p.build(DB);
-    let result = p.run(DB,&["--project-dir","other","--gql","MATCH (n:Node) RETURN n.id"]);
+    let result = p.run(
+        DB,
+        &[
+            "--project-dir",
+            "other",
+            "--gql",
+            "MATCH (n:Node) RETURN n.id",
+        ],
+    );
     assert!(result["warnings"].to_string().contains("--build-graph"));
 }
