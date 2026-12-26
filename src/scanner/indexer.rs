@@ -73,14 +73,27 @@ pub struct IndexPlan {
 ///   绝对路径按项目标识解析；读不懂的文件跳过并记诊断。只影响绑定项目的图。
 /// - 15：重算恢复或删除的坏文件的引用者，统一路径、列身份与输入别名，补全过滤依赖并清理接口地址。
 /// - 16：看板和报表的跳转边带上文件里写的原始引用（`reference`）。
-const SCANNER_SEMANTICS_VERSION: u32 = 16;
+/// - 17：绝对路径的根别名参与指纹，修正并集的列映射、公式来源、接口提示开关与脚本入口。
+const SCANNER_SEMANTICS_VERSION: u32 = 17;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
 
-/// 文件内容指纹：`s<扫描语义版本>-<内容 xxhash>`，见 [`SCANNER_SEMANTICS_VERSION`]。
-fn content_fingerprint(content_bytes: &[u8]) -> String {
+/// 扫描根的末段也能匹配绝对引用。只取解析器使用的名字，父目录不影响解析。
+fn project_folder(project_dir: &Path) -> Result<Option<String>> {
+    let root = project_dir
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve {}", project_dir.display()))?;
+    Ok(root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned()))
+}
+
+/// 同一份内容随根目录别名变化可能产生不同的边。分隔符不会出现在目录名里。
+fn content_fingerprint(content_bytes: &[u8], folder: Option<&str>) -> String {
     let mut hasher = XxHash64::default();
+    hasher.write(folder.unwrap_or_default().as_bytes());
+    hasher.write(&[0]);
     hasher.write(content_bytes);
     format!("s{SCANNER_SEMANTICS_VERSION}-{:x}", hasher.finish())
 }
@@ -426,6 +439,16 @@ struct FileScanDiagnostics {
     /// 这个字段（读作空）：旧语义版本下所有文件本轮都会重解析，不会漏。
     #[serde(default)]
     referenced_files: Vec<String>,
+}
+
+/// 失败文件保留上次成功的指纹，但引用者已按本次文件重算，不能凭旧指纹证明整图是新的。
+/// 诊断读不出来时同样不签发可复用的摘要，损坏原因仍由读取诊断的入口报告。
+#[cfg(feature = "grafeo-store")]
+pub(crate) fn source_snapshot_complete(entries: &[ScannerEntry]) -> bool {
+    entries.iter().all(|(_, bytes)| {
+        serde_json::from_slice::<FileScanDiagnostics>(bytes)
+            .is_ok_and(|entry| entry.parse_failed == 0)
+    })
 }
 
 impl FileScanDiagnostics {
@@ -795,12 +818,7 @@ fn project_context<'a>(
     provider: &'a dyn DocumentProvider,
     project_binding: Option<&ProjectBinding>,
 ) -> Result<UiProject<'a>> {
-    let root = project_dir
-        .canonicalize()
-        .with_context(|| format!("Failed to resolve {}", project_dir.display()))?;
-    let folder = root
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string());
+    let folder = project_folder(project_dir)?;
     // 检出目录可以叫任何名字；绑定名的最后一段是使用者给出的项目名
     let bound = project_binding
         .and_then(|binding| binding.as_str().rsplit('/').next())
@@ -1492,12 +1510,13 @@ impl ProjectIndexer {
         let mut dirty = Vec::new();
         let mut current_paths: HashMap<String, PathBuf> = HashMap::new();
 
+        let folder = project_folder(project_dir)?;
         for path in discovered_files {
             let rel = logical_path_of(path, project_dir);
             current_paths.insert(rel.clone(), path.clone());
 
             let content_bytes = provider.read_bytes(path)?;
-            let file_hash = content_fingerprint(&content_bytes);
+            let file_hash = content_fingerprint(&content_bytes, folder.as_deref());
 
             discovered_count += 1;
 
@@ -1570,6 +1589,7 @@ impl ProjectIndexer {
             None
         };
 
+        let folder = project_folder(project_dir)?;
         for (rel, path, staged_bytes) in dirty_files {
             let content_bytes = if let Some(bytes) = staged_bytes {
                 bytes.clone()
@@ -1578,7 +1598,7 @@ impl ProjectIndexer {
             };
 
             let (file_hash, mtime, size) = {
-                let hash = content_fingerprint(&content_bytes);
+                let hash = content_fingerprint(&content_bytes, folder.as_deref());
 
                 let metadata = provider.metadata(path)?;
                 let mtime = metadata
@@ -2369,11 +2389,12 @@ impl ProjectIndexer {
         files: &[PathBuf],
         project_dir: &Path,
     ) -> Result<HashMap<String, String>> {
+        let folder = project_folder(project_dir)?;
         let fingerprint = |path: &PathBuf| {
             let content = LocalStorageProvider.read_bytes(path)?;
             Ok((
                 logical_path_of(path, project_dir),
-                content_fingerprint(&content),
+                content_fingerprint(&content, folder.as_deref()),
             ))
         };
         files.iter().map(fingerprint).collect()
@@ -2385,12 +2406,39 @@ impl ProjectIndexer {
     /// 也不能据此确认内容相同。与无变化构建复用带扫描语义版本的内容指纹。
     #[cfg(feature = "grafeo-store")]
     pub fn is_graph_current(project_dir: &Path, db_path: &Path) -> Result<bool> {
+        Ok(Self::matching_snapshot(project_dir, db_path, None)?.is_some())
+    }
+
+    /// 查询开始后可能发布新图。只有实际读取的那一代仍生效时，才能用它的清单确认结果。
+    #[cfg(feature = "grafeo-store")]
+    pub fn is_query_current(
+        project_dir: &Path,
+        db_path: &Path,
+        reader: &crate::graph_grafeo::GrafeoQueryReader,
+    ) -> Result<bool> {
+        Ok(Self::matching_snapshot(project_dir, db_path, Some(&reader.candidate))?.is_some())
+    }
+
+    /// 查询与无变化构建共用同一代、同一组源文件的核对规则。
+    #[cfg(feature = "grafeo-store")]
+    fn matching_snapshot(
+        project_dir: &Path,
+        db_path: &Path,
+        expected: Option<&Path>,
+    ) -> Result<Option<(PathBuf, HashMap<String, String>)>> {
         use crate::grafeo_generation::{
             ActivePointer, active_candidate_with_manifest, source_files_digest,
         };
         let pointer = ActivePointer::for_database(db_path);
-        let (_, manifest) =
+        let (candidate, manifest) =
             active_candidate_with_manifest(&pointer).map_err(|err| anyhow!("{err}"))?;
+        // 有 WAL 时引擎可能回放清单未覆盖的写入。
+        if expected.is_some_and(|path| path != candidate)
+            || manifest.source_files_digest.is_none()
+            || crate::graph_grafeo::wal_path(&candidate).exists()
+        {
+            return Ok(None);
+        }
         let files = Self::discover_sources(project_dir, true)?;
         let current = Self::content_fingerprints(&files, project_dir)?;
         let digest = source_files_digest(
@@ -2399,7 +2447,7 @@ impl ProjectIndexer {
                 .map(|(path, hash)| (path.as_str(), hash.as_str())),
         )
         .map_err(|err| anyhow!("{err}"))?;
-        Ok(manifest.source_files_digest == Some(digest))
+        Ok((manifest.source_files_digest == Some(digest)).then_some((candidate, current)))
     }
 
     /// 自上次构建以来没有文件变过时，只读打开图库直接给出报告；否则返回 `None`。
@@ -2414,37 +2462,19 @@ impl ProjectIndexer {
         db_path: &Path,
         project_binding: &ProjectBinding,
     ) -> Result<Option<crate::scanner::IndexReportWithDiagnostics>> {
-        use crate::grafeo_generation::{
-            ActivePointer, active_candidate_with_manifest, source_files_digest,
-        };
-
-        let pointer = ActivePointer::for_database(db_path);
-        let Ok((candidate, manifest)) = active_candidate_with_manifest(&pointer) else {
-            return Ok(None);
-        };
-        // 有 WAL 说明上次写入没有正常关闭，内容要由读写打开来回放。
-        if manifest.source_files_digest.is_none()
-            || crate::graph_grafeo::wal_path(&candidate).exists()
-        {
-            return Ok(None);
-        }
-
-        let files = Self::discover_sources(project_dir, true)?;
-        let current = Self::content_fingerprints(&files, project_dir)?;
-        let digest = source_files_digest(
-            current
-                .iter()
-                .map(|(path, hash)| (path.as_str(), hash.as_str())),
-        )
-        .map_err(|err| anyhow!("{err}"))?;
-        if manifest.source_files_digest != Some(digest) {
-            return Ok(None);
-        }
-
-        let Ok(Some(state)) =
-            crate::graph_grafeo::GrafeoQueryReader::open_active(db_path, Some(project_binding))
-                .and_then(|reader| reader.build_state())
+        let Ok(Some((candidate, current))) = Self::matching_snapshot(project_dir, db_path, None)
         else {
+            return Ok(None);
+        };
+        let Ok(reader) =
+            crate::graph_grafeo::GrafeoQueryReader::open_active(db_path, Some(project_binding))
+        else {
+            return Ok(None);
+        };
+        if reader.candidate != candidate {
+            return Ok(None);
+        }
+        let Ok(Some(state)) = reader.build_state() else {
             return Ok(None);
         };
         // 摘要只是快速筛选，是否真的没有变化以库里的记录为准。

@@ -124,6 +124,23 @@ impl<'v> PageSettings<'v> {
                         | "closeWhenSuccess"
                 )
             });
+            // WebAPIActionHandler 在判断成功条件后才按开关显示提示。只过滤展示设置，
+            // 不改原始动作，避免把消息表达式的求值与是否显示混为一谈。
+            for (switch, message, default) in [
+                ("showSuccessMsg", "successMsg", true),
+                ("showErrorMsg", "errorMsg", false),
+            ] {
+                let enabled = match action.get(switch) {
+                    Some(Value::Bool(value)) => *value,
+                    Some(Value::String(value)) => value == "true",
+                    _ => default,
+                };
+                if !enabled {
+                    settings.remove(message);
+                }
+            }
+            // 成功时默认关闭所在弹窗，和是否显示成功提示无关。
+            settings.entry("closeWhenSuccess").or_insert(json!(true));
             if let Some(url) = action.get("url").and_then(Value::as_str) {
                 settings.insert(
                     "url".to_string(),

@@ -59,6 +59,12 @@ impl Project {
         answer["rows"].clone()
     }
 
+    /// 只查当前生效的图，不触发扫描。
+    fn warns_before_rebuild(&self, dir: &str) -> bool {
+        let result = self.run(DB, &["--project-dir", dir, "--gql", ORIGINS]);
+        result["warnings"].to_string().contains("--build-graph")
+    }
+
     fn broken_source(&self) {
         self.write("src.tbl", json!({}));
         std::fs::write(self.0.join("project/src.tbl"), "{").expect("broken source");
@@ -107,7 +113,9 @@ fn restoring_the_original_bytes_restores_downstream_lineage() {
     p.broken_source();
     assert!(p.build(DB).contains(PARSE));
     p.write("src.tbl", table("id"));
+    assert!(p.warns_before_rebuild("project"), "上次失败时已重算引用者");
     assert!(!p.build(DB).contains(PARSE));
+    assert!(!p.warns_before_rebuild("project"));
     p.build("fresh.grafeo");
     assert_eq!(p.rows("fresh.grafeo", ORIGINS), expected);
     assert_eq!(p.rows(DB, ORIGINS), expected);
@@ -126,6 +134,10 @@ fn deleting_an_initially_broken_table_invalidates_dependents() {
     );
     assert!(p.build(DB).contains(PARSE));
     std::fs::remove_file(p.0.join("project/src.tbl")).expect("remove fixture");
+    assert!(
+        p.warns_before_rebuild("project"),
+        "首次解析失败的文件没有成功指纹"
+    );
     assert!(p.build("fresh.grafeo").contains(UNRESOLVED));
     let report = p.build(DB);
     assert!(report.contains(UNRESOLVED) && !report.contains(PARSE));
@@ -136,6 +148,30 @@ fn deleting_an_initially_broken_table_invalidates_dependents() {
         ),
         json!([])
     );
+}
+
+/// 项目绑定不变、字节完全相同，扫描根目录的旧别名不应让绝对路径继续命中。
+#[test]
+fn changing_the_project_folder_invalidates_absolute_references() {
+    let p = Project::new("relocate");
+    p.write("src.tbl", table("id"));
+    let mut out = table("id");
+    out["dataFlow"] = json!({"nodes":{"n":feed("/project/src.tbl","source","id")}});
+    p.write("out.tbl", out);
+    p.build(DB);
+    assert_eq!(
+        p.rows(DB, ORIGINS),
+        json!([["field:out.tbl|ID", "field:src.tbl|ID"]])
+    );
+    std::fs::rename(p.0.join("project"), p.0.join("other")).expect("rename");
+    let args = ["--project-dir", "other", "--build-graph"];
+    p.run("fresh.grafeo", &args);
+    assert_eq!(p.rows("fresh.grafeo", ORIGINS), json!([]));
+    assert!(p.warns_before_rebuild("other"));
+    let report = p.run(DB, &args);
+    assert!(report.to_string().contains(UNRESOLVED), "{report}");
+    assert_eq!(p.rows(DB, ORIGINS), p.rows("fresh.grafeo", ORIGINS));
+    assert!(!p.warns_before_rebuild("other"));
 }
 
 /// M3：失效的输入别名不能被第一个同名列替代。
@@ -249,6 +285,184 @@ fn explain_sees_both_renamed_union_inputs() {
         .collect();
     sources.sort_unstable();
     assert_eq!(sources, ["field:a.tbl|ID", "field:b.tbl|ID"]);
+}
+
+/// 并集只认首个非空输入的限定名，大小写不敏感；隐藏行不入表，同键由后写入的行覆盖。
+#[test]
+fn union_rows_use_visible_case_insensitive_unambiguous_mappings() {
+    let p = Project::new("union-map");
+    for (file, fields) in [("a.tbl", ["id", "amount"]), ("b.tbl", ["code", "id"])] {
+        p.write(
+            file,
+            json!({"dimensions":fields.map(|name|json!({"name":name,"dbfield":name}))}),
+        );
+    }
+    let branch = |file: &str, alias: &str, fields: [&str; 2]| {
+        json!({
+            "type":"ModelTable","moduleTablePath":file,"alias":alias,
+            "fields":fields.map(|name|json!({"name":name,"dbfield":name,"inputField":name}))
+        })
+    };
+    let scan = |alias: &str, rows: Value| {
+        p.write(
+            "out.tbl",
+            json!({"dimensions":[{"name":"key","dbfield":"K"}],"dataFlow":{"nodes":{
+                "a":branch("a.tbl","A",["id","amount"]),
+                "b":branch("b.tbl","B",["code","id"]),
+                "u":{"type":"Union","alias":"U","inputNodes":["a","b"],"unionMapArray":rows,
+                     "fields":[{"name":"key","dbfield":"K","inputNode":alias,"inputField":"id"}]}
+            }}}),
+        );
+        p.build(DB)
+    };
+    let first = json!({"values":["ID","CODE"],"visible":true});
+    let second = json!({"values":["AMOUNT","ID"],"visible":true});
+    let hidden = json!({"values":["amount","id"],"visible":false});
+    let expected = json!([
+        ["field:out.tbl|K", "field:a.tbl|id"],
+        ["field:out.tbl|K", "field:b.tbl|code"]
+    ]);
+    for (alias, rows) in [
+        ("A", json!([second, first])),
+        ("a", json!([hidden, first])),
+        ("A", json!([{"values":["id","id"]}, first])),
+    ] {
+        let report = scan(alias, rows);
+        assert_eq!(p.rows(DB, ORIGINS), expected, "{report}");
+    }
+    let right_only = json!({"values":[null,"id"]});
+    let report = scan("B", json!([second, right_only]));
+    assert_eq!(
+        p.rows(DB, ORIGINS),
+        json!([["field:out.tbl|K", "field:b.tbl|id"]]),
+        "{report}"
+    );
+    for (alias, rows) in [
+        ("earlier", json!([first])),
+        ("B", json!([second])),
+        ("A", json!([{"visible":false,"values":["id","code"]}])),
+        ("A", json!([{"values":["id"]}])),
+    ] {
+        let report = scan(alias, rows);
+        assert_eq!(p.rows(DB, ORIGINS), json!([]), "{report}");
+        assert!(report.contains(UNRESOLVED), "{report}");
+    }
+}
+
+/// 映射本身可见时，隐藏的输出列仍然不参与取数。空输入只影响自己的位置。
+#[test]
+fn union_mapping_preserves_empty_slots_and_obeys_the_output_switch() {
+    let p = Project::new("union-slots");
+    p.write("a.tbl", table("id"));
+    p.write("b.tbl", table("code"));
+    for (inputs, values, hidden) in [
+        (json!(["a", null, "b"]), json!(["id", null, "code"]), false),
+        (json!(["a", "b"]), json!(["id", "code"]), true),
+        (json!(["a", "b"]), json!(["id", "missing"]), false),
+    ] {
+        let gap = inputs[1].is_null();
+        p.write("out.tbl", json!({"dimensions":[{"name":"key","dbfield":"K"}],"dataFlow":{"nodes":{
+            "a":feed("a.tbl","A","id"),"b":feed("b.tbl","B","code"),
+            "u":{"type":"Union","alias":"U","inputNodes":inputs,
+                 "unionMapArray":[{"visible":true,"values":values}],
+                 "fields":[{"name":"key","dbfield":"K","inputNode":"A","inputField":"id","hidden":hidden}]}
+        }}}));
+        let report = p.build(DB);
+        let expected = if hidden {
+            json!([])
+        } else if gap {
+            json!([
+                ["field:out.tbl|K", "field:a.tbl|ID"],
+                ["field:out.tbl|K", "field:b.tbl|ID"]
+            ])
+        } else {
+            json!([["field:out.tbl|K", "field:a.tbl|ID"]])
+        };
+        assert_eq!(p.rows(DB, ORIGINS), expected, "{report}");
+        assert_eq!(report.contains(UNRESOLVED), hidden || gap, "{report}");
+    }
+}
+
+/// 旧格式没有映射表，每个输入独立按名称取列；缺少此列的输入补空值。
+#[test]
+fn legacy_union_reads_every_matching_branch() {
+    let p = Project::new("legacy-union");
+    for (file, name) in [("a.tbl", "id"), ("b.tbl", "ID"), ("c.tbl", "other")] {
+        p.write(file, table(name));
+    }
+    for order in [["a", "b", "c"], ["c", "b", "a"]] {
+        p.write(
+            "out.tbl",
+            json!({"dimensions":[{"name":"key","dbfield":"K"}],"dataFlow":{"nodes":{
+                "a":feed("a.tbl","A","id"),"b":feed("b.tbl","B","ID"),"c":feed("c.tbl","C","other"),
+                "u":{"type":"Union","alias":"U","inputNodes":order,
+                     "fields":[{"name":"key","dbfield":"K","inputNode":"A","inputField":"id"}]}
+            }}}),
+        );
+        let report = p.build(DB);
+        assert_eq!(
+            p.rows(DB, ORIGINS),
+            json!([
+                ["field:out.tbl|K", "field:a.tbl|ID"],
+                ["field:out.tbl|K", "field:b.tbl|ID"]
+            ]),
+            "{report}"
+        );
+        assert!(!report.contains(UNRESOLVED), "{report}");
+    }
+}
+
+/// Join 的旧格式把步骤写在 inputField 里，方括号内的点不能再拆开。
+#[test]
+fn legacy_join_uses_the_qualified_input_field() {
+    let p = Project::new("legacy-join");
+    p.write("a.tbl", table("id"));
+    p.write("b.tbl", table("id"));
+    for (alias, input, separate) in [
+        ("B", "B.id", None),
+        ("B.side", "[B.side].[id]", None),
+        ("B", "id", Some("b")),
+    ] {
+        p.write("out.tbl",json!({"dimensions":[{"name":"key","dbfield":"K"}],"dataFlow":{"nodes":{
+            "a":feed("a.tbl","A","id"),"b":feed("b.tbl",alias,"id"),
+            "j":{"type":"Join","alias":"joined","inputNodes":["a","b"],
+                 "fields":[{"name":"key","dbfield":"K","inputField":input,"inputNode":separate}]}
+        }}}));
+        let report = p.build(DB);
+        assert_eq!(
+            p.rows(DB, ORIGINS),
+            json!([["field:out.tbl|K", "field:b.tbl|ID"]]),
+            "{report}"
+        );
+    }
+}
+
+/// 没有写 inputField 的普通字段沿用列名。明确失效的字段不能借空字段清单被透传。
+#[test]
+fn omitted_input_names_and_rejected_fields_are_distinct() {
+    let p = Project::new("invalid-field");
+    p.write("a.tbl", table("id"));
+    for (invalid, original, present) in [
+        (false, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let mut out = table("id");
+        out["dataFlow"] = json!({"nodes":{
+            "a":feed("a.tbl","A","id"),
+            "s":{"type":"Select","alias":"S","inputNodes":["a"],
+                 "fields":[{"name":"id","dbfield":"ID","invalid":invalid,"isOriginalFieldInvalid":original}]}
+        }});
+        p.write("out.tbl", out);
+        let report = p.build(DB);
+        let expected = if present {
+            json!([["field:out.tbl|ID", "field:a.tbl|ID"]])
+        } else {
+            json!([])
+        };
+        assert_eq!(p.rows(DB, ORIGINS), expected, "{report}");
+        assert_eq!(report.contains(UNRESOLVED), !present, "{report}");
+    }
 }
 
 /// M5：使用本机分隔符发现子目录时，账本和对象 id 也必须对应。

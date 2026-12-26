@@ -90,9 +90,14 @@ impl ModelFields {
     pub fn column_named(&self, name: &str) -> Option<&str> {
         let exact = self.display_names.get(name).map(String::as_str);
         exact.or_else(|| self.column(name)).or_else(|| {
-            let mut names = self.names.iter();
-            let found = names.find(|(_, known)| known.to_lowercase() == name.to_lowercase())?;
-            Some(found.0.as_str())
+            // 只靠大小写折叠找列时，不能让 HashMap 的遍历顺序决定血缘。
+            let folded = name.to_lowercase();
+            let mut names = self
+                .names
+                .iter()
+                .filter(|(_, known)| known.to_lowercase() == folded);
+            let (key, _) = names.next()?;
+            names.next().is_none().then_some(key.as_str())
         })
     }
 

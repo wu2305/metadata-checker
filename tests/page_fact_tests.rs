@@ -454,6 +454,28 @@ fn what_the_user_sees_is_in_the_graph() {
     assert_eq!(settings("a3").get("confirmMsg"), None);
 }
 
+/// 目的：接口动作默认开成功提示、关失败提示。切换后只保留实际会显示的文字。
+#[test]
+fn web_api_messages_follow_the_action_defaults_and_switches() {
+    let project = Project::with_page(
+        "api-messages",
+        json!([button(json!([
+            {"id":"a1","actionType":"webAPI","url":"/a","successMsg":"ok","errorMsg":"off"},
+            {"id":"a2","actionType":"webAPI","url":"/b","successMsg":"off","errorMsg":"failed",
+              "showSuccessMsg":false,"showErrorMsg":true,"successCondition":"1=1","closeWhenSuccess":false}
+        ]))]),
+    );
+    let settings = |id: &str| project.meta(&action(id))["settings"].clone();
+    assert_eq!(settings("a1")["closeWhenSuccess"], true);
+    assert_eq!(settings("a2")["closeWhenSuccess"], false);
+    assert_eq!(settings("a1")["successMsg"], "ok");
+    assert_eq!(settings("a1").get("errorMsg"), None);
+    assert_eq!(settings("a2").get("successMsg"), None);
+    assert_eq!(settings("a2")["errorMsg"], "failed");
+    assert_eq!(settings("a2")["successCondition"], "1=1");
+    assert_eq!(settings("a2")["showSuccessMsg"], false);
+}
+
 /// 目的：`/项目名/…` 按绑定的项目名解析，与检出的文件夹叫什么、从哪一层扫描无关。
 #[test]
 fn absolute_paths_follow_the_project_name_not_the_folder() {
@@ -596,6 +618,23 @@ fn a_graph_older_than_its_files_is_recognised() {
     project.scan();
     std::fs::remove_file(project.sources().join(OTHER)).expect("remove page");
     assert!(!is_current(), "少了一个页面");
+}
+
+/// 目的：旧只读句柄的查询结果，不能由刚刚发布的新一代图替它证明有效。
+#[test]
+fn a_query_is_checked_against_the_generation_it_read() {
+    let project = Project::with_page("query-generation", json!([]));
+    let reader =
+        GrafeoQueryReader::open_active(&project.db(), Some(&project.binding)).expect("open");
+    let current = || {
+        ProjectIndexer::is_query_current(&project.sources(), &project.db(), &reader)
+            .expect("compare")
+    };
+    assert!(current());
+    project.write(OTHER, &page(json!([])));
+    project.scan();
+    assert!(ProjectIndexer::is_graph_current(&project.sources(), &project.db()).expect("new"));
+    assert!(!current());
 }
 
 /// 目的：每次构建都整份写一个图库；旧的要删，只留当前和上一代。

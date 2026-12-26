@@ -375,7 +375,6 @@ fn manifest_is_complete(manifest: &GrafeoCommitManifest) -> bool {
 }
 
 #[cfg(feature = "grafeo-store")]
-#[cfg(feature = "grafeo-store")]
 fn stable_digest_path(path: &Path) -> Result<String, GenerationError> {
     if path.is_file() {
         return Ok(stable_digest_bytes(&fs::read(path)?));
@@ -410,6 +409,7 @@ fn stable_digest_path(path: &Path) -> Result<String, GenerationError> {
     Ok(stable_digest_bytes(&payload))
 }
 
+#[cfg(feature = "grafeo-store")]
 fn commit_manifest(
     candidate: &Path,
     generation: u64,
@@ -438,12 +438,16 @@ fn commit_manifest(
         checkpoint_digest: stable_digest(&commit.checkpoint)?,
         ownership_ledger_digest,
         diagnostics_digest,
-        source_files_digest: Some(source_files_digest(
-            commit
-                .file_states
-                .iter()
-                .map(|(path, state)| (path.as_str(), state.file_hash.as_str())),
-        )?),
+        // 跳过坏文件时，文件状态是上次成功值，不能用来证明本代覆盖了全部输入。
+        source_files_digest: if crate::scanner::indexer::source_snapshot_complete(
+            &commit.scanner_entries,
+        ) {
+            Some(source_files_digest(commit.file_states.iter().map(
+                |(path, state)| (path.as_str(), state.file_hash.as_str()),
+            ))?)
+        } else {
+            None
+        },
         source_paths_digest: Some(source_paths_digest(
             commit.file_states.keys().map(String::as_str),
         )?),
@@ -721,6 +725,7 @@ pub fn grafeo_diagnostics_digest_with_fault(
     stable_digest(&(scanner_entries, scanner_deleted_paths, ownership_conflicts))
 }
 
+#[cfg(feature = "grafeo-store")]
 pub fn write_existing_grafeo_manifest(
     db_path: &Path,
     commit: &IndexCommit,
@@ -740,6 +745,7 @@ pub fn write_existing_grafeo_manifest(
     )
 }
 
+#[cfg(feature = "grafeo-store")]
 pub fn write_existing_grafeo_manifest_with_fault(
     db_path: &Path,
     commit: &IndexCommit,

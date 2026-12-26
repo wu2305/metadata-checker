@@ -3,7 +3,7 @@
 //! 跨页引用解析与未落表数据流的回归测试（真实语料 autocrm 暴露的两个建图阻塞缺陷）。
 //!
 //! 固定的行为：
-//! - `$TAPP:` 是**当前应用**目录，`$APP:` 是 `app/` 目录，`$ANA:` / `$DATA:` 是项目根的同级目录，
+//! - `$TAPP:` 是**当前应用**目录，`$APP:` 是 `app/` 目录，`$ANA:` / `$DATA:` 分别指向项目下的 `ana/` 和 `data/tables/`，
 //!   相对路径做 `..` 归一；
 //! - 解析不了的引用（未知前缀、绝对路径、越出项目根、目标不是 `.spg`、下标越界）
 //!   **不建边也不造 Page 节点**，并各记一条 `SCANNER_UNRESOLVED_REFERENCE`；
@@ -41,7 +41,7 @@ fn root_scoped_prefixes_resolve_outside_app_directories() {
             "app/销售.app/详情.spg",
         ),
         ("ana/看板.spg", "$ANA:/其他.spg", "ana/其他.spg"),
-        ("data/页.spg", "$DATA:/子/页.spg", "data/子/页.spg"),
+        ("data/页.spg", "$DATA:/子/页.spg", "data/tables/子/页.spg"),
         // 扫描根在项目根之上时，根从 ana/data 目录段推断
         (
             "xiaoshouyi/ana/看板.spg",
@@ -65,6 +65,41 @@ fn root_scoped_prefixes_resolve_outside_app_directories() {
         resolve_reference_target("ana/看板.spg", "$TAPP:/x.spg"),
         Err(ReferenceUnresolved::NoAppRoot { prefix: "$TAPP:" })
     );
+}
+
+/// 应用可以按目录分组，也可以嵌套。当前应用取最内层，跨模块引用锚定项目根。
+#[test]
+fn nested_apps_have_independent_application_and_project_roots() {
+    use metadata_checker::ui_sources::{TableIdentity, UiProject};
+    let project = UiProject::new([], [], TableIdentity::File, |_| Ok(vec![]));
+    let current = "sales/app/group/outer.app/inner.app/child/page.spg";
+    for (reference, expected) in [
+        (
+            "$TAPP:/local.spg",
+            "sales/app/group/outer.app/inner.app/local.spg",
+        ),
+        (
+            "$tapp:/local.spg",
+            "sales/app/group/outer.app/inner.app/local.spg",
+        ),
+        (
+            "$APP:/other.app/target.spg",
+            "sales/app/other.app/target.spg",
+        ),
+        ("$ANA:/dash.spg", "sales/ana/dash.spg"),
+        ("$data:/record.spg", "sales/data/tables/record.spg"),
+    ] {
+        assert_eq!(
+            project.resolve_path(current, reference).expect("path"),
+            expected,
+            "{reference}"
+        );
+        assert_eq!(
+            resolve_reference_target(current, reference),
+            Ok(expected.to_string()),
+            "{reference}"
+        );
+    }
 }
 
 /// 各前缀与相对路径的展开结果（对照真实语料确认过的语义）。
@@ -492,7 +527,7 @@ fn old_format_fingerprint_forces_a_rescan_after_a_semantics_change() -> anyhow::
     let current = states.get("a.spg").expect("a.spg 的文件状态").clone();
     assert_eq!(
         &current.file_hash[..4],
-        "s16-",
+        "s17-",
         "指纹应带扫描语义版本: {}",
         current.file_hash
     );
@@ -503,7 +538,7 @@ fn old_format_fingerprint_forces_a_rescan_after_a_semantics_change() -> anyhow::
 
     let mut legacy = states.clone();
     legacy.get_mut("a.spg").expect("a.spg").file_hash =
-        current.file_hash["s16-".len()..].to_string();
+        current.file_hash["s17-".len()..].to_string();
     let plan = ProjectIndexer::diff_file_states(&files, &legacy, &project_dir, &provider)?;
     assert_eq!(plan.dirty.len(), 1, "旧格式指纹 = 脏，需要按新规则重扫");
 
