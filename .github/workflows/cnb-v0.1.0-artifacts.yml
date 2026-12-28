@@ -1,4 +1,4 @@
-name: Build v0.1.0 for CNB
+name: Build v0.1.0 Linux musl for CNB
 on:
   push:
     branches: ['release-build/v0.1.0']
@@ -25,12 +25,6 @@ jobs:
           - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-musl
             asset: linux-arm64
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            asset: macos-arm64
-          - runner: windows-2025
-            target: x86_64-pc-windows-msvc
-            asset: windows-amd64
     steps:
       - uses: actions/checkout@v7
         with:
@@ -50,11 +44,19 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y musl-tools
-          printf '%s\n' 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc' 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc' 'CC_x86_64_unknown_linux_musl=musl-gcc' 'CC_aarch64_unknown_linux_musl=musl-gcc' >> "$GITHUB_ENV"
+          sudo apt-get install -y musl-tools clang
+          printf '%s\n' 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=clang' 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=clang' 'CC_x86_64_unknown_linux_musl=musl-gcc' 'CC_aarch64_unknown_linux_musl=musl-gcc' >> "$GITHUB_ENV"
       - name: Build exact source
         shell: bash
         run: cargo +1.100.0 build --release --locked --bin metadata-checker --target '${{ matrix.target }}'
+      - name: Verify standalone ELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/${{ matrix.target }}/release/metadata-checker"
+          file "$binary"
+          if readelf -l "$binary" | grep -q 'INTERP'; then echo 'Unexpected dynamic interpreter'; exit 1; fi
+          if readelf -d "$binary" | grep -q 'NEEDED'; then echo 'Unexpected shared-library dependency'; exit 1; fi
       - name: Native smoke and package
         shell: python
         env:
