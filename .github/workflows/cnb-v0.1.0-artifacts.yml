@@ -1,0 +1,111 @@
+name: Build v0.1.0 for CNB
+on:
+  push:
+    branches: ['release-build/v0.1.0']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  SOURCE_SHA: 3a842b012d5eb43c22dae1f276b87913ae010256
+  VERSION: 0.1.0
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+jobs:
+  native-release:
+    name: ${{ matrix.asset }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            asset: linux-amd64
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: linux-arm64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            asset: macos-arm64
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            asset: windows-amd64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Confirm source and Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          rustup toolchain install 1.100.0 --profile minimal --target '${{ matrix.target }}'
+          rustc +1.100.0 --version
+          cargo +1.100.0 --version
+      - name: Install Linux musl linker
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          printf '%s\n' 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc' 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc' 'CC_x86_64_unknown_linux_musl=musl-gcc' 'CC_aarch64_unknown_linux_musl=musl-gcc' >> "$GITHUB_ENV"
+      - name: Build exact source
+        shell: bash
+        run: cargo +1.100.0 build --release --locked --bin metadata-checker --target '${{ matrix.target }}'
+      - name: Native smoke and package
+        shell: python
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          import hashlib, json, os, pathlib, platform, subprocess, tarfile, tempfile, zipfile
+          target, asset, version = (os.environ[k] for k in ('TARGET', 'ASSET', 'VERSION'))
+          exe_name = 'metadata-checker.exe' if os.name == 'nt' else 'metadata-checker'
+          exe = pathlib.Path('target', target, 'release', exe_name).resolve()
+          assert exe.is_file()
+          assert subprocess.check_output([str(exe), '--version'], text=True).strip() == f'metadata-checker {version}'
+          schema = json.loads(subprocess.check_output([str(exe), '--graph-schema'], text=True, encoding='utf-8'))
+          assert isinstance(schema, dict) and schema
+          with tempfile.TemporaryDirectory(prefix='mc-release-') as folder:
+              root = pathlib.Path(folder)
+              project = root / 'project'
+              table_dir = project / 'data' / 'tables'
+              table_dir.mkdir(parents=True)
+              (table_dir / 'release_smoke.tbl').write_text(json.dumps({"version":"1.0","name":"release_smoke","dimensions":[{"name":"amount","dataType":"C"}]}), encoding='utf-8')
+              graph = root / 'smoke.grafeo'
+              base = [str(exe), '--graph-db-path', str(graph), '--project-ref', 'release-smoke']
+              build = subprocess.run(base + ['--project-dir', str(project), '--build-graph'], capture_output=True, text=True, encoding='utf-8', check=True)
+              build_report = json.loads(build.stdout)
+              assert build_report['node_count'] > 0, build_report
+              result = json.loads(subprocess.check_output(base + ['--gql', 'MATCH (n:Node) RETURN n.id', '--gql-max-rows', '1000'], text=True, encoding='utf-8'))
+              assert result['row_count'] > 0 and not result['truncated'], result
+              empty = json.loads(subprocess.check_output(base + ['--gql', "MATCH (n:Node) WHERE n.id = '__nonexistent_release_smoke__' RETURN n.id"], text=True, encoding='utf-8'))
+              assert empty['row_count'] == 0 and not empty['truncated'], empty
+              wrong = subprocess.run([str(exe),'--graph-db-path',str(graph),'--project-ref','different','--gql','MATCH (n:Node) RETURN n.id'],capture_output=True,text=True,encoding='utf-8')
+              assert wrong.returncode != 0 and 'GRAPH_PROJECT_BINDING_MISMATCH' in (wrong.stdout + wrong.stderr), (wrong.returncode,wrong.stdout,wrong.stderr)
+          dist = pathlib.Path('dist')
+          dist.mkdir()
+          name = f'metadata-checker-v{version}-{asset}' + ('.zip' if os.name == 'nt' else '.tar.gz')
+          archive = dist / name
+          if os.name == 'nt':
+              with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as out: out.write(exe,exe_name)
+          else:
+              with tarfile.open(archive,'w:gz') as out: out.add(exe,arcname=exe_name)
+          sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+          (dist / (name + '.sha256')).write_text(f'{sha}  {name}\n',encoding='ascii')
+          (dist / (name + '.build-info.json')).write_text(json.dumps({
+              'source_sha':os.environ['SOURCE_SHA'],'version':version,'target':target,
+              'host':platform.platform(),'machine':platform.machine(),'sha256':sha,
+              'smoke':['version','graph-schema','synthetic-build','known-rows','empty-result','binding-mismatch']
+          },indent=2)+'\n',encoding='utf-8')
+          print(name,sha)
+      - name: Upload verified package
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
