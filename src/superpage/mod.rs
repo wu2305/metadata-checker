@@ -85,7 +85,7 @@ pub fn parse_superpage_with_unique_ids(
 pub fn parse_superpage(path: &Path) -> Result<SuperPageMetadata> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read file: {}", path.display()))?;
-    let raw_value: serde_json::Value = serde_json::from_str(&content)
+    let raw_value: serde_json::Value = crate::metadata_json::parse(content.as_bytes())
         .with_context(|| format!("Failed to parse JSON from: {}", path.display()))?;
     parse_superpage_from_value(raw_value)
 }

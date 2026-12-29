@@ -74,7 +74,7 @@ impl ParsedContent {
         let value = match &self.content {
             MetadataContent::Json(v) => Arc::clone(v),
             MetadataContent::Text(t) => {
-                Arc::new(serde_json::from_str::<Value>(t).with_context(|| {
+                Arc::new(crate::metadata_json::parse(t.as_bytes()).with_context(|| {
                     format!(
                         "Failed to parse JSON text from: {}",
                         self.source.source_path
@@ -82,7 +82,7 @@ impl ParsedContent {
                 })?)
             }
             MetadataContent::Bytes(b) => {
-                Arc::new(serde_json::from_slice::<Value>(b).with_context(|| {
+                Arc::new(crate::metadata_json::parse(b).with_context(|| {
                     format!(
                         "Failed to parse JSON bytes from: {}",
                         self.source.source_path

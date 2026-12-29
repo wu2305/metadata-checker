@@ -49,6 +49,18 @@ const TEMPLATE_KEYS: [&str; 2] = ["resPathExp", "fileNameExp"];
 /// 不按数据上下文解释裸名称，也不报告对不上的名称。
 const LOOSE_KEYS: [&str; 4] = ["propertyValue", "comment", "earliest", "latest"];
 
+/// 上传组件（以及富文本的附件）写入的列；`moreFields` 里还可以再列几列。
+const UPLOAD_COLUMN_KEYS: [&str; 5] = [
+    "fileId",
+    "fileName",
+    "fileSize",
+    "modifyTime",
+    "fileContent",
+];
+
+/// 签名组件写入的列。
+const SIGN_COLUMN_KEYS: [&str; 2] = ["contentField", "modifyTimeField"];
+
 /// 引用写在哪个对象上。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ReferenceOwner {
@@ -174,6 +186,25 @@ impl PageReferences {
     }
 }
 
+impl PageReferences {
+    /// 组件除 `submitField` 之外写入的 `(组件 id, 数据源, 列)`。
+    pub fn component_writes(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.found.iter().filter_map(|reference| {
+            match (&reference.owner, &reference.target, reference.usage) {
+                (
+                    ReferenceOwner::Component(owner),
+                    ReferenceTarget::Model {
+                        source,
+                        field: Some(field),
+                    },
+                    ReferenceUse::Write,
+                ) => Some((owner.as_str(), source.as_str(), field.as_str())),
+                _ => None,
+            }
+        })
+    }
+}
+
 /// 收集一个页面里组件与动作写到的全部引用。
 ///
 /// 数据源自己的过滤条件不在这里：它们是 Condition 节点，见 [`crate::conditions`]。
@@ -182,6 +213,7 @@ pub fn page_references(meta: &SuperPageMetadata) -> PageReferences {
         sources: meta.sources.iter().map(|s| s.id.as_str()).collect(),
         components: meta.components.iter().map(|c| c.id.as_str()).collect(),
         params: meta.params.iter().map(|p| p.id.as_str()).collect(),
+        written: HashSet::new(),
         result: PageReferences::default(),
     };
     if let Some(canvas) = meta.raw.get("canvas") {
@@ -372,6 +404,8 @@ struct Collector<'v> {
     sources: HashSet<&'v str>,
     components: HashSet<&'v str>,
     params: HashSet<&'v str>,
+    /// 已经作为写入的列名收集过的位置，不再按读取解释。
+    written: HashSet<String>,
     result: PageReferences,
 }
 
@@ -405,6 +439,7 @@ impl<'v> Collector<'v> {
             });
             scope.action = Some(object);
             self.field_writes(object, path, &scope);
+            self.key_reads(object, path, &scope);
         } else if !NON_COMPONENT_CONTAINER_KEYS.contains(&key)
             && let (Some(id), Some(_)) = (text("id"), text("type"))
             && self.components.contains(id)
@@ -416,6 +451,9 @@ impl<'v> Collector<'v> {
                 .filter_map(|name| object.get(*name))
                 .find_map(|value| self.first_source(value));
             scope.data_set = own_data_set.or(outer.data_set);
+            if let Some(source) = own_data_set {
+                self.component_writes(object, source, path, &scope);
+            }
         }
         for (name, child) in object {
             // `value` 装的是不是表达式由并列的 `valueType` 说明；动作链接的 `data` 恒为表达式。
@@ -472,6 +510,81 @@ impl<'v> Collector<'v> {
             .find(|name| self.sources.contains(name))
     }
 
+    /// 上传、富文本、签名组件把结果拆开写进 `dataSet` 的几列：列名单独写在各自的属性里，
+    /// 平台编译页面时把它们逐个补全成提交字段。
+    fn component_writes(
+        &mut self,
+        component: &'v Map<String, Value>,
+        source: &'v str,
+        path: &str,
+        scope: &Scope<'v>,
+    ) {
+        let kind = component.get("type").and_then(Value::as_str);
+        let checked = |key: &str| match component.get(key) {
+            Some(Value::Bool(on)) => *on,
+            Some(Value::String(text)) => text == "true",
+            _ => false,
+        };
+        let keys = match kind {
+            Some("upload") => &UPLOAD_COLUMN_KEYS[..],
+            // 富文本只有打开「附件上传」才写附件表
+            Some("richtextinput") if checked("attachUploadEnable") => &UPLOAD_COLUMN_KEYS[..],
+            Some("signinput") => &SIGN_COLUMN_KEYS[..],
+            _ => return,
+        };
+        let more = component.get("moreFields").and_then(Value::as_array);
+        let more = more.filter(|_| kind != Some("signinput"));
+        let named = keys
+            .iter()
+            .map(|key| (*key, format!("{path}.{key}"), component.get(*key)));
+        let listed = more
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, entry)| {
+                let path = format!("{path}.moreFields[{index}].name");
+                ("moreFields", path, entry.get("name"))
+            });
+        for (key, path, column) in named.chain(listed) {
+            let Some(written) = column.and_then(Value::as_str) else {
+                continue;
+            };
+            let own = |rest: &'v str| rest.strip_prefix('.');
+            let column = written.strip_prefix(source).and_then(own);
+            let column = column.unwrap_or(written).trim();
+            if !column.is_empty() {
+                let target = model_field(source, column);
+                self.push(target, ReferenceUse::Write, (key, written, &path), scope);
+                self.written.insert(path);
+            }
+        }
+    }
+
+    /// 按主键定位行的动作：主键列决定碰到哪些行。开关没有打开的已经去掉，
+    /// 见 [`crate::superpage::switches`]。
+    fn key_reads(&mut self, action: &'v Map<String, Value>, path: &str, scope: &Scope<'v>) {
+        let source = action.get("dataSet").and_then(|set| self.first_source(set));
+        let keys = action
+            .get("primaryKeyFieldValues")
+            .and_then(Value::as_array);
+        let (Some(source), Some(keys)) = (source, keys) else {
+            return;
+        };
+        for (index, key) in keys.iter().enumerate() {
+            let column = key.get("name").and_then(Value::as_str).unwrap_or_default();
+            if !column.trim().is_empty() {
+                let path = format!("{path}.primaryKeyFieldValues[{index}].name");
+                let place = ("primaryKeyFieldValues", column, path.as_str());
+                self.push(
+                    model_field(source, column),
+                    ReferenceUse::Read,
+                    place,
+                    scope,
+                );
+            }
+        }
+    }
+
     /// 导入、复制类动作按字段对应关系写目标数据集；对应关系拆在几个属性里，单看一个值认不出。
     fn field_writes(&mut self, action: &'v Map<String, Value>, path: &str, scope: &Scope<'v>) {
         if !matches!(scope.action_type(), "copyDataTo" | "importData") {
@@ -498,6 +611,9 @@ impl<'v> Collector<'v> {
 
     fn text(&mut self, text: &str, key: &str, path: &str, scope: &Scope<'v>) {
         self.result.read.insert(path.to_string());
+        if self.written.contains(path) {
+            return;
+        }
         let place = (key, text, path);
         // `operator` 的值是 `=`、`=~` 这样的比较符。
         if let Some(expression) = text.strip_prefix('=')

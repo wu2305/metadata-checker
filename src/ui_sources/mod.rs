@@ -500,7 +500,7 @@ pub fn parse(project: &UiProject<'_>, path: &str, content: &[u8]) -> Result<UiDo
     let kind = UiKind::from_path(&path)
         .with_context(|| format!("{path} is not a dashboard, report or portal"))?;
     let mut value: Value =
-        serde_json::from_slice(content).with_context(|| format!("invalid JSON in {path}"))?;
+        crate::metadata_json::parse(content).with_context(|| format!("invalid JSON in {path}"))?;
     if !value.is_object() {
         anyhow::bail!("{path} must have a JSON object root");
     }

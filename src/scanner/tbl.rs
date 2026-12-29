@@ -16,7 +16,7 @@ pub(super) fn parse_table_metadata(rel_path: &str, content: &str) -> Result<serd
     if content.trim().is_empty() {
         bail!("Table metadata file {rel_path} is empty (not a valid table definition)");
     }
-    let value: serde_json::Value = serde_json::from_str(content)
+    let value: serde_json::Value = crate::metadata_json::parse(content.as_bytes())
         .with_context(|| format!("Failed to parse table metadata JSON for {rel_path}"))?;
     if !value.is_object() {
         bail!("Table metadata file {rel_path} must have a JSON object root");

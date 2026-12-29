@@ -20,6 +20,7 @@ use crate::superpage::ActionEnabled;
 use anyhow::{Context, Result};
 use grid::Grid;
 use serde_json::{Map, Value};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -260,8 +261,23 @@ impl Parser<'_, '_> {
                 continue;
             };
             let json_path = format!("sources[{index}]");
+            // 与 `.spg` 页面相同：重复的 id 编号，原 id 留给第一个，引用指的就是它
+            let mut unique = id.to_string();
+            let mut number = 1;
+            while self.sources.contains_key(&unique.to_lowercase()) {
+                number += 1;
+                unique = format!("{id}@{number}");
+            }
+            if number > 1 {
+                self.document.report(
+                    &json_path,
+                    format!("source id {id} is used more than once; references use the first one"),
+                );
+            }
+            let id = unique.as_str();
             let fields = self.read_source_model(id, source, &json_path)?;
-            let mut custom_fields = HashMap::new();
+            let mut custom_fields: HashMap<String, String> = HashMap::new();
+            let mut repeats: HashMap<&str, usize> = HashMap::new();
             for (number, field) in items(source, "customFields").enumerate() {
                 let (Some(column), Some(raw)) = (text(field, "dbfield"), text(field, "exp")) else {
                     continue;
@@ -270,9 +286,22 @@ impl Parser<'_, '_> {
                 if let Some(name) = text(field, "name") {
                     site.attributes.insert("caption".to_string(), name.into());
                 }
-                let local = format!("{id}#customFields.{column}#0");
+                let repeat = repeats.entry(column).or_default();
+                let local = format!("{id}#customFields.{column}#{repeat}");
+                *repeat += 1;
                 let field_path = format!("{json_path}.customFields[{number}].exp");
-                custom_fields.insert(column.to_lowercase(), local.clone());
+                // 列名重复时说不清引用指哪一个，取第一个并报告；每个公式仍各有节点
+                match custom_fields.entry(column.to_lowercase()) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(local.clone());
+                    }
+                    Entry::Occupied(_) => self.document.report(
+                        &field_path,
+                        format!(
+                            "source {id} defines the custom field {column} more than once; references use the first one"
+                        ),
+                    ),
+                }
                 self.push(&site, Purpose::CustomField, local, raw, &field_path);
             }
             self.sources.insert(

@@ -93,7 +93,7 @@ fn parse_page_file(file_path: &std::path::Path, page_path: &str) -> PageFileMeta
     let Ok(content) = std::fs::read_to_string(file_path) else {
         return metadata;
     };
-    let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&content) else {
+    let Ok(json_val) = crate::metadata_json::parse(content.as_bytes()) else {
         return metadata;
     };
 

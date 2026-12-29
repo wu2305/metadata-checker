@@ -13,6 +13,17 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
+/// 平台给每个数据源加上的分页取值，不是表里的列；平台比较时不区分大小写。
+const PAGING_VALUES: [&str; 7] = [
+    "rowCount__",
+    "totalRowCount__",
+    "totalPageCount__",
+    "pageIndex__",
+    "pageSize__",
+    "hasNextPage__",
+    "hasPreviousPage__",
+];
+
 /// 数据源指向的表文件。
 pub(super) struct SourceTable {
     pub(super) target: ModelTarget,
@@ -245,7 +256,10 @@ impl PageSources {
 
     /// `written` 是引用里写的列名。
     pub(super) fn column(&self, source: &str, written: &str) -> Column<'_> {
-        if matches!(written, "*" | "totalRowCount__") || written.starts_with('$') {
+        let is_paging = PAGING_VALUES
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(written));
+        if written == "*" || is_paging || written.starts_with('$') {
             return Column::Computed;
         }
         let Some(columns) = self.fields_of(source) else {

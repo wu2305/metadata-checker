@@ -302,7 +302,7 @@ A component's expression reads a model field.
 
 ### Writes
 
-A component's submitField binds the component to a model field it writes.
+A component writes a model field: the one its submitField names, or one of the columns an upload, signature or rich-text component stores its result in.
 
 - endpoints: Component -> Model
 - field_path: always set (<model>.<field> that is written.)
@@ -314,20 +314,23 @@ A component's submitField binds the component to a model field it writes.
   - `source_expr` (string): Expression text the edge was derived from.
   - `target_model` (string): Model the edge refers to.
   - `target_field` (string): Field the edge refers to.
+  - `source_field` (string): The property that names the column, on the columns of upload, signature and rich-text components.
+  - `json_path` (string): Where in the page JSON that property is.
 - produced by:
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A component with properties.submitField of the form model.field: Component -> Model through add_model_write_with_scope (which also adds the field-level FieldWrite edge).
-- when absent: Only components with a submitField produce it.
+  - `scanner/spg/references.rs::link_references`: The columns of its dataSet that an upload component writes (fileId, fileName, fileSize, modifyTime, fileContent and each moreFields[].name), a richtextinput with attachUploadEnable (the same properties, for its attachments) or a signinput (contentField, modifyTimeField): one edge per property. source_field says which property names the column.
+- when absent: Only components with a submitField, and upload, richtextinput and signinput components with a dataSet, produce it.
 
 ### FieldWrite
 
-Field-level edge written next to a model-level one by the same actor: a component's submitField, or an action. Despite the name it is not always a write: meta.operation says which (Writes, ActionWrites, ActionValidates, ActionLoadsData).
+Field-level edge written next to a model-level one by the same actor: a component's submitField or one of its upload columns (see Writes), or an action. Despite the name it is not always a write: meta.operation says which (Writes, ActionWrites, ActionValidates, ActionLoadsData).
 
 - endpoints: Action -> Field; Component -> Field
 - field_path: always set (<model>.<field> that is written, validated or loaded; <model>.* for ActionLoadsData.)
 - meta keys:
   - `actor_kind` (string): component | action.
   - `actor_id` (string): Id of the actor.
-  - `operation` (string): Writes (component submitField), ActionWrites, ActionValidates or ActionLoadsData: the model-level edge type written next to this one. Filter on it before calling the edge a write.
+  - `operation` (string): Writes (component), ActionWrites, ActionValidates or ActionLoadsData: the model-level edge type written next to this one. Filter on it before calling the edge a write.
   - `reason` (string): Why the edge exists.
   - `trigger` (string): Action trigger, on action actors.
   - `source_expr` (string): Value expression, when the write has one.
@@ -385,7 +388,7 @@ An action reads a model or field (as a query input, a link parameter value or a 
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A link action's data entries: expressions in parameter values.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A setParamValue action's params: expressions in parameter values.
   - `scanner/ui.rs::process_ui_document`: Any expression inside an action on a dashboard or report; and exportData, which reads the component or sheet it exports.
-  - `scanner/spg/references.rs::link_references`: Every other place in an action that names a page source, a component, a parameter, a user property or a system variable, for all action types: the target is that field, model, component or symbol.
+  - `scanner/spg/references.rs::link_references`: Every other place in an action that names a page source, a component, a parameter, a user property or a system variable, for all action types: the target is that field, model, component or symbol. An action that finds its rows by key also reads the key columns (source_field primaryKeyFieldValues).
 - when absent: Only expressions that reference a model or field produce it.
 
 ### ActionNavigates

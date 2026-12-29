@@ -330,6 +330,259 @@ fn updates_and_deletes_say_which_rows() {
     );
 }
 
+/// 目的：上传、签名、富文本附件把结果拆开写进几列，「谁写了这一列」必须查得到它们，提交动作
+/// 也要包括这些列；写法以 `moreFields` 里的列名和各属性为准，没打开的附件上传不算。
+#[test]
+fn uploads_and_signatures_write_their_columns() {
+    let project = Project::with_page(
+        "uploads",
+        json!([
+            {"id": "input1", "type": "input", "submitField": "model1.status"},
+            {"id": "upload1", "type": "upload", "submitData": true, "dataSet": "model2",
+             "fileId": "id", "fileContent": "model2.total", "fileName": "",
+             "moreFields": [{"name": "owner", "valueType": "exp", "value": "input1.value"}]},
+            {"id": "upload2", "type": "upload", "submitData": false, "dataSet": "model1",
+             "fileId": "id", "moreFields": true},
+            {"id": "sign1", "type": "signinput", "dataSet": "model1", "contentField": "amount"},
+            {"id": "rich1", "type": "richtextinput", "submitField": "model1.amount",
+             "attachUploadEnable": false, "dataSet": "model2", "fileId": "id"},
+            button(json!([
+                {"id": "a1", "actionType": "submitData"},
+                {"id": "a2", "actionType": "submitData", "submitRange": "component",
+                 "submitComponent": ["upload1"]}
+            ]))
+        ]),
+    );
+    // 页面里的数据源字段与它背后的表列各有一条边，这里看表列
+    let writes = |owner: String| -> BTreeSet<String> {
+        let links = project.links(&owner).into_iter();
+        links
+            .filter_map(|link| {
+                Some(
+                    link.strip_prefix("FieldWrite field:data/tables/")?
+                        .to_string(),
+                )
+            })
+            .collect()
+    };
+    let upload = set(&["archive.tbl|id", "archive.tbl|total", "archive.tbl|owner"]);
+    assert_eq!(writes(component("upload1")), upload);
+    assert_eq!(writes(component("upload2")), set(&["orders.tbl|id"]));
+    assert_eq!(writes(component("sign1")), set(&["orders.tbl|amount"]));
+    assert_eq!(writes(component("rich1")), set(&["orders.tbl|amount"]));
+    // 说明为什么写：组件整体读数据集、依赖输入框，但不「读」它写的列
+    let links = project.links(&component("upload1"));
+    assert!(links.contains("Writes model:data/tables/archive.tbl"));
+    assert!(
+        links.contains(
+            &format!("DependsOn {}", component("input1")).replace(&format!("{PAGE}|"), "")
+        )
+    );
+    assert!(
+        !links.iter().any(|link| link.starts_with("Reads field:")),
+        "{links:?}"
+    );
+
+    let mut all = upload.clone();
+    // `upload2` 不参与提交
+    all.extend(set(&["orders.tbl|status", "orders.tbl|amount"]));
+    assert_eq!(writes(action("a1")), all);
+    assert_eq!(writes(action("a2")), upload);
+    assert!(
+        project
+            .diagnostics()
+            .iter()
+            .all(|(_, entry)| { !entry.contains("SCANNER_UN") }),
+        "{:?}",
+        project.diagnostics()
+    );
+}
+
+/// 目的：重置几个组件时，不写任何列的那个也要连上，不因为别的组件写列而漏掉。
+#[test]
+fn resetting_components_keeps_the_ones_without_a_column() {
+    let project = Project::with_page(
+        "reset",
+        json!([
+            {"id": "input1", "type": "input"},
+            {"id": "upload1", "type": "upload", "dataSet": "model2", "fileId": "id"},
+            button(json!([{"id": "a1", "actionType": "resetData",
+                           "submitComponent": ["input1", "upload1"]}]))
+        ]),
+    );
+    let links = project.links(&action("a1"));
+    assert!(links.contains("ActionLoadsData comp:input1"), "{links:?}");
+    let table = "ActionLoadsData model:data/tables/archive.tbl";
+    assert!(links.contains(table), "{links:?}");
+}
+
+/// 目的：上传组件写了表里没有的列时要报告，不能悄悄漏掉。
+#[test]
+fn an_upload_column_missing_from_the_table_is_reported() {
+    let project = Project::with_page(
+        "upload-missing",
+        json!([{"id": "upload1", "type": "upload", "dataSet": "model2", "fileId": "gone"}]),
+    );
+    let entry = &project.diagnostics()[0].1;
+    assert!(entry.contains("has no column gone"), "{entry}");
+}
+
+/// 目的：按主键更新、删除时，靠哪一列找到行必须能从列查到；没有用上的主键设置不算。
+#[test]
+fn actions_that_find_rows_by_key_read_the_key_column() {
+    let keys = json!([{"name": "id", "value": "param1", "valueType": "exp"}]);
+    let project = Project::with_page(
+        "key-reads",
+        json!([button(json!([
+            {"id": "a1", "actionType": "deleteData", "dataSet": "model2",
+             "dataRange": "primaryKey", "primaryKeyFieldValues": keys},
+            {"id": "a2", "actionType": "deleteData", "dataSet": "model2",
+             "dataRange": "checked", "primaryKeyFieldValues": keys}
+        ]))]),
+    );
+    let key = "ActionReads field:data/tables/archive.tbl|id";
+    assert!(project.links(&action("a1")).contains(key));
+    assert!(!project.links(&action("a2")).contains(key));
+}
+
+/// 目的：分页取值由平台提供，不是表里的列；报告它们只会把真正的错误淹没。
+#[test]
+fn paging_values_are_not_reported_as_missing_columns() {
+    let project = Project::with_page(
+        "paging",
+        json!([{"id": "text1", "type": "text",
+                "value": "${model1.rowCount__} ${model1.hasNextPage__} ${model1.gone}"}]),
+    );
+    let entry = &project.diagnostics()[0].1;
+    assert!(entry.contains("no column gone"), "{entry}");
+    assert!(!entry.contains("no column rowCount__"), "{entry}");
+    assert!(!entry.contains("no column hasNextPage__"), "{entry}");
+}
+
+/// 目的：一个名称或内容古怪的文件不能让整个项目建不成图，也不能不声不响地不见了；
+/// 修好以后要能照常读到。
+#[cfg(unix)]
+#[test]
+fn odd_files_are_reported_one_by_one_and_do_not_stop_the_scan() {
+    let project = Project::new("odd-files");
+    let content = page(json!([{"id": "input1", "type": "input", "submitField": "model1.status"}]));
+    project.write(PAGE, &content);
+    for path in [
+        "app/a.app/x|y.spg",
+        "app/b|c.app/page.spg",
+        "app/a.app/x|y.action.ts",
+        "app/a.app/x\\y.spg",
+        "app/a.app/LOUD.SPG",
+    ] {
+        project.write(path, &content);
+    }
+    project.write_text("app/a.app/list.spg", "[]");
+    let link = |target: &str, path: &str| {
+        std::os::unix::fs::symlink(target, project.sources().join(path)).expect("link");
+    };
+    link("/nonexistent", "data/tables/gone.tbl");
+    link("..", "app/loop");
+    project.scan();
+    let mut odd = vec![
+        "app/a.app/LOUD.SPG",
+        "app/a.app/list.spg",
+        "app/a.app/x\\y.spg",
+        "app/a.app/x|y.action.ts",
+        "app/a.app/x|y.spg",
+        "app/b|c.app/page.spg",
+        "app/loop",
+        "data/tables/gone.tbl",
+    ];
+    assert_eq!(project.skipped(), odd);
+    let pages = "MATCH (n:Node) WHERE n.node_type = 'Page' RETURN n.id";
+    assert_eq!(
+        project.rows(pages),
+        vec![vec![json!(format!("page:{PAGE}"))]]
+    );
+
+    // 没有新的变化时，报告仍在
+    project.scan();
+    assert_eq!(project.skipped(), odd);
+
+    let folder = project.sources().join("app/a.app");
+    std::fs::rename(folder.join("LOUD.SPG"), folder.join("loud.spg")).expect("rename");
+    std::fs::remove_file(project.sources().join("app/loop")).expect("remove link");
+    project.scan();
+    odd.retain(|path| !["app/a.app/LOUD.SPG", "app/loop"].contains(path));
+    assert_eq!(project.skipped(), odd);
+    assert_eq!(project.rows(pages).len(), 2);
+}
+
+/// 目的：平台自己读得出来的文件（带 BOM、说明文字里有半个表情符号）不能整个丢掉，表、页面、
+/// 看板都一样。
+#[test]
+fn files_the_platform_can_read_are_read() {
+    let project = Project::new("tolerant");
+    let table = r#"{"dimensions": [{"name": "id", "dbfield": "id", "desc": "\ud83d"}]}"#;
+    project.write_text("data/tables/orders.tbl", &format!("\u{feff}{table}"));
+    let content = page(json!([
+        {"id": "input1", "type": "input", "submitField": "model1.id", "desc": "half"}
+    ]));
+    let content = content.to_string().replace("half", "\\ud83d");
+    project.write_text(PAGE, &format!("\u{feff}{content}"));
+    let dash = json!({
+        "sources": [{"id": "model1", "path": "$DATA:/orders.tbl"}],
+        "canvas": {"id": "canvas", "type": "canvas", "components": [
+            {"id": "kpi1", "type": "kpi",
+             "dataDefinitions": {"measure": [{"id": "m1", "exp": "model1.id"}]}}
+        ]}
+    });
+    project.write_text("ana/board.dash", &format!("\u{feff}{dash}"));
+    project.scan();
+    assert_eq!(project.skipped(), Vec::<String>::new());
+    let users = "MATCH (a:Node)-[r]->(b:Node) WHERE b.id = 'field:data/tables/orders.tbl|id' \
+                 AND a.node_type IN ['Component', 'Condition'] RETURN a.id";
+    let users = json!(project.rows(users)).to_string();
+    assert!(
+        users.contains("input1") && users.contains("kpi1"),
+        "{users}"
+    );
+}
+
+/// 目的：看板里重复的数据源 id、同一数据源里重名的自定义字段要各有节点并报告，不能让整个项目
+/// 建不成图。
+#[test]
+fn repeated_names_on_a_dashboard_are_reported() {
+    let project = Project::new("repeated-names");
+    let field = |exp: &str| json!({"name": "rate", "dbfield": "RATE", "exp": exp});
+    let source = |exps: [&str; 2]| json!({"id": "model1", "path": "$DATA:/orders.tbl", "customFields": exps.map(field)});
+    project.write(
+        "ana/board.dash",
+        &json!({
+            "sources": [source(["amount", "status"]), source(["id", "status"])],
+            "canvas": {"id": "canvas", "type": "canvas"}
+        }),
+    );
+    project.scan();
+    let entry = &project.diagnostics()[0].1;
+    for problem in [
+        "source model1 defines the custom field RATE more than once",
+        "source id model1 is used more than once",
+    ] {
+        assert!(entry.contains(problem), "{entry}");
+    }
+    let nodes = project
+        .rows("MATCH (n:Node) WHERE n.id CONTAINS '#customFields.RATE#' RETURN n.id ORDER BY n.id");
+    let nodes = nodes.iter().map(|row| row[0].as_str().expect("id"));
+    let names: Vec<_> = nodes
+        .map(|id| id.rsplit('|').next().expect("name"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "model1#customFields.RATE#0",
+            "model1#customFields.RATE#1",
+            "model1@2#customFields.RATE#0",
+            "model1@2#customFields.RATE#1",
+        ]
+    );
+}
+
 /// 目的：参数由谁赋值要能从图里查到，包括接口返回值、识别结果和内嵌页面。
 #[test]
 fn every_writer_of_a_parameter_is_linked() {
