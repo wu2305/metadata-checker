@@ -13,6 +13,7 @@ use std::path::Path;
 ///
 /// 表达式引用解析：识别组件值引用、模型字段引用、页面参数引用等。
 mod component_ids;
+pub(crate) mod page_names;
 mod raw_types;
 pub(crate) mod switches;
 pub(crate) use component_ids::{check_ids, components_by_id};
@@ -85,7 +86,7 @@ pub fn parse_superpage_with_unique_ids(
 pub fn parse_superpage(path: &Path) -> Result<SuperPageMetadata> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read file: {}", path.display()))?;
-    let raw_value: serde_json::Value = serde_json::from_str(&content)
+    let raw_value: serde_json::Value = crate::metadata_json::parse(content.as_bytes())
         .with_context(|| format!("Failed to parse JSON from: {}", path.display()))?;
     parse_superpage_from_value(raw_value)
 }

@@ -20,6 +20,7 @@ use crate::superpage::ActionEnabled;
 use anyhow::{Context, Result};
 use grid::Grid;
 use serde_json::{Map, Value};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -255,13 +256,36 @@ impl Parser<'_, '_> {
     }
 
     fn read_sources(&mut self, content: &Value) -> Result<()> {
+        // 编号不能占用文件里别处声明的 id，否则写明 `model1@2` 的引用会指到重复的那个
+        let declared: HashSet<String> = items(content, "sources")
+            .filter_map(|source| Some(text(source, "id")?.to_lowercase()))
+            .collect();
         for (index, source) in items(content, "sources").enumerate() {
             let Some(id) = text(source, "id") else {
                 continue;
             };
             let json_path = format!("sources[{index}]");
+            // 与 `.spg` 页面相同：重复的 id 编号，原 id 留给第一个，引用指的就是它
+            let mut unique = id.to_string();
+            let mut number = 1;
+            let is_taken = |name: &str, number: usize| {
+                let name = name.to_lowercase();
+                self.sources.contains_key(&name) || (number > 1 && declared.contains(&name))
+            };
+            while is_taken(&unique, number) {
+                number += 1;
+                unique = format!("{id}@{number}");
+            }
+            if number > 1 {
+                self.document.report(
+                    &json_path,
+                    format!("source id {id} is used more than once; references use the first one"),
+                );
+            }
+            let id = unique.as_str();
             let fields = self.read_source_model(id, source, &json_path)?;
-            let mut custom_fields = HashMap::new();
+            let mut custom_fields: HashMap<String, String> = HashMap::new();
+            let mut repeats: HashMap<&str, usize> = HashMap::new();
             for (number, field) in items(source, "customFields").enumerate() {
                 let (Some(column), Some(raw)) = (text(field, "dbfield"), text(field, "exp")) else {
                     continue;
@@ -270,9 +294,22 @@ impl Parser<'_, '_> {
                 if let Some(name) = text(field, "name") {
                     site.attributes.insert("caption".to_string(), name.into());
                 }
-                let local = format!("{id}#customFields.{column}#0");
+                let repeat = repeats.entry(column).or_default();
+                let local = format!("{id}#customFields.{column}#{repeat}");
+                *repeat += 1;
                 let field_path = format!("{json_path}.customFields[{number}].exp");
-                custom_fields.insert(column.to_lowercase(), local.clone());
+                // 列名重复时说不清引用指哪一个，取第一个并报告；每个公式仍各有节点
+                match custom_fields.entry(column.to_lowercase()) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(local.clone());
+                    }
+                    Entry::Occupied(_) => self.document.report(
+                        &field_path,
+                        format!(
+                            "source {id} defines the custom field {column} more than once; references use the first one"
+                        ),
+                    ),
+                }
                 self.push(&site, Purpose::CustomField, local, raw, &field_path);
             }
             self.sources.insert(
@@ -640,11 +677,14 @@ impl Parser<'_, '_> {
         let is_rule = key == "value" && holder.get("type").is_some_and(|kind| kind == "exp");
         // 动作参数用 `field` 指定取哪个字段的值
         let is_action_field = key == "field" && matches!(site.owner, Owner::Action(..));
+        // 跳转传的参数直接写 `combobox1.value`，不带 `=`
+        let is_action_value = key == "value" && matches!(site.owner, Owner::Action(..));
         if is_rule
             || is_action_field
             || text.starts_with('=')
             || EXPRESSION_KEYS.contains(&key)
             || self.starts_with_source(text)
+            || (is_action_value && self.starts_with_component(text))
         {
             if !text.trim().is_empty() {
                 self.push_numbered(&named, named.purpose(key, false), text, json_path);
@@ -661,6 +701,11 @@ impl Parser<'_, '_> {
     fn starts_with_source(&self, text: &str) -> bool {
         text.split_once('.')
             .is_some_and(|(head, _)| self.sources.contains_key(&head.to_lowercase()))
+    }
+
+    fn starts_with_component(&self, text: &str) -> bool {
+        text.split_once('.')
+            .is_some_and(|(head, _)| self.component_ids.contains_key(&head.to_lowercase()))
     }
 
     /// 数据项上说明口径与展示的属性；只属于数据项自己的表达式，不传给其中的排序、文字等。

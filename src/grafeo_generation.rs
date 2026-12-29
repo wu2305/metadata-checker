@@ -522,6 +522,68 @@ pub(crate) fn active_candidate_with_manifest(
     Ok((candidate, manifest))
 }
 
+/// 构建开始时，磁盘上那份图的状况。
+#[cfg(feature = "grafeo-store")]
+pub(crate) enum StoredGraph {
+    /// 没有 `.active`：从未发布过，或是指针机制之前的旧库。
+    Unpublished,
+    /// `verified` 为真时，文件内容与发布时登记的摘要一致。
+    Published { path: PathBuf, verified: bool },
+    /// 指针读不懂，或它选中的文件不在了。
+    Lost { reason: String },
+}
+
+/// 查看当前生效的图是否还是发布时的样子。只读，不打开图库。
+///
+/// 图完全由源文件推出，所以坏了可以重建；但更新版本写的指针不是损坏，仍然报错。
+#[cfg(feature = "grafeo-store")]
+pub(crate) fn inspect_stored_graph(
+    pointer: &ActivePointer,
+) -> Result<StoredGraph, GenerationError> {
+    if !pointer.path.exists() {
+        return Ok(StoredGraph::Unpublished);
+    }
+    let lost = |reason: String| Ok(StoredGraph::Lost { reason });
+    let bytes = fs::read(&pointer.path)?;
+    let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return lost("the .active file is not readable".to_string());
+    };
+    if let Some(version) = saved.get("schema_version").and_then(|v| v.as_u64()) {
+        if version != u64::from(POINTER_SCHEMA_VERSION) {
+            return Err(GenerationError::InvalidPointer(format!(
+                "GRAPH_COMMIT_REFRESH_REQUIRED: the .active file has format {version}, this version reads {POINTER_SCHEMA_VERSION}"
+            )));
+        }
+    }
+    let active = match serde_json::from_value::<ActiveGeneration>(saved) {
+        Ok(active) if validate_pointer(&active).is_ok() => active,
+        _ => return lost("the .active file is not complete".to_string()),
+    };
+    let path = containing_dir(&pointer.path).join(&active.candidate_file);
+    if !path.is_file() {
+        return lost(format!("{} is missing", active.candidate_file));
+    }
+    let manifest = fs::read(manifest_path(&path))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<GrafeoCommitManifest>(&bytes).ok())
+        .filter(|manifest| validate_manifest(&active, manifest).is_ok());
+    let verified = match manifest {
+        Some(manifest) => graph_file_matches(&path, &manifest)?,
+        None => false,
+    };
+    Ok(StoredGraph::Published { path, verified })
+}
+
+/// 图库文件是否仍与发布时逐字节一致。引擎只在读到某一段时才校验那一段，
+/// 没读到的损坏不会自己暴露。
+#[cfg(feature = "grafeo-store")]
+pub(crate) fn graph_file_matches(
+    path: &Path,
+    manifest: &GrafeoCommitManifest,
+) -> Result<bool, GenerationError> {
+    Ok(stable_digest_path(path)? == manifest.graph_digest)
+}
+
 /// 只回收这个逻辑库发布过的候选，保留当前和上一代。
 /// 无清单、无归属记录、文件被改名等情况均不能证明归属，宁可留下文件。
 #[cfg(feature = "grafeo-store")]
@@ -572,7 +634,7 @@ pub(crate) fn remove_superseded_generations(
         }
         if fs::remove_file(&candidate).is_ok() {
             let _ = fs::remove_file(&manifest);
-            let _ = fs::remove_file(crate::graph_grafeo::wal_path(&candidate));
+            let _ = fs::remove_dir_all(crate::graph_grafeo::wal_path(&candidate));
         }
     }
 }

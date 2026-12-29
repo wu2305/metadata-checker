@@ -160,7 +160,7 @@ An expression with a semantic role: a component's exp / visibleCondition / disab
 - id: cond:<page path>|<component id>#<property>#<n> (component expression; n is the occurrence index) | cond:<page path>|<component id>#<action id>#conditionExp (action conditionExp) | cond:<page path>|<component id>#<action id>#condition (action condition) | cond:<page path>|<source id>#filter#<n>#exp (model filter expression) | cond:<page path>|<source id>#filter#<n>#clause (model filter clause) | cond:<report path>|<sheet id>#<cell address>#0 (formula of a report cell, for example main#C5#0) | cond:<dashboard or report path>|<component id>#<property path>#<n> (any other expression on a component, for example kpi1#measure#0, or main#C5.filters#1 on a cell) | cond:<dashboard or report path>|<component id>#<action id>.<property path>#<n> (expression inside an action) | cond:<dashboard or report path>|<source id>#customFields.<column>#0 (custom field defined on a source) | cond:<path of the .tbl file>|<step id>#<filter, join, update.set, update.where or column.<dbfield>>#<n> (expression in a dataflow step; n counts from 0) | cond:<path of the .tbl file>|$table#<column.<dbfield>, default.<dbfield> or dataFilter>#0 (expression of the table itself) | cond:<page path>|<source id>.<step id>#... (the same in a dataflow defined in a page, dashboard or report) | cond:<page path>|<source id>#<customFields.<column> or params.<param>>#0 (custom field, or value passed to a parameter, of a page source) | cond:<dashboard or report path>|$page#<property path>#<n> (expression that belongs to no component)
 - path: The page or table file the condition lives in.
 - meta keys:
-  - `condition_type` (string, always present): What kind of expression this is: FieldExp, VisibleCondition (shown while it holds), DisableCondition (locked while it holds), SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro. In tables and dataflows: StepFilter, JoinCondition, ComputedColumn, AggregateColumn, SplitColumn, PivotColumn, UnpivotColumn (the columns or fixed values it takes, one per new row), UpdateAssignment, UpdateCondition, TableColumnExp, TableFilter and ColumnDefault. On page sources: CustomFieldExp and SourceParam.
+  - `condition_type` (string, always present): What kind of expression this is: FieldExp, VisibleCondition (shown while it holds), DisableCondition (locked while it holds), SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro. In tables and dataflows: StepFilter, JoinCondition, ComputedColumn, AggregateColumn, SplitColumn, PivotColumn, UnpivotColumn (the columns or fixed values it takes, one per new row), UpdateAssignment, UpdateCondition, TableColumnExp, TableFilter and ColumnDefault. On page sources: CustomFieldExp, SourceParam, and AutoFilter / AutoSort (an input component that filters or sorts the source by what the user enters, see the rule model-filters-are-conditions; raw_expr is only the filtered column).
   - `effect_type` (string, always present): What the expression controls (for example Compute, Show, Disable, Filter, Join, Write, Default, Sort, Style, Display).
   - `subject_type` (string, always present): Type of the owner.
   - `raw_expr` (string, always present): The expression as written.
@@ -302,7 +302,7 @@ A component's expression reads a model field.
 
 ### Writes
 
-A component's submitField binds the component to a model field it writes.
+A component writes a model field: the one its submitField names, or one of the columns an upload, signature or rich-text component stores its result in.
 
 - endpoints: Component -> Model
 - field_path: always set (<model>.<field> that is written.)
@@ -314,20 +314,23 @@ A component's submitField binds the component to a model field it writes.
   - `source_expr` (string): Expression text the edge was derived from.
   - `target_model` (string): Model the edge refers to.
   - `target_field` (string): Field the edge refers to.
+  - `source_field` (string): The property that names the column, on the columns of upload, signature and rich-text components.
+  - `json_path` (string): Where in the page JSON that property is.
 - produced by:
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A component with properties.submitField of the form model.field: Component -> Model through add_model_write_with_scope (which also adds the field-level FieldWrite edge).
-- when absent: Only components with a submitField produce it.
+  - `scanner/spg/references.rs::link_references`: The columns of its dataSet that an upload component writes (fileId, fileName, fileSize, modifyTime, fileContent and each moreFields[].name), a richtextinput with attachUploadEnable (the same properties, for its attachments) or a signinput (contentField, modifyTimeField): one edge per property. source_field says which property names the column.
+- when absent: Only components with a submitField, and upload, richtextinput and signinput components with a dataSet, produce it.
 
 ### FieldWrite
 
-Field-level edge written next to a model-level one by the same actor: a component's submitField, or an action. Despite the name it is not always a write: meta.operation says which (Writes, ActionWrites, ActionValidates, ActionLoadsData).
+Field-level edge written next to a model-level one by the same actor: a component's submitField or one of its upload columns (see Writes), or an action. Despite the name it is not always a write: meta.operation says which (Writes, ActionWrites, ActionValidates, ActionLoadsData).
 
 - endpoints: Action -> Field; Component -> Field
 - field_path: always set (<model>.<field> that is written, validated or loaded; <model>.* for ActionLoadsData.)
 - meta keys:
   - `actor_kind` (string): component | action.
   - `actor_id` (string): Id of the actor.
-  - `operation` (string): Writes (component submitField), ActionWrites, ActionValidates or ActionLoadsData: the model-level edge type written next to this one. Filter on it before calling the edge a write.
+  - `operation` (string): Writes (component), ActionWrites, ActionValidates or ActionLoadsData: the model-level edge type written next to this one. Filter on it before calling the edge a write.
   - `reason` (string): Why the edge exists.
   - `trigger` (string): Action trigger, on action actors.
   - `source_expr` (string): Value expression, when the write has one.
@@ -385,7 +388,7 @@ An action reads a model or field (as a query input, a link parameter value or a 
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A link action's data entries: expressions in parameter values.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A setParamValue action's params: expressions in parameter values.
   - `scanner/ui.rs::process_ui_document`: Any expression inside an action on a dashboard or report; and exportData, which reads the component or sheet it exports.
-  - `scanner/spg/references.rs::link_references`: Every other place in an action that names a page source, a component, a parameter, a user property or a system variable, for all action types: the target is that field, model, component or symbol.
+  - `scanner/spg/references.rs::link_references`: Every other place in an action that names a page source, a component, a parameter, a user property or a system variable, for all action types: the target is that field, model, component or symbol. An action that finds its rows by key also reads the key columns (source_field primaryKeyFieldValues).
 - when absent: Only expressions that reference a model or field produce it.
 
 ### ActionNavigates
@@ -706,7 +709,7 @@ A webAPI action, a dataflow Script node or a script import points at a backend s
 - **actions-run-in-order**: When an event fires, the component's actions with that triggerType run in meta.order, each after the previous one succeeded. Only an action with enabled "condition" can change this, through waitPrev and waitStatus. Actions with enabled "false" are skipped and take no part in the order. Read order, enabled, conditionExp, waitPrev, waitStatus and title together before describing the steps of a button.
 - **row-scope-of-updates**: updateData and deleteData touch only the rows that settings.dataRange names: currentRow (also the default, filled in when the page leaves it out), checked, highlight, primaryKey (the rows whose key equals settings.primaryKeyFieldValues) or resultset (every row of the data set after its filters). Always state it when you describe such an action.
 - **switched-off-settings-are-left-out**: On .spg pages and dashboards the platform ignores a condition whose switch is not on: visibleCondition needs visible = condition, disableCondition needs disable = condition, conditionExp needs enabled = condition, validExp needs validEnabled. The editor keeps the unused text in the file; the graph leaves it out, so every condition you find is in force.
-- **model-filters-are-conditions**: Filters configured on a model are Condition nodes owned by that model (DependsOn edge with meta.operation = Conditions, json_path starting with sources[...].filter). Read their raw_expr for the filter fields and values. A row must match all filters of a source, unless their meta has combined_with OR: then one match is enough.
+- **model-filters-are-conditions**: Filters configured on a model are Condition nodes owned by that model (DependsOn edge with meta.operation = Conditions, json_path starting with sources[...].filter). Read their raw_expr for the filter fields and values. A row must match all filters of a source, unless their meta has combined_with OR: then one match is enough. Filters with condition_type AutoFilter are not written as an expression in the page: the input component they depend on filters the column by its value, in addition to the other filters, and does nothing while it is empty or hidden.
 - **portals-list-pages-and-decide-the-device**: An incoming OpensPage edge with meta.visibility other than hidden means a portal menu lists the page; meta.device on that edge says desktop or mobile, and a page listed by both kinds of portal is on both. File names and suffixes such as _H5 say nothing about the device. A page without such an edge is not unpublished or unused: business systems built from .spg pages leave many pages out of the portal on purpose and open them from another page (ActionNavigates, EmbedsPage) or by a direct link. Treating 'listed by a portal' as 'published' is a convention of some projects, for example a search over dashboards; do not assume it.
 - **embedded-and-opened-pages**: EmbedsPage and ActionNavigates are different facts. An embedded page is part of the page that shows it; an opened page is one the user goes to by an action. Never report one as the other, and never derive either from a similar file name or from an entry in referenceResources: a removed or switched-off action and a target that does not resolve have no edge. A page that a portal does not list can still open from a listed one (portal -OpensPage-> page -Contains-> component -Triggers-> action -ActionNavigates-> target); report that separately from being listed. The graph keeps these edges when the menu or the component is hidden, and keeps the evidence beside them: visibility and visible_conditions on OpensPage, properties.visible ("true", "false" or "condition") and visibleCondition on the component and on every component that contains it. Whether a hidden one counts is for the reader to decide. In an embedded address ${...} marks an expression and anything else is literal text; a value passed by an action is an expression.
 - **expressions-are-not-metrics**: A dashboard or report expression is a fact about that page: what it computes, from which fields, under which filters. The graph does not say which expressions are business metrics or whether two expressions mean the same metric. For the full calculation, combine the expression's own Condition node, the ComponentFilter and HavingFilter conditions next to it, the SourceFilterExp conditions of its source, and the filter controls that reach it.

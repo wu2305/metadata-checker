@@ -375,7 +375,7 @@ impl<'a> UiProject<'a> {
 
     fn read_json(&self, path: &str) -> Result<Value> {
         let bytes = self.read_file(path)?;
-        serde_json::from_slice(&bytes).with_context(|| format!("failed to parse {path}"))
+        crate::metadata_json::parse(&bytes).with_context(|| format!("failed to parse {path}"))
     }
 }
 

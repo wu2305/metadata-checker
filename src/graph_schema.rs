@@ -587,7 +587,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             req(
                 "condition_type",
                 Str,
-                "What kind of expression this is: FieldExp, VisibleCondition (shown while it holds), DisableCondition (locked while it holds), SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro. In tables and dataflows: StepFilter, JoinCondition, ComputedColumn, AggregateColumn, SplitColumn, PivotColumn, UnpivotColumn (the columns or fixed values it takes, one per new row), UpdateAssignment, UpdateCondition, TableColumnExp, TableFilter and ColumnDefault. On page sources: CustomFieldExp and SourceParam.",
+                "What kind of expression this is: FieldExp, VisibleCondition (shown while it holds), DisableCondition (locked while it holds), SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro. In tables and dataflows: StepFilter, JoinCondition, ComputedColumn, AggregateColumn, SplitColumn, PivotColumn, UnpivotColumn (the columns or fixed values it takes, one per new row), UpdateAssignment, UpdateCondition, TableColumnExp, TableFilter and ColumnDefault. On page sources: CustomFieldExp, SourceParam, and AutoFilter / AutoSort (an input component that filters or sorts the source by what the user enters, see the rule model-filters-are-conditions; raw_expr is only the filtered column).",
             ),
             req(
                 "effect_type",
@@ -789,6 +789,12 @@ const ACTOR_KEYS_COMPONENT: &[MetaKeySchema] = &[
     ),
     opt("target_model", Str, "Model the edge refers to."),
     opt("target_field", Str, "Field the edge refers to."),
+    opt(
+        "source_field",
+        Str,
+        "The property that names the column, on the columns of upload, signature and rich-text components.",
+    ),
+    opt("json_path", Str, "Where in the page JSON that property is."),
 ];
 
 const NO_META: &[MetaKeySchema] = &[];
@@ -949,21 +955,27 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
     },
     EdgeTypeSchema {
         edge_type: EdgeType::Writes,
-        summary: "A component's submitField binds the component to a model field it writes.",
+        summary: "A component writes a model field: the one its submitField names, or one of the columns an upload, signature or rich-text component stores its result in.",
         emitted: true,
         endpoints: &[pair(NodeType::Component, NodeType::Model)],
         field_path: FieldPathUse::Always,
         field_path_meaning: "<model>.<field> that is written.",
         meta_keys: ACTOR_KEYS_COMPONENT,
-        producers: &[producer(
-            SPG,
-            "A component with properties.submitField of the form model.field: Component -> Model through add_model_write_with_scope (which also adds the field-level FieldWrite edge).",
-        )],
-        absent_when: "Only components with a submitField produce it.",
+        producers: &[
+            producer(
+                SPG,
+                "A component with properties.submitField of the form model.field: Component -> Model through add_model_write_with_scope (which also adds the field-level FieldWrite edge).",
+            ),
+            producer(
+                SPG_REFERENCES,
+                "The columns of its dataSet that an upload component writes (fileId, fileName, fileSize, modifyTime, fileContent and each moreFields[].name), a richtextinput with attachUploadEnable (the same properties, for its attachments) or a signinput (contentField, modifyTimeField): one edge per property. source_field says which property names the column.",
+            ),
+        ],
+        absent_when: "Only components with a submitField, and upload, richtextinput and signinput components with a dataSet, produce it.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::FieldWrite,
-        summary: "Field-level edge written next to a model-level one by the same actor: a component's submitField, or an action. Despite the name it is not always a write: meta.operation says which (Writes, ActionWrites, ActionValidates, ActionLoadsData).",
+        summary: "Field-level edge written next to a model-level one by the same actor: a component's submitField or one of its upload columns (see Writes), or an action. Despite the name it is not always a write: meta.operation says which (Writes, ActionWrites, ActionValidates, ActionLoadsData).",
         emitted: true,
         endpoints: &[
             pair(NodeType::Action, NodeType::Field),
@@ -977,7 +989,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             opt(
                 "operation",
                 Str,
-                "Writes (component submitField), ActionWrites, ActionValidates or ActionLoadsData: the model-level edge type written next to this one. Filter on it before calling the edge a write.",
+                "Writes (component), ActionWrites, ActionValidates or ActionLoadsData: the model-level edge type written next to this one. Filter on it before calling the edge a write.",
             ),
             opt("reason", Str, "Why the edge exists."),
             opt("trigger", Str, "Action trigger, on action actors."),
@@ -1087,7 +1099,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             ),
             producer(
                 SPG_REFERENCES,
-                "Every other place in an action that names a page source, a component, a parameter, a user property or a system variable, for all action types: the target is that field, model, component or symbol.",
+                "Every other place in an action that names a page source, a component, a parameter, a user property or a system variable, for all action types: the target is that field, model, component or symbol. An action that finds its rows by key also reads the key columns (source_field primaryKeyFieldValues).",
             ),
         ],
         absent_when: "Only expressions that reference a model or field produce it.",
@@ -1747,7 +1759,7 @@ const INTERPRETATION_RULES: &[InterpretationRule] = &[
     },
     InterpretationRule {
         id: "model-filters-are-conditions",
-        rule: "Filters configured on a model are Condition nodes owned by that model (DependsOn edge with meta.operation = Conditions, json_path starting with sources[...].filter). Read their raw_expr for the filter fields and values. A row must match all filters of a source, unless their meta has combined_with OR: then one match is enough.",
+        rule: "Filters configured on a model are Condition nodes owned by that model (DependsOn edge with meta.operation = Conditions, json_path starting with sources[...].filter). Read their raw_expr for the filter fields and values. A row must match all filters of a source, unless their meta has combined_with OR: then one match is enough. Filters with condition_type AutoFilter are not written as an expression in the page: the input component they depend on filters the column by its value, in addition to the other filters, and does nothing while it is empty or hidden.",
     },
     InterpretationRule {
         id: "portals-list-pages-and-decide-the-device",

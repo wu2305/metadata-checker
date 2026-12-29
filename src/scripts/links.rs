@@ -166,7 +166,7 @@ impl<'a> ScriptProject<'a> {
 
     pub fn table_links(&self, path: &str, content: &str) -> Result<ScriptLinks> {
         let mut links = ScriptLinks::default();
-        let table: Value = serde_json::from_str(content)
+        let table: Value = crate::metadata_json::parse(content.as_bytes())
             .with_context(|| format!("Failed to parse table metadata JSON for {path}"))?;
         let model = ModelTarget::table(path, self.project.identity())?;
         self.dataflow_calls(&model.path, &model.node_id(), &table, &mut links)?;

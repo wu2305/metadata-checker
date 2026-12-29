@@ -36,6 +36,7 @@ pub mod graph_schema;
 pub mod graph_store;
 pub mod graph_write_guard;
 pub mod memory_graph_store;
+pub(crate) mod metadata_json;
 pub mod model_scope;
 pub mod output;
 pub mod ownership;

@@ -74,7 +74,12 @@ pub struct IndexPlan {
 /// - 15：重算恢复或删除的坏文件的引用者，统一路径、列身份与输入别名，补全过滤依赖并清理接口地址。
 /// - 16：看板和报表的跳转边带上文件里写的原始引用（`reference`）。
 /// - 17：绝对路径的根别名参与指纹，修正并集的列映射、公式来源、接口提示开关与脚本入口。
-const SCANNER_SEMANTICS_VERSION: u32 = 17;
+/// - 18：上传、富文本附件、签名组件写入的列和按主键更新、删除的主键列入图；看板里重名的自定义
+///   字段各有节点；带 BOM 或残缺表情符号的文件照常读；名称不能用、读不到的文件逐个报告。
+/// - 19：按平台自己的页面编译结果补齐：自动过滤数据源的输入组件、经字段取到的维表列、
+///   列表的列（`list1.column1.value`）、图片字段、条件样式的规则、看板跳转传的组件值；
+///   画布、面板、列表、弹窗上残留的 `exp`/`value` 不再入图；组件名、参数名不分大小写。
+const SCANNER_SEMANTICS_VERSION: u32 = 19;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
@@ -376,6 +381,20 @@ pub fn ownership_conflict_diagnostics(
         .collect()
 }
 
+/// 图已重建，答案是完整的；要让人知道的是磁盘出过问题，以及此刻读不懂的源文件
+/// 不再有上一次的内容可用。
+#[cfg(feature = "grafeo-store")]
+fn rebuilt_after_damage(damage: &str) -> crate::output::Diagnostic {
+    crate::diagnostics::envelope_diagnostic(
+        crate::diagnostics::CODE_GRAPH_REBUILT_AFTER_DAMAGE,
+        1,
+        crate::output::Location::default(),
+        format!(
+            "The stored graph was damaged and has been rebuilt from the source files: {damage}"
+        ),
+    )
+}
+
 /// M59-B3：本轮解析失败、**未进候选图**的源文件.
 ///
 /// 旧行为是 `tbl.rs` 把非法 JSON 静默转成 `Ok(空集)`：配合「先删旧节点再重建」，
@@ -595,6 +614,56 @@ fn parse_failure_diagnostic_entry(
         )
     })?;
     Ok((failure.logical_path.clone(), bytes))
+}
+
+/// 一次发现的结果。
+#[derive(Default)]
+struct DiscoveredFiles {
+    files: Vec<PathBuf>,
+    /// 找到了但不能扫描的文件与文件夹，逐个报告。只有绑定项目的扫描区分。
+    unusable: Vec<ParseFailure>,
+}
+
+/// 这个路径为什么不能进图；能进图时返回 `None`。
+///
+/// 节点 id 用 `|` 分隔路径与局部名。Windows 以外的系统允许文件名里有反斜杠，但引用里的
+/// 反斜杠一律当作目录分隔，两个不同的文件会得到同一个 id。
+fn unusable_name(logical_path: &str) -> Option<String> {
+    let reserved = logical_path.chars().find(|c| matches!(c, '|' | '\\'))?;
+    Some(format!(
+        "the path contains '{reserved}', which cannot be part of a node id; rename the file or folder"
+    ))
+}
+
+/// 扩展名只有大小写与扫描的不同（`page.SPG`）。平台按小写保存，引用也写小写。
+fn has_scanned_extension_in_other_case(path: &Path) -> bool {
+    let extension = path.extension().map(|found| found.to_string_lossy());
+    extension.is_some_and(|found| {
+        SCANNED_EXTENSIONS
+            .iter()
+            .any(|known| found.eq_ignore_ascii_case(known) && found != *known)
+    })
+}
+
+/// 本次可以有诊断记录的全部路径。
+fn paths_with_entries(discovered: &HashSet<String>, unusable: &[ParseFailure]) -> HashSet<String> {
+    let unusable = unusable.iter().map(|failure| failure.logical_path.clone());
+    discovered.iter().cloned().chain(unusable).collect()
+}
+
+/// 本次发现的、上次还没有报告过的不可用文件。已经报告过的不必为它重建图。
+fn has_new_unusable(unusable: &[ParseFailure], entries: &[ScannerEntry]) -> bool {
+    let reported: HashSet<&str> = entries
+        .iter()
+        .filter(|(_, bytes)| {
+            serde_json::from_slice::<FileScanDiagnostics>(bytes)
+                .is_ok_and(|entry| entry.parse_failed > 0)
+        })
+        .map(|(path, _)| path.as_str())
+        .collect();
+    unusable
+        .iter()
+        .any(|failure| !reported.contains(failure.logical_path.as_str()))
 }
 
 /// 磁盘路径 → 诊断/`FileState` 使用的 logical_path。
@@ -934,12 +1003,12 @@ fn reason_in_content(update: &ParsedGraphUpdate, error: &anyhow::Error) -> Optio
     match &update.content {
         ParsedGraphContent::Spg(value) => super::shape::first_problem(value),
         ParsedGraphContent::Tbl(text) => {
-            super::shape::first_problem(&serde_json::from_str(text).ok()?)
+            super::shape::first_problem(&crate::metadata_json::parse(text.as_bytes()).ok()?)
         }
         // 解析后的文档里已经没有原文
         ParsedGraphContent::Ui(_) => {
             let content = std::fs::read(&update.physical_path).ok()?;
-            super::shape::first_problem(&serde_json::from_slice(&content).ok()?)
+            super::shape::first_problem(&crate::metadata_json::parse(&content).ok()?)
         }
         ParsedGraphContent::Script(_) => None,
     }
@@ -1196,6 +1265,11 @@ enum ScanBackend {
         candidate: CandidateFile,
         /// 打开候选的时刻，早于读任何源文件。
         opened_at: SystemTime,
+        /// 原来的图坏在哪里；`Some` 表示这次从空图重建。
+        damage: Option<String>,
+        /// 图完好但与清单对不上（清单丢失、文件被重写过）；没有文件变化也要重新登记一次，
+        /// 否则查询一直得不到「图是最新的」，每次构建也都要重查整个文件。
+        unregistered: bool,
     },
 }
 
@@ -1238,6 +1312,7 @@ impl Drop for CandidateFile {
             let _ = std::fs::remove_file(&self.path);
             let _ = std::fs::remove_file(crate::grafeo_generation::manifest_path(&self.path));
             let _ = std::fs::remove_file(crate::graph_grafeo::pre_upgrade_path(&self.path));
+            let _ = remove_if_exists(&crate::graph_grafeo::wal_path(&self.path));
         }
     }
 }
@@ -1250,20 +1325,62 @@ fn unix_millis(time: SystemTime) -> u64 {
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
+#[cfg(feature = "grafeo-store")]
+fn remove_if_exists(path: &Path) -> std::io::Result<()> {
+    // 引擎的 WAL 是一个目录。
+    let removed = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match removed {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
 impl ScanBackend {
+    /// 磁盘上的图坏了、本次从源文件重建时，返回坏在哪里。
+    fn damage(&self) -> Option<&str> {
+        match self {
+            #[cfg(feature = "grafeo-store")]
+            Self::GrafeoCandidate { damage, .. } => damage.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// 图完好，但清单要重新写。
+    #[cfg(feature = "grafeo-store")]
+    fn unregistered(&self) -> bool {
+        match self {
+            Self::GrafeoCandidate { unregistered, .. } => *unregistered,
+            _ => false,
+        }
+    }
+
     #[cfg(feature = "grafeo-store")]
     fn open_grafeo_candidate(
         db_path: &Path,
         project_binding: Option<&ProjectBinding>,
         ownership_enabled: bool,
     ) -> Result<Self> {
+        use crate::grafeo_generation::StoredGraph;
         let pointer = crate::grafeo_generation::ActivePointer::for_database(db_path);
-        let source = pointer
-            .resolve_candidate()
-            .map_err(|err| anyhow!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {err}"))?
+        let stored = crate::grafeo_generation::inspect_stored_graph(&pointer)
+            .map_err(|err| anyhow!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {err}"))?;
+        let (source, verified, mut damage) = match stored {
             // 指针机制之前建的库没有 `.active`，`db_path` 自己就是图库：必须拿它当来源，
             // 否则已绑定的旧库被整库重扫，未绑定的普通库则绕过归属校验被悄悄顶替。
-            .or_else(|| db_path.exists().then(|| db_path.to_path_buf()));
+            // 它没有登记过摘要，打不开时无从证明是我们建的，照旧报错。
+            StoredGraph::Unpublished => {
+                (db_path.exists().then(|| db_path.to_path_buf()), true, None)
+            }
+            StoredGraph::Published { path, verified } => (Some(path), verified, None),
+            StoredGraph::Lost { reason } if ownership_enabled => (None, true, Some(reason)),
+            StoredGraph::Lost { reason } => {
+                anyhow::bail!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {reason}")
+            }
+        };
         let name = db_path
             .file_name()
             .and_then(|name| name.to_str())
@@ -1292,10 +1409,36 @@ impl ScanBackend {
         let candidate_backup = crate::graph_grafeo::pre_upgrade_path(&candidate_path);
         let store = match (project_binding, ownership_enabled) {
             (Some(binding), true) => {
-                crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(&candidate_path, binding)
+                let open = || {
+                    crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(
+                        &candidate_path,
+                        binding,
+                    )
+                    .and_then(|store| {
+                        // 摘要不同不一定是损坏：文件可能只是被重写过。由引擎读一遍全部内容来定。
+                        if !verified {
+                            store.check_whole_file()?;
+                        }
+                        Ok(store)
+                    })
                     .map_err(|err| {
                         anyhow!("GRAPH_COMMIT_UNAVAILABLE: open candidate failed: {err}")
-                    })?
+                    })
+                };
+                match open() {
+                    Ok(store) => store,
+                    // 属于别的项目的图，坏了也不能替它重建。
+                    Err(err) if verified || err.to_string().contains("GRAPH_PROJECT_BINDING") => {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        damage = Some(format!("the graph file is damaged: {err}"));
+                        remove_if_exists(&candidate_path)?;
+                        remove_if_exists(&crate::graph_grafeo::wal_path(&candidate_path))?;
+                        remove_if_exists(&candidate_backup)?;
+                        open()?
+                    }
+                }
             }
             (Some(_), false) => anyhow::bail!(
                 "GRAPH_BACKEND_UNSUPPORTED: grafeo does not support bound scans without ownership"
@@ -1308,14 +1451,14 @@ impl ScanBackend {
         };
         // 旧格式的图库在打开时由引擎换成新格式，并留下一份原文件。这里打开的是副本，
         // 原图库还在原处，不需要再留。
-        if candidate_backup.exists() {
-            std::fs::remove_file(&candidate_backup)?;
-        }
+        remove_if_exists(&candidate_backup)?;
         Ok(Self::GrafeoCandidate {
             store,
             pointer,
             candidate,
             opened_at,
+            unregistered: !verified && damage.is_none(),
+            damage,
         })
     }
 
@@ -1390,6 +1533,8 @@ impl ScanBackend {
                 pointer,
                 mut candidate,
                 opened_at,
+                damage,
+                ..
             } => {
                 // `commit.checkpoint` 是远端 diff-refresh 的同步水位。本地扫描没有远端
                 // 水位，`None` 就是如实的提交内容：manifest 对它同样取摘要，不作为拒绝
@@ -1410,9 +1555,15 @@ impl ScanBackend {
                 store
                     .close()
                     .map_err(|err| anyhow!("GRAPH_COMMIT_UNAVAILABLE: close candidate: {err}"))?;
-                let current = pointer.read().map_err(|err| {
-                    anyhow!("read active generation before candidate switch: {err}")
-                })?;
+                // 断电后指针不能指向一个还没落到磁盘上的文件。
+                std::fs::File::open(&candidate.path)?.sync_all()?;
+                let current = match pointer.read() {
+                    // 指针本身就是坏掉的那一个：由这次切换写出新的。
+                    Err(_) if damage.is_some() => None,
+                    read => read.map_err(|err| {
+                        anyhow!("read active generation before candidate switch: {err}")
+                    })?,
+                };
                 let identity = current.map(|generation| {
                     (
                         generation.generation.saturating_add(1),
@@ -1464,18 +1615,34 @@ impl ProjectIndexer {
     ///
     /// 仅做本地路径发现，不读取文件内容。
     pub fn discover_files(project_dir: &Path) -> Result<Vec<PathBuf>> {
-        Self::discover_sources(project_dir, false)
+        Self::discover_sources(project_dir, false).map(|found| found.files)
     }
 
     /// 发现本次扫描的文件。脚本只有绑定项目的扫描才读：未绑定的扫描按文件增量改图，
     /// 脚本一变，重解析的表会丢掉其他文件指向它的边。
-    fn discover_sources(project_dir: &Path, with_scripts: bool) -> Result<Vec<PathBuf>> {
-        let mut files = Vec::new();
-        Self::collect_files(project_dir, with_scripts, &mut files)?;
-        Ok(files)
+    ///
+    /// 不能扫描的文件也只有绑定项目的扫描才挑出来报告；旧图保持原来的行为。
+    fn discover_sources(project_dir: &Path, project_bound: bool) -> Result<DiscoveredFiles> {
+        let mut found = DiscoveredFiles::default();
+        let root = project_dir
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve {}", project_dir.display()))?;
+        Self::collect_files(
+            (project_dir, project_dir),
+            project_bound,
+            &mut vec![root],
+            &mut found,
+        )?;
+        Ok(found)
     }
 
-    fn collect_files(current: &Path, with_scripts: bool, files: &mut Vec<PathBuf>) -> Result<()> {
+    /// `outer` 是从扫描根到 `current` 的各级文件夹的真实路径，用来认出指回上级的链接。
+    fn collect_files(
+        (project_dir, current): (&Path, &Path),
+        project_bound: bool,
+        outer: &mut Vec<PathBuf>,
+        found: &mut DiscoveredFiles,
+    ) -> Result<()> {
         // read_dir 的枚举序由文件系统决定（ext4 / APFS / overlayfs 各不相同）。
         // 跨页同名局部实体（如各页的 `model:model2`）按扫描序后写覆盖先写，
         // 序不固定会让建图结果随平台漂移，所以按路径排序后再处理。
@@ -1484,14 +1651,45 @@ impl ProjectIndexer {
             .collect::<std::io::Result<Vec<PathBuf>>>()?;
         paths.sort();
         for path in paths {
+            let logical_path = logical_path_of(&path, project_dir);
+            let mut unusable = |reason: String| {
+                if project_bound {
+                    found.unusable.push(ParseFailure {
+                        logical_path: logical_path.clone(),
+                        reason,
+                    });
+                }
+            };
             if path.is_dir() {
-                Self::collect_files(&path, with_scripts, files)?;
-            } else if path
+                let real = path
+                    .canonicalize()
+                    .with_context(|| format!("Failed to resolve {}", path.display()))?;
+                if outer.contains(&real) {
+                    // 跟着走会把同一批文件反复扫描，直到系统的链接层数上限
+                    unusable("the folder is a link to a folder that contains it".to_string());
+                    continue;
+                }
+                outer.push(real);
+                Self::collect_files((project_dir, &path), project_bound, outer, found)?;
+                outer.pop();
+                continue;
+            }
+            let is_scanned = path
                 .extension()
                 .is_some_and(|found| SCANNED_EXTENSIONS.iter().any(|known| found == *known))
-                || (with_scripts && ScriptKind::from_path(&path.to_string_lossy()).is_some())
-            {
-                files.push(path);
+                || (project_bound && ScriptKind::from_path(&path.to_string_lossy()).is_some());
+            if !is_scanned {
+                if has_scanned_extension_in_other_case(&path) {
+                    unusable(
+                        "the file extension is not in lower case, so the file was not read"
+                            .to_string(),
+                    );
+                }
+                continue;
+            }
+            match unusable_name(&logical_path).filter(|_| project_bound) {
+                Some(reason) => unusable(reason),
+                None => found.files.push(path),
             }
         }
         Ok(())
@@ -1515,10 +1713,13 @@ impl ProjectIndexer {
             let rel = logical_path_of(path, project_dir);
             current_paths.insert(rel.clone(), path.clone());
 
-            let content_bytes = provider.read_bytes(path)?;
-            let file_hash = content_fingerprint(&content_bytes, folder.as_deref());
-
             discovered_count += 1;
+            // 读不到的文件（例如指向不存在目标的链接）算作有变化，由解析阶段报告或中止
+            let Ok(content_bytes) = provider.read_bytes(path) else {
+                dirty.push((rel, path.clone(), None));
+                continue;
+            };
+            let file_hash = content_fingerprint(&content_bytes, folder.as_deref());
 
             match prev_states.get(&rel) {
                 Some(state) if state.file_hash == file_hash => {
@@ -1578,7 +1779,7 @@ impl ProjectIndexer {
             .iter()
             .any(|(rel, _, _)| UiKind::from_path(rel).is_some());
         let ui_project = if has_ui {
-            let files = Self::discover_files(project_dir)?;
+            let files = Self::discover_sources(project_dir, project_binding.is_some())?.files;
             Some(project_context(
                 &files,
                 project_dir,
@@ -1591,10 +1792,21 @@ impl ProjectIndexer {
 
         let folder = project_folder(project_dir)?;
         for (rel, path, staged_bytes) in dirty_files {
-            let content_bytes = if let Some(bytes) = staged_bytes {
-                bytes.clone()
-            } else {
-                provider.read_bytes(path)?
+            let content = match staged_bytes {
+                Some(bytes) => Ok(bytes.clone()),
+                None => provider.read_bytes(path),
+            };
+            let content_bytes = match content {
+                Ok(bytes) => bytes,
+                // 与内容写坏同样处理：一个文件读不到，不该让整个项目建不成图
+                Err(error) if project_binding.is_some() => {
+                    failures.push(ParseFailure {
+                        logical_path: rel.clone(),
+                        reason: format!("{:#}", anyhow::Error::from(error)),
+                    });
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
             };
 
             let (file_hash, mtime, size) = {
@@ -1622,7 +1834,14 @@ impl ProjectIndexer {
                 let parsed = ParsedContent::from_bytes(source, content_bytes.clone());
                 let raw_value = parsed
                     .json()
-                    .with_context(|| format!("Failed to parse JSON for {}", rel));
+                    .with_context(|| format!("Failed to parse JSON for {}", rel))
+                    .and_then(|value| {
+                        // 列表或单个值里没有页面；当成空页面收下，等于说这个页面没有内容
+                        if project_binding.is_some() && !value.is_object() {
+                            anyhow::bail!("{rel} must have a JSON object root");
+                        }
+                        Ok(value)
+                    });
                 match raw_value {
                     Ok(value) => ParsedGraphContent::Spg((*value).clone()),
                     // 绑定项目的图里，一个写坏的页面不该让其余页面都建不成
@@ -1998,15 +2217,19 @@ impl ProjectIndexer {
                         return Ok(report);
                     }
                 }
-                return Self::scan_store_body(
-                    ScanBackend::open_grafeo_candidate(
-                        db_path,
-                        project_binding,
-                        ownership_enabled,
-                    )?,
+                let backend = ScanBackend::open_grafeo_candidate(
+                    db_path,
+                    project_binding,
+                    ownership_enabled,
+                )?;
+                let rebuilt = backend.damage().map(rebuilt_after_damage);
+                let mut report = Self::scan_store_body(
+                    backend,
                     project_dir,
                     project_binding.filter(|_| ownership_enabled),
-                );
+                )?;
+                report.diagnostics.extend(rebuilt);
+                return Ok(report);
             }
             #[cfg(not(feature = "grafeo-store"))]
             anyhow::bail!(
@@ -2051,8 +2274,17 @@ impl ProjectIndexer {
         let ownership_enabled = project_binding.is_some();
         let prev_states = backend.store().load_file_states()?;
 
-        let files = Self::discover_sources(project_dir, ownership_enabled)?;
+        let DiscoveredFiles { files, unusable } =
+            Self::discover_sources(project_dir, ownership_enabled)?;
         // 目录写错、没挂载上时一个文件也找不到；照「全部删除」处理会清空整张图还报成功
+        if project_binding.is_some() && files.is_empty() {
+            if let Some(damage) = backend.damage() {
+                anyhow::bail!(
+                    "GRAPH_PROJECT_EMPTY: the stored graph is damaged ({damage}), and no metadata files were found in {} to rebuild it from. Check --project-dir",
+                    project_dir.display()
+                );
+            }
+        }
         if project_binding.is_some() && files.is_empty() && !prev_states.is_empty() {
             anyhow::bail!(
                 "GRAPH_PROJECT_EMPTY: no metadata files were found in {}, but the graph holds {} files. The graph was left as it is. Check --project-dir; to start over from an empty project, delete the graph database first",
@@ -2091,9 +2323,11 @@ impl ProjectIndexer {
 
         // M59 codex 复审返修：与当前文件集对账，找出既有覆盖机制够不着的陈旧诊断
         // （孤儿 entry / 内容已复原但警告仍在）。见 `stale_scanner_diagnostic_paths`。
+        // 不能扫描的文件不在 `discovered` 里，但它们的诊断不是孤儿。
+        let with_entries = paths_with_entries(&discovered, &unusable);
         let stale_diagnostic_paths = stale_scanner_diagnostic_paths(
             &scanner_entries_before,
-            &discovered,
+            &with_entries,
             &prev_states,
             &plan.dirty,
         );
@@ -2106,14 +2340,16 @@ impl ProjectIndexer {
             || !plan.deleted.is_empty()
             || !stale_diagnostic_paths.is_empty()
             || !legacy_ghost_stubs.is_empty()
+            || has_new_unusable(&unusable, &scanner_entries_before)
         {
-            let (updates, parse_failures) = Self::parse_dirty_files_with_failures(
+            let (updates, mut parse_failures) = Self::parse_dirty_files_with_failures(
                 &prev_states,
                 &plan.dirty,
                 project_dir,
                 &provider,
                 project_binding,
             )?;
+            parse_failures.extend(unusable);
             // per-file 诊断随 commit 与图、file states 在同一事务落库；一个文件要么成功要么失败，
             // 两类记录的路径不会重叠
             let FileContributions {
@@ -2349,17 +2585,32 @@ impl ProjectIndexer {
         } else {
             Vec::new()
         };
-        Self::unchanged_report(
+        let scanner_entries = store
+            .load_scanner_diagnostic_entries()
+            .map_err(|err| anyhow!("{err}"))?;
+        let report = Self::unchanged_report(
             plan.discovered_count,
-            &store
-                .load_scanner_diagnostic_entries()
-                .map_err(|err| anyhow!("{err}"))?,
+            &scanner_entries,
             &conflicts,
             (
                 store.node_count().map_err(|e| anyhow!("{e}"))?,
                 store.edge_count().map_err(|e| anyhow!("{e}"))?,
             ),
-        )
+        )?;
+        #[cfg(feature = "grafeo-store")]
+        if backend.unregistered() {
+            let commit = IndexCommit {
+                file_states: prev_states,
+                dirty_nodes: Vec::new(),
+                deleted_nodes: Vec::new(),
+                checkpoint: None,
+                delta: None,
+                scanner_entries,
+                scanner_deleted_paths: Vec::new(),
+            };
+            backend.publish_generation(&commit, &conflicts)?;
+        }
+        Ok(report)
     }
 
     /// 没有文件变化时的报告。诊断来自已落库的记录，不会随无变更构建消失（M58.3 F2）。
@@ -2439,7 +2690,10 @@ impl ProjectIndexer {
         {
             return Ok(None);
         }
-        let files = Self::discover_sources(project_dir, true)?;
+        let DiscoveredFiles { files, unusable } = Self::discover_sources(project_dir, true)?;
+        if !unusable.is_empty() {
+            return Ok(None);
+        }
         let current = Self::content_fingerprints(&files, project_dir)?;
         let digest = source_files_digest(
             current
@@ -2491,6 +2745,15 @@ impl ProjectIndexer {
             &[],
         );
         if !same_files || !stale_diagnostics.is_empty() {
+            return Ok(None);
+        }
+        // 引擎只校验读到的部分；说「没有变化」之前要确认整个文件都没坏。
+        if !matches!(
+            crate::grafeo_generation::inspect_stored_graph(
+                &crate::grafeo_generation::ActivePointer::for_database(db_path)
+            ),
+            Ok(crate::grafeo_generation::StoredGraph::Published { path, verified: true }) if path == candidate
+        ) {
             return Ok(None);
         }
         Self::unchanged_report(
@@ -2552,7 +2815,8 @@ impl ProjectIndexer {
         };
         let prev_states = graph.load_file_states()?;
 
-        let files = Self::discover_sources(project_dir, ownership_enabled)?;
+        let DiscoveredFiles { files, unusable } =
+            Self::discover_sources(project_dir, ownership_enabled)?;
         let provider = LocalStorageProvider;
         let mut plan = Self::diff_file_states(&files, &prev_states, project_dir, &provider)?;
 
@@ -2580,21 +2844,23 @@ impl ProjectIndexer {
 
         // M59 codex 复审返修：与 scan 同一套对账（prepare 不落盘，路径随
         // PreparedIndexUpdate 透传给编排器）。
+        let with_entries = paths_with_entries(&discovered, &unusable);
         let stale_diagnostic_paths = stale_scanner_diagnostic_paths(
             &scanner_entries_before,
-            &discovered,
+            &with_entries,
             &prev_states,
             &plan.dirty,
         );
 
         let mut new_states = prev_states.clone();
-        let (updates, parse_failures) = Self::parse_dirty_files_with_failures(
+        let (updates, mut parse_failures) = Self::parse_dirty_files_with_failures(
             &prev_states,
             &plan.dirty,
             project_dir,
             &provider,
             project_binding,
         )?;
+        parse_failures.extend(unusable);
         // per-file 诊断随 commit 与图、file states 在同一事务落库；一个文件要么成功要么失败，
         // 两类记录的路径不会重叠
         let FileContributions {

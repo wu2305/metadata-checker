@@ -13,6 +13,7 @@ use crate::graph_write_guard::SchemaGuard;
 use crate::superpage::{ActionEnabled, SpgAction, SpgComponent, links_to_resource};
 use crate::ui_sources::{ModelFields, ModelTarget, TableIdentity, UiProject, columns};
 use anyhow::{Context, Result};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -299,41 +300,50 @@ pub fn scan_raw_occurrences(value: &serde_json::Value, logical_path: &str) -> Ve
 
 /// 页面里可提交的输入组件，以及它们写入的 `<数据源>.<字段>`。
 struct SubmitFields<'a> {
-    /// `(组件 id, submitField)`，按页面顺序。
-    fields: Vec<(&'a str, &'a str)>,
+    /// `(组件 id, submitField)`，按页面顺序；上传、签名一类组件一个写几列，各占一项。
+    fields: Vec<(&'a str, Cow<'a, str>)>,
     components: HashMap<&'a str, &'a SpgComponent>,
 }
 
 impl<'a> SubmitFields<'a> {
-    fn new(components: &'a [SpgComponent]) -> Self {
+    fn new(
+        components: &'a [SpgComponent],
+        references: &'a crate::superpage::references::PageReferences,
+    ) -> Self {
         let mut by_id = HashMap::new();
         for component in components {
             by_id.entry(component.id.as_str()).or_insert(component);
         }
-        let fields = components
-            .iter()
-            .filter(|component| component.submit_data != Some(false))
-            .filter_map(|component| {
-                let field = component.properties.get("submitField")?;
-                Some((component.id.as_str(), field.as_str()))
-            })
-            .collect();
+        let mut columns: HashMap<&str, Vec<String>> = HashMap::new();
+        for (owner, source, column) in references.component_writes() {
+            let column = format!("{source}.{column}");
+            columns.entry(owner).or_default().push(column);
+        }
+        let mut fields = Vec::new();
+        for component in components.iter().filter(|c| c.submit_data != Some(false)) {
+            let id = component.id.as_str();
+            if let Some(field) = component.properties.get("submitField") {
+                fields.push((id, Cow::Borrowed(field.as_str())));
+            }
+            let columns = columns.remove(id).unwrap_or_default();
+            fields.extend(columns.into_iter().map(|column| (id, Cow::Owned(column))));
+        }
         Self {
             fields,
             components: by_id,
         }
     }
 
-    fn of_component(&self, id: &str) -> Option<&'a str> {
+    fn of_component(&self, id: &str) -> Option<&str> {
         let mut fields = self.fields.iter();
         fields
             .find(|(owner, _)| *owner == id)
-            .map(|(_, field)| *field)
+            .map(|(_, field)| field.as_ref())
     }
 
     /// 提交、校验动作包括的字段。范围的含义与平台执行时一致：点名容器时包括里面的全部输入；
     /// 没设范围时是按钮所在的对话框，不在对话框里才是整页。
-    fn of_action(&self, host: &SpgComponent, action: &SpgAction) -> Vec<&'a str> {
+    fn of_action(&self, host: &SpgComponent, action: &SpgAction) -> Vec<&str> {
         let dialog = || {
             let mut around = self.with_ancestors(&host.id);
             around.find(|component| component.component_type == "dialog")
@@ -361,12 +371,13 @@ impl<'a> SubmitFields<'a> {
                 self.with_ancestors(id)
                     .any(|component| roots.contains(&component.id.as_str()))
             })
-            .map(|(_, field)| *field)
+            .map(|(_, field)| field.as_ref())
             .collect()
     }
 
-    fn all(&self) -> Vec<&'a str> {
-        self.fields.iter().map(|(_, field)| *field).collect()
+    fn all(&self) -> Vec<&str> {
+        let fields = self.fields.iter();
+        fields.map(|(_, field)| field.as_ref()).collect()
     }
 
     /// 组件自己和它外面的各层。旧库里重复的 id 没有编号，父子可能互指，所以限定层数。
@@ -991,6 +1002,8 @@ fn collect_component_contexts_inner_with_context_and_diagnostics(
         for (key, value) in obj {
             if crate::superpage::NON_COMPONENT_CONTAINER_KEYS.contains(&key.as_str())
                 || ["components", "panels", "steps", "comps", "id", "type"].contains(&key.as_str())
+                // 传给内嵌页面的参数、上传附带写入的列：都不是组件，由各自的读取代码处理
+                || ["params", "moreFields"].contains(&key.as_str())
             {
                 continue;
             }
@@ -1529,7 +1542,7 @@ pub fn process_spg_file_in_catalog(
         }
     }
 
-    let submit_fields = SubmitFields::new(&meta.components);
+    let submit_fields = SubmitFields::new(&meta.components, &references);
     // 旧图保持原来的内容
     let settings = scope
         .enabled
@@ -1544,6 +1557,12 @@ pub fn process_spg_file_in_catalog(
         meta.components.iter().map(|c| c.id.as_str()).collect();
     // 项目图不为不存在的组件造节点，这类引用由扫描诊断报告；旧图保持原有行为
     let undeclared = |id: &str| scope.enabled && !component_id_set.contains(id);
+    let page_names = crate::superpage::page_names::PageNames::new(&meta);
+    let is_part = |id: &str, property: &str| {
+        let part = property.split('.').next().unwrap_or(property);
+        let owner = page_names.component(id);
+        owner.is_some_and(|owner| page_names.part(owner, part).is_some())
+    };
     // 页面 param 集合（M58.3 复核返修 P1-6）：裸 `${paramN}` 是参数引用而非数据
     // 上下文字段，不得落入下方「裸字段 + 继承 dataSet」的 Reads 建边分支
     let param_id_set: std::collections::HashSet<&str> =
@@ -1733,6 +1752,10 @@ pub fn process_spg_file_in_catalog(
                             )?;
                         }
                         crate::superpage::RefType::ComponentProperty(target_id, property) => {
+                            // `list1.column1.value` 指的是列，由 link_references 连到列上
+                            if scope.enabled && is_part(target_id, property) {
+                                continue;
+                            }
                             // 说明 D：与 dependency.rs 的语义对齐——ComponentProperty 与
                             // ComponentValue 一样建 comp→comp DependsOn 边，并带属性名。
                             // 不变式：parse 层（superpage/mod.rs resolve_ref_type /
@@ -2389,8 +2412,12 @@ pub fn process_spg_file_in_catalog(
                             }
                         }
                     }
-                    if targets.is_empty() && !action.submit_component.is_empty() {
-                        for sc in action.submit_component.iter().filter(|id| !undeclared(id)) {
+                    if action.data_set.is_none() {
+                        // 不写任何列的组件没有数据源可连，直接连到组件；同一动作里其余组件写列与否不影响它
+                        let without_field = action.submit_component.iter().filter(|id| {
+                            !undeclared(id) && submit_fields.of_component(id).is_none()
+                        });
+                        for sc in without_field {
                             let comp_full_id =
                                 format!("comp:{}|{}", rel_path.replace(r"\", "/"), sc);
                             let load_meta = serde_json::json!({

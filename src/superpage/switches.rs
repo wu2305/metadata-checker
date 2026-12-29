@@ -41,6 +41,9 @@ const ACTION_SWITCHES: [(&str, &str, On); 7] = [
     ("primaryKeyFieldValues", "dataRange", On::Is("primaryKey")),
 ];
 
+/// 没有值的组件：平台不编译它们的 `exp` 和 `value`。文件里有时留着，是组件由别的类型改来的。
+const WITHOUT_VALUE: [&str; 4] = ["canvas", "panel", "list", "dialog"];
+
 /// 按主键定位的提交动作用另一个开关，条件字段相同。
 const SUBMIT_BY_KEY: (&str, On) = ("submitRange", On::Is("primaryKey"));
 
@@ -80,6 +83,11 @@ fn visit(value: &mut Value, key: &str) {
                 && object.get("type").is_some_and(Value::is_string)
             {
                 retain_switched_on(object, &COMPONENT_SWITCHES, |_| false);
+                let kind = object.get("type").and_then(Value::as_str);
+                if kind.is_some_and(|kind| WITHOUT_VALUE.contains(&kind)) {
+                    object.remove("exp");
+                    object.remove("value");
+                }
             }
             for (name, child) in object.iter_mut() {
                 visit(child, name);
