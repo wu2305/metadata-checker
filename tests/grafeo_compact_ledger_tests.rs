@@ -290,7 +290,7 @@ fn graphs_with_full_records_open_and_are_rewritten_by_the_next_change() {
 }
 
 #[test]
-fn a_graph_that_no_longer_matches_its_records_is_rejected() {
+fn a_graph_that_no_longer_matches_its_records_is_rejected_then_rebuilt() {
     let project = Project::new("mismatch");
     let db = project.db("x.grafeo");
     scan(&project.source(), &db).expect("scan");
@@ -306,11 +306,16 @@ fn a_graph_that_no_longer_matches_its_records_is_rejected() {
         error.contains("GRAPH_OWNERSHIP_SCHEMA_STALE") && error.contains(PAGE),
         "{error}"
     );
-    // 没有文件变化时也不能绕过核对。
-    let error = scan(&project.source(), &db)
-        .expect_err("must not report a damaged graph as unchanged")
-        .to_string();
-    assert!(error.contains("GRAPH_OWNERSHIP_SCHEMA_STALE"), "{error}");
+    // 没有文件变化时也不能绕过核对；源文件都在，这次构建把图恢复完整。
+    let report = scan(&project.source(), &db).expect("rebuild");
+    assert_eq!(report.report.dirty, report.report.indexed);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|item| item.code == "GRAPH_REBUILT_AFTER_DAMAGE")
+    );
+    open(&db);
 }
 
 #[test]

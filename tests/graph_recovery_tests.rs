@@ -1,0 +1,138 @@
+//! 图库文件损坏后的构建：源文件都在，就应当自己恢复；说不清是谁的图，则保持原样。
+#![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
+
+#[path = "support/active_grafeo.rs"]
+#[allow(dead_code)]
+mod active_grafeo;
+
+use metadata_checker::graph_grafeo::GrafeoQueryReader;
+use metadata_checker::ownership::ProjectBinding;
+use metadata_checker::scanner::IndexReportWithDiagnostics;
+use metadata_checker::scanner::indexer::ProjectIndexer;
+use std::path::PathBuf;
+
+const REBUILT: &str = "GRAPH_REBUILT_AFTER_DAMAGE";
+
+struct Project {
+    root: PathBuf,
+    db: PathBuf,
+}
+
+impl Project {
+    fn built(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("graph-recovery-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tables = root.join("project/data/tables");
+        std::fs::create_dir_all(&tables).expect("tables");
+        std::fs::write(
+            tables.join("orders.tbl"),
+            r#"{"dimensions":[{"name":"ID","dbfield":"ID"}],"measures":[],"properties":{"dbTableName":"orders"}}"#,
+        )
+        .expect("table");
+        let project = Self {
+            db: root.join("graph.grafeo"),
+            root,
+        };
+        assert_eq!(project.scan("one").expect("first build").report.indexed, 1);
+        project
+    }
+
+    fn scan(&self, owner: &str) -> anyhow::Result<IndexReportWithDiagnostics> {
+        let binding = ProjectBinding::new(owner).expect("binding");
+        ProjectIndexer::scan_with_diagnostics_for_project(
+            &self.root.join("project"),
+            &self.db,
+            &binding,
+        )
+    }
+
+    fn nodes(&self) -> usize {
+        let binding = ProjectBinding::new("one").expect("binding");
+        GrafeoQueryReader::open_active(&self.db, Some(&binding))
+            .expect("open")
+            .query_gql_read_only("MATCH (n:Node) RETURN n.id", 10)
+            .expect("query")
+            .to_json()["rows"]
+            .as_array()
+            .map_or(0, Vec::len)
+    }
+
+    fn graph(&self) -> PathBuf {
+        active_grafeo::active_path(&self.db)
+    }
+
+    fn pointer(&self) -> PathBuf {
+        PathBuf::from(format!("{}.active", self.db.display()))
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn rebuilt(report: &IndexReportWithDiagnostics) -> bool {
+    report.diagnostics.iter().any(|item| item.code == REBUILT)
+}
+
+/// 目的：没有文件改动时也要发现图库文件坏了，重建并说明；下一次不再重复说明。
+/// 坏在没有内容的位置时不必重建，但图必须仍然完整可读。
+#[test]
+fn a_flipped_bit_is_found_and_repaired_without_any_source_change() {
+    let project = Project::built("flip");
+    let nodes = project.nodes();
+    assert!(nodes > 1);
+    let mut repaired = 0;
+    for part in 0..64 {
+        let graph = project.graph();
+        let mut bytes = std::fs::read(&graph).expect("graph");
+        let at = bytes.len() * part / 64;
+        bytes[at] ^= 4;
+        std::fs::write(&graph, bytes).expect("damage");
+        if rebuilt(&project.scan("one").expect("build after damage")) {
+            repaired += 1;
+            assert!(!rebuilt(&project.scan("one").expect("no change")));
+        }
+        assert_eq!(project.nodes(), nodes, "第 {part} 处");
+    }
+    assert!(repaired > 0, "没有一处损坏落在内容上");
+}
+
+/// 目的：图坏了而源目录又是空的（没挂载、路径写错），不能发布一张空图。
+#[test]
+fn a_damaged_graph_is_not_replaced_by_an_empty_one() {
+    let project = Project::built("empty");
+    std::fs::write(project.pointer(), "").expect("damage");
+    std::fs::remove_file(project.root.join("project/data/tables/orders.tbl")).expect("unmount");
+    let err = project.scan("one").expect_err("nothing to rebuild from");
+    assert!(err.to_string().contains("GRAPH_PROJECT_EMPTY"), "{err}");
+    assert_eq!(std::fs::read(project.pointer()).expect("pointer"), b"");
+}
+
+/// 目的：图属于别的项目时，即使文件校验不通过，也不替它重建。
+#[test]
+fn another_projects_graph_is_still_refused() {
+    let project = Project::built("owner");
+    std::fs::remove_file(project.graph().with_extension("manifest.json")).expect("damage");
+    let before = std::fs::read(project.pointer()).expect("pointer");
+    let err = project.scan("two").expect_err("other project");
+    assert!(err.to_string().contains("GRAPH_PROJECT_BINDING"), "{err}");
+    assert_eq!(std::fs::read(project.pointer()).expect("pointer"), before);
+}
+
+/// 目的：更新版本写的指针不是损坏，不能用旧版本的图顶替。
+#[test]
+fn a_pointer_from_a_newer_version_is_left_alone() {
+    let project = Project::built("newer");
+    let newer = std::fs::read_to_string(project.pointer())
+        .expect("pointer")
+        .replace("\"schema_version\":1", "\"schema_version\":2");
+    std::fs::write(project.pointer(), &newer).expect("newer");
+    project.scan("one").expect_err("newer format");
+    assert_eq!(
+        std::fs::read_to_string(project.pointer()).expect("pointer"),
+        newer
+    );
+}

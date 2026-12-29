@@ -381,6 +381,20 @@ pub fn ownership_conflict_diagnostics(
         .collect()
 }
 
+/// 图已重建，答案是完整的；要让人知道的是磁盘出过问题，以及此刻读不懂的源文件
+/// 不再有上一次的内容可用。
+#[cfg(feature = "grafeo-store")]
+fn rebuilt_after_damage(damage: &str) -> crate::output::Diagnostic {
+    crate::diagnostics::envelope_diagnostic(
+        crate::diagnostics::CODE_GRAPH_REBUILT_AFTER_DAMAGE,
+        1,
+        crate::output::Location::default(),
+        format!(
+            "The stored graph was damaged and has been rebuilt from the source files: {damage}"
+        ),
+    )
+}
+
 /// M59-B3：本轮解析失败、**未进候选图**的源文件.
 ///
 /// 旧行为是 `tbl.rs` 把非法 JSON 静默转成 `Ok(空集)`：配合「先删旧节点再重建」，
@@ -1251,6 +1265,8 @@ enum ScanBackend {
         candidate: CandidateFile,
         /// 打开候选的时刻，早于读任何源文件。
         opened_at: SystemTime,
+        /// 原来的图坏在哪里；`Some` 表示这次从空图重建。
+        damage: Option<String>,
     },
 }
 
@@ -1293,6 +1309,7 @@ impl Drop for CandidateFile {
             let _ = std::fs::remove_file(&self.path);
             let _ = std::fs::remove_file(crate::grafeo_generation::manifest_path(&self.path));
             let _ = std::fs::remove_file(crate::graph_grafeo::pre_upgrade_path(&self.path));
+            let _ = remove_if_exists(&crate::graph_grafeo::wal_path(&self.path));
         }
     }
 }
@@ -1305,20 +1322,53 @@ fn unix_millis(time: SystemTime) -> u64 {
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
+#[cfg(feature = "grafeo-store")]
+fn remove_if_exists(path: &Path) -> std::io::Result<()> {
+    // 引擎的 WAL 是一个目录。
+    let removed = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match removed {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
 impl ScanBackend {
+    /// 磁盘上的图坏了、本次从源文件重建时，返回坏在哪里。
+    fn damage(&self) -> Option<&str> {
+        match self {
+            #[cfg(feature = "grafeo-store")]
+            Self::GrafeoCandidate { damage, .. } => damage.as_deref(),
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "grafeo-store")]
     fn open_grafeo_candidate(
         db_path: &Path,
         project_binding: Option<&ProjectBinding>,
         ownership_enabled: bool,
     ) -> Result<Self> {
+        use crate::grafeo_generation::StoredGraph;
         let pointer = crate::grafeo_generation::ActivePointer::for_database(db_path);
-        let source = pointer
-            .resolve_candidate()
-            .map_err(|err| anyhow!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {err}"))?
+        let stored = crate::grafeo_generation::inspect_stored_graph(&pointer)
+            .map_err(|err| anyhow!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {err}"))?;
+        let (source, verified, mut damage) = match stored {
             // 指针机制之前建的库没有 `.active`，`db_path` 自己就是图库：必须拿它当来源，
             // 否则已绑定的旧库被整库重扫，未绑定的普通库则绕过归属校验被悄悄顶替。
-            .or_else(|| db_path.exists().then(|| db_path.to_path_buf()));
+            // 它没有登记过摘要，打不开时无从证明是我们建的，照旧报错。
+            StoredGraph::Unpublished => {
+                (db_path.exists().then(|| db_path.to_path_buf()), true, None)
+            }
+            StoredGraph::Published { path, verified } => (Some(path), verified, None),
+            StoredGraph::Lost { reason } if ownership_enabled => (None, true, Some(reason)),
+            StoredGraph::Lost { reason } => {
+                anyhow::bail!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {reason}")
+            }
+        };
         let name = db_path
             .file_name()
             .and_then(|name| name.to_str())
@@ -1347,10 +1397,36 @@ impl ScanBackend {
         let candidate_backup = crate::graph_grafeo::pre_upgrade_path(&candidate_path);
         let store = match (project_binding, ownership_enabled) {
             (Some(binding), true) => {
-                crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(&candidate_path, binding)
+                let open = || {
+                    crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(
+                        &candidate_path,
+                        binding,
+                    )
+                    .and_then(|store| {
+                        // 摘要不同不一定是损坏：文件可能只是被重写过。由引擎读一遍全部内容来定。
+                        if !verified {
+                            store.check_whole_file()?;
+                        }
+                        Ok(store)
+                    })
                     .map_err(|err| {
                         anyhow!("GRAPH_COMMIT_UNAVAILABLE: open candidate failed: {err}")
-                    })?
+                    })
+                };
+                match open() {
+                    Ok(store) => store,
+                    // 属于别的项目的图，坏了也不能替它重建。
+                    Err(err) if verified || err.to_string().contains("GRAPH_PROJECT_BINDING") => {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        damage = Some(format!("the graph file is damaged: {err}"));
+                        remove_if_exists(&candidate_path)?;
+                        remove_if_exists(&crate::graph_grafeo::wal_path(&candidate_path))?;
+                        remove_if_exists(&candidate_backup)?;
+                        open()?
+                    }
+                }
             }
             (Some(_), false) => anyhow::bail!(
                 "GRAPH_BACKEND_UNSUPPORTED: grafeo does not support bound scans without ownership"
@@ -1363,14 +1439,13 @@ impl ScanBackend {
         };
         // 旧格式的图库在打开时由引擎换成新格式，并留下一份原文件。这里打开的是副本，
         // 原图库还在原处，不需要再留。
-        if candidate_backup.exists() {
-            std::fs::remove_file(&candidate_backup)?;
-        }
+        remove_if_exists(&candidate_backup)?;
         Ok(Self::GrafeoCandidate {
             store,
             pointer,
             candidate,
             opened_at,
+            damage,
         })
     }
 
@@ -1445,6 +1520,7 @@ impl ScanBackend {
                 pointer,
                 mut candidate,
                 opened_at,
+                damage,
             } => {
                 // `commit.checkpoint` 是远端 diff-refresh 的同步水位。本地扫描没有远端
                 // 水位，`None` 就是如实的提交内容：manifest 对它同样取摘要，不作为拒绝
@@ -1465,9 +1541,15 @@ impl ScanBackend {
                 store
                     .close()
                     .map_err(|err| anyhow!("GRAPH_COMMIT_UNAVAILABLE: close candidate: {err}"))?;
-                let current = pointer.read().map_err(|err| {
-                    anyhow!("read active generation before candidate switch: {err}")
-                })?;
+                // 断电后指针不能指向一个还没落到磁盘上的文件。
+                std::fs::File::open(&candidate.path)?.sync_all()?;
+                let current = match pointer.read() {
+                    // 指针本身就是坏掉的那一个：由这次切换写出新的。
+                    Err(_) if damage.is_some() => None,
+                    read => read.map_err(|err| {
+                        anyhow!("read active generation before candidate switch: {err}")
+                    })?,
+                };
                 let identity = current.map(|generation| {
                     (
                         generation.generation.saturating_add(1),
@@ -2121,15 +2203,19 @@ impl ProjectIndexer {
                         return Ok(report);
                     }
                 }
-                return Self::scan_store_body(
-                    ScanBackend::open_grafeo_candidate(
-                        db_path,
-                        project_binding,
-                        ownership_enabled,
-                    )?,
+                let backend = ScanBackend::open_grafeo_candidate(
+                    db_path,
+                    project_binding,
+                    ownership_enabled,
+                )?;
+                let rebuilt = backend.damage().map(rebuilt_after_damage);
+                let mut report = Self::scan_store_body(
+                    backend,
                     project_dir,
                     project_binding.filter(|_| ownership_enabled),
-                );
+                )?;
+                report.diagnostics.extend(rebuilt);
+                return Ok(report);
             }
             #[cfg(not(feature = "grafeo-store"))]
             anyhow::bail!(
@@ -2177,6 +2263,14 @@ impl ProjectIndexer {
         let DiscoveredFiles { files, unusable } =
             Self::discover_sources(project_dir, ownership_enabled)?;
         // 目录写错、没挂载上时一个文件也找不到；照「全部删除」处理会清空整张图还报成功
+        if project_binding.is_some() && files.is_empty() {
+            if let Some(damage) = backend.damage() {
+                anyhow::bail!(
+                    "GRAPH_PROJECT_EMPTY: the stored graph is damaged ({damage}), and no metadata files were found in {} to rebuild it from. Check --project-dir",
+                    project_dir.display()
+                );
+            }
+        }
         if project_binding.is_some() && files.is_empty() && !prev_states.is_empty() {
             anyhow::bail!(
                 "GRAPH_PROJECT_EMPTY: no metadata files were found in {}, but the graph holds {} files. The graph was left as it is. Check --project-dir; to start over from an empty project, delete the graph database first",
@@ -2622,6 +2716,15 @@ impl ProjectIndexer {
             &[],
         );
         if !same_files || !stale_diagnostics.is_empty() {
+            return Ok(None);
+        }
+        // 引擎只校验读到的部分；说「没有变化」之前要确认整个文件都没坏。
+        if !matches!(
+            crate::grafeo_generation::inspect_stored_graph(
+                &crate::grafeo_generation::ActivePointer::for_database(db_path)
+            ),
+            Ok(crate::grafeo_generation::StoredGraph::Published { path, verified: true }) if path == candidate
+        ) {
             return Ok(None);
         }
         Self::unchanged_report(

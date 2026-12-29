@@ -46,6 +46,8 @@ pub const CODE_SCANNER_FILE_PARSE_FAILED: &str = "SCANNER_FILE_PARSE_FAILED";
 /// M58.3 复核返修：load_diagnostics 合并进查询响应时序列化失败的 fail-visible
 /// 兜底 code（answer_impact 经 `answer_effect` 派生为 partial）
 pub const CODE_DIAGNOSTIC_SERIALIZE_FAILED: &str = "DIAGNOSTIC_SERIALIZE_FAILED";
+/// 磁盘上的图已损坏或丢失，本次从源文件整张重建。只在重建的那一次报告。
+pub const CODE_GRAPH_REBUILT_AFTER_DAMAGE: &str = "GRAPH_REBUILT_AFTER_DAMAGE";
 /// 事实表示版本不兼容，拒绝把旧图当成完整证据加载。
 pub const CODE_GRAPH_SCHEMA_STALE: &str = "GRAPH_SCHEMA_STALE";
 /// M59-2 C：同一实体 id 存在多个不兼容 Definition（来源冲突）。

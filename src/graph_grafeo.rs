@@ -724,6 +724,17 @@ impl GrafeoGraphStore {
         Ok(store)
     }
 
+    /// 读一遍整个库文件并核对每一段的校验和。打开和查询只校验读到的部分。
+    pub(crate) fn check_whole_file(&self) -> GraphStoreResult<()> {
+        let found = self.db.validate().map_err(read_failed)?;
+        match found.errors.first() {
+            Some(first) => Err(GraphStoreError::Corrupted {
+                reason: format!("{}（共 {} 处）", first.message, found.errors.len()),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// 关闭库：落 checkpoint 到 `.grafeo` 文件并释放文件锁。
     /// 消费 `self`，因为 grafeo 关闭后该句柄不可再用。
     pub fn close(self) -> GraphStoreResult<()> {
