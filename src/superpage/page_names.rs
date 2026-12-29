@@ -66,15 +66,21 @@ impl<'v> Declared<'v> {
 impl<'v> PageNames<'v> {
     pub(crate) fn new(meta: &'v SuperPageMetadata) -> Self {
         let mut parts = HashMap::new();
-        for component in &meta.components {
-            if let Some(owner) = &component.parent_id
-                && is_part(&component.component_type)
-            {
-                // 重复的 id 已编号为 `id@2`，表达式里写的仍是原来的 id
-                let written = component.id.split('@').next().unwrap_or(&component.id);
-                parts
-                    .entry((owner.as_str(), written.to_lowercase()))
-                    .or_insert(component.id.as_str());
+        // 先登记完整的 id，再登记去掉编号的写法：重复的 id 已编号为 `id@2`，表达式里写的
+        // 仍是原来的 id；而 `@` 也可以是文件自己写的，这样的 id 要按原样找到。
+        for written in [
+            |id: &'v str| id,
+            |id: &'v str| id.split_once('@').map_or(id, |(declared, _)| declared),
+        ] {
+            for component in &meta.components {
+                if let Some(owner) = &component.parent_id
+                    && is_part(&component.component_type)
+                {
+                    let id = component.id.as_str();
+                    parts
+                        .entry((owner.as_str(), written(id).to_lowercase()))
+                        .or_insert(id);
+                }
             }
         }
         let mut param_names = Declared::default();

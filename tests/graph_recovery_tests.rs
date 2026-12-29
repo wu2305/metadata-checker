@@ -1,10 +1,7 @@
 //! 图库文件损坏后的构建：源文件都在，就应当自己恢复；说不清是谁的图，则保持原样。
 #![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
 
-#[path = "support/active_grafeo.rs"]
-#[allow(dead_code)]
-mod active_grafeo;
-
+use metadata_checker::grafeo_generation::{ActivePointer, reopen_complete_grafeo_candidate};
 use metadata_checker::graph_grafeo::GrafeoQueryReader;
 use metadata_checker::ownership::ProjectBinding;
 use metadata_checker::scanner::IndexReportWithDiagnostics;
@@ -59,7 +56,8 @@ impl Project {
     }
 
     fn graph(&self) -> PathBuf {
-        active_grafeo::active_path(&self.db)
+        reopen_complete_grafeo_candidate(&ActivePointer::for_database(&self.db))
+            .expect("active generation")
     }
 
     fn pointer(&self) -> PathBuf {

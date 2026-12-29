@@ -8,10 +8,7 @@
 //! --test graph_simulation_tests`。失败信息给出种子和步数，`SIM_SEED=<种子>` 只重放那一个。
 #![cfg(all(feature = "cli-local", feature = "grafeo-store"))]
 
-#[path = "support/active_grafeo.rs"]
-#[allow(dead_code)]
-mod active_grafeo;
-
+use metadata_checker::grafeo_generation::{ActivePointer, reopen_complete_grafeo_candidate};
 use metadata_checker::graph_grafeo::GrafeoQueryReader;
 use metadata_checker::ownership::ProjectBinding;
 use metadata_checker::scanner::indexer::ProjectIndexer;
@@ -657,7 +654,8 @@ fn simulate(seed: u64, steps: usize) {
 
 /// 停机或磁盘出错以后，图库旁边的文件可能变成的样子。
 fn damage(rng: &mut Rng, db: &Path) -> &'static str {
-    let graph = active_grafeo::active_path(db);
+    let graph = reopen_complete_grafeo_candidate(&ActivePointer::for_database(db))
+        .expect("active generation");
     let pointer = PathBuf::from(format!("{}.active", db.display()));
     let manifest = graph.with_extension("manifest.json");
     match rng.below(8) {

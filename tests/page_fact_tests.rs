@@ -1102,6 +1102,25 @@ fn list_columns_are_found_by_their_list() {
     );
 }
 
+/// 目的：文件自己写的 id 里可以有 `@2`，不能当成给重复 id 加的编号。
+#[test]
+fn a_declared_at_sign_is_part_of_the_column_id() {
+    let project = Project::with_page(
+        "at-sign",
+        json!([
+            {"id": "list1", "type": "list", "dataSet": "model1", "columns": [
+                {"id": "column1", "type": "list.column", "field": "model1.id"},
+                {"id": "column1@2", "type": "list.column", "field": "model1.status"}
+            ]},
+            {"id": "text1", "type": "text", "value": "${list1.column1@2.value}"},
+            {"id": "text2", "type": "text", "value": "${list1.column1.value}"}
+        ]),
+    );
+    let links = |id: &str| project.links(&component(id));
+    assert_eq!(links("text1"), set(&["DependsOn comp:column1@2"]));
+    assert_eq!(links("text2"), set(&["DependsOn comp:column1"]));
+}
+
 /// 目的：图片、条件样式的规则、进度条的值不写成 `=` 表达式，平台照样从中取数。
 #[test]
 fn display_settings_read_the_fields_they_name() {
