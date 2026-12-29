@@ -13,6 +13,7 @@ use crate::graph_write_guard::SchemaGuard;
 use crate::superpage::references::{
     PageReference, PageReferences, ReferenceOwner, ReferenceTarget, ReferenceUse, SourceExpression,
 };
+use crate::ui_sources::ModelTarget;
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -141,13 +142,19 @@ pub(super) fn link_condition(
             ReferenceTarget::Model { source, field } => {
                 let field = field.as_deref().unwrap_or_default();
                 let nodes = ensure_referenced_nodes(graph, source, field, scope)?;
-                nodes.field_id.into_iter().chain([nodes.model_id]).collect()
+                let own = nodes.field_id.into_iter().chain([nodes.model_id]);
+                own.chain(dimension_column_nodes(graph, target, scope)?)
+                    .collect()
             }
             ReferenceTarget::OptionColumn {
                 source,
                 field,
                 column,
-            } => option_column_nodes(graph, source, field, column, scope)?,
+            } => {
+                let mut nodes = option_column_nodes(graph, source, field, column, scope)?;
+                nodes.extend(dimension_column_nodes(graph, target, scope)?);
+                nodes
+            }
             other => {
                 if let ReferenceTarget::Component {
                     property: Some(property),
@@ -185,6 +192,34 @@ fn option_column_nodes(
     let Ok((table, key, name)) = scope.sources.option_column(source, field, column) else {
         return Ok(Vec::new());
     };
+    column_nodes(graph, table, key, name)
+}
+
+/// 引用再取维表属性时（`客户.名称`）用到的维表列，以及它们所在的表；其他引用为空。
+pub(super) fn dimension_column_nodes(
+    graph: &mut dyn GraphWriteStore,
+    target: &ReferenceTarget,
+    scope: &PageScope<'_>,
+) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for (table, key) in scope.sources.dimension_columns(target) {
+        ids.extend(column_nodes(
+            graph,
+            &table.target,
+            key,
+            table.display_name(key),
+        )?);
+    }
+    Ok(ids)
+}
+
+/// 表的一列和表自己的节点，还没有就先建；它们的内容由表文件自己的扫描补全。
+fn column_nodes(
+    graph: &mut dyn GraphWriteStore,
+    table: &ModelTarget,
+    key: &str,
+    name: &str,
+) -> Result<Vec<String>> {
     let nodes = [
         (table.field_node_id(key), NodeType::Field, name),
         (table.node_id(), NodeType::Model, table.name.as_str()),
@@ -231,6 +266,17 @@ fn link_reference(
     if writes {
         // FieldWrite 也用于校验和加载，要靠 operation 区分
         edge_meta["operation"] = json!(format!("{edge_type:?}"));
+    }
+
+    // 写入的是本表的列，不会写到维表里
+    if !writes {
+        let columns = dimension_column_nodes(graph, &reference.target, scope)?;
+        for node in columns {
+            if linked.is_new(graph, (&from, &node, &edge_type), reference) {
+                let (written, meta) = (Some(reference.target.written()), Some(edge_meta.clone()));
+                add_edge_with_meta(graph, &from, &node, edge_type.clone(), written, meta)?;
+            }
+        }
     }
 
     if let ReferenceTarget::Model { source, field } = &reference.target {

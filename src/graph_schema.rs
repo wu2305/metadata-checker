@@ -587,7 +587,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
             req(
                 "condition_type",
                 Str,
-                "What kind of expression this is: FieldExp, VisibleCondition (shown while it holds), DisableCondition (locked while it holds), SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro. In tables and dataflows: StepFilter, JoinCondition, ComputedColumn, AggregateColumn, SplitColumn, PivotColumn, UnpivotColumn (the columns or fixed values it takes, one per new row), UpdateAssignment, UpdateCondition, TableColumnExp, TableFilter and ColumnDefault. On page sources: CustomFieldExp and SourceParam.",
+                "What kind of expression this is: FieldExp, VisibleCondition (shown while it holds), DisableCondition (locked while it holds), SourceFilterExp, ... On dashboards and reports also CustomFieldExp, ComponentFilter, HavingFilter, SortExp, StyleCondition, ActionValueExp and TextMacro. In tables and dataflows: StepFilter, JoinCondition, ComputedColumn, AggregateColumn, SplitColumn, PivotColumn, UnpivotColumn (the columns or fixed values it takes, one per new row), UpdateAssignment, UpdateCondition, TableColumnExp, TableFilter and ColumnDefault. On page sources: CustomFieldExp, SourceParam, and AutoFilter / AutoSort (an input component that filters or sorts the source by what the user enters, see the rule model-filters-are-conditions; raw_expr is only the filtered column).",
             ),
             req(
                 "effect_type",
@@ -1759,7 +1759,7 @@ const INTERPRETATION_RULES: &[InterpretationRule] = &[
     },
     InterpretationRule {
         id: "model-filters-are-conditions",
-        rule: "Filters configured on a model are Condition nodes owned by that model (DependsOn edge with meta.operation = Conditions, json_path starting with sources[...].filter). Read their raw_expr for the filter fields and values. A row must match all filters of a source, unless their meta has combined_with OR: then one match is enough.",
+        rule: "Filters configured on a model are Condition nodes owned by that model (DependsOn edge with meta.operation = Conditions, json_path starting with sources[...].filter). Read their raw_expr for the filter fields and values. A row must match all filters of a source, unless their meta has combined_with OR: then one match is enough. Filters with condition_type AutoFilter are not written as an expression in the page: the input component they depend on filters the column by its value, in addition to the other filters, and does nothing while it is empty or hidden.",
     },
     InterpretationRule {
         id: "portals-list-pages-and-decide-the-device",

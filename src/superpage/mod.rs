@@ -13,6 +13,7 @@ use std::path::Path;
 ///
 /// 表达式引用解析：识别组件值引用、模型字段引用、页面参数引用等。
 mod component_ids;
+pub(crate) mod page_names;
 mod raw_types;
 pub(crate) mod switches;
 pub(crate) use component_ids::{check_ids, components_by_id};

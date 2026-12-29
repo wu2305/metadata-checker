@@ -677,11 +677,14 @@ impl Parser<'_, '_> {
         let is_rule = key == "value" && holder.get("type").is_some_and(|kind| kind == "exp");
         // 动作参数用 `field` 指定取哪个字段的值
         let is_action_field = key == "field" && matches!(site.owner, Owner::Action(..));
+        // 跳转传的参数直接写 `combobox1.value`，不带 `=`
+        let is_action_value = key == "value" && matches!(site.owner, Owner::Action(..));
         if is_rule
             || is_action_field
             || text.starts_with('=')
             || EXPRESSION_KEYS.contains(&key)
             || self.starts_with_source(text)
+            || (is_action_value && self.starts_with_component(text))
         {
             if !text.trim().is_empty() {
                 self.push_numbered(&named, named.purpose(key, false), text, json_path);
@@ -698,6 +701,11 @@ impl Parser<'_, '_> {
     fn starts_with_source(&self, text: &str) -> bool {
         text.split_once('.')
             .is_some_and(|(head, _)| self.sources.contains_key(&head.to_lowercase()))
+    }
+
+    fn starts_with_component(&self, text: &str) -> bool {
+        text.split_once('.')
+            .is_some_and(|(head, _)| self.component_ids.contains_key(&head.to_lowercase()))
     }
 
     /// 数据项上说明口径与展示的属性；只属于数据项自己的表达式，不传给其中的排序、文字等。

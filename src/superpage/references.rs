@@ -12,6 +12,7 @@
 //!
 //! 对不上任何声明的名称不猜测，放进 [`PageReferences::unresolved`]，由扫描诊断如实报告。
 
+use super::page_names::PageNames;
 use super::{ActionEnabled, NON_COMPONENT_CONTAINER_KEYS, SuperPageMetadata};
 use crate::ui_sources::expression;
 use serde_json::{Map, Value};
@@ -60,6 +61,12 @@ const UPLOAD_COLUMN_KEYS: [&str; 5] = [
 
 /// 签名组件写入的列。
 const SIGN_COLUMN_KEYS: [&str; 2] = ["contentField", "modifyTimeField"];
+
+/// `value` 整个是表达式的组件；其他组件的 `value` 是可以带 `${...}` 的文字。
+const BAR_TYPES: [&str; 2] = ["dataBar", "iconBar"];
+
+/// 勾选类组件。
+const CHECK_TYPES: [&str; 2] = ["checkbox", "switchbox"];
 
 /// 引用写在哪个对象上。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -115,6 +122,15 @@ pub enum ReferenceTarget {
 }
 
 impl ReferenceTarget {
+    /// 不带类别的写法：`<数据源>.<字段>`、列名或 id。
+    pub fn written(&self) -> String {
+        let symbol = self.symbol();
+        match symbol.split_once(':') {
+            Some((_, written)) => written.to_string(),
+            None => symbol,
+        }
+    }
+
     /// 条件节点 `referenced_symbols` 里的写法。
     pub fn symbol(&self) -> String {
         let join = |kind: &str, id: &str, rest: &Option<String>| match rest {
@@ -210,9 +226,7 @@ impl PageReferences {
 /// 数据源自己的过滤条件不在这里：它们是 Condition 节点，见 [`crate::conditions`]。
 pub fn page_references(meta: &SuperPageMetadata) -> PageReferences {
     let mut collector = Collector {
-        sources: meta.sources.iter().map(|s| s.id.as_str()).collect(),
-        components: meta.components.iter().map(|c| c.id.as_str()).collect(),
-        params: meta.params.iter().map(|p| p.id.as_str()).collect(),
+        names: PageNames::new(meta),
         written: HashSet::new(),
         result: PageReferences::default(),
     };
@@ -246,11 +260,16 @@ pub enum SourceRole {
     Param(String),
     /// 数据源的过滤条件；它的节点由 [`crate::conditions`] 建立。
     Filter,
+    /// 打开「自动过滤」的输入组件：用户填的值过滤数据源的一列，页面里没有写成表达式。
+    AutoFilter(String),
+    /// 过滤栏里的排序按钮：按数据源的一列排序。
+    AutoSort(String),
 }
 
-/// 数据源的自定义字段、传出的参数与过滤条件。
+/// 数据源的自定义字段、传出的参数、过滤条件，以及自动过滤它的输入组件。
 pub fn source_expressions(meta: &SuperPageMetadata) -> Vec<SourceExpression> {
     let mut found = Vec::new();
+    let page_names = PageNames::new(meta);
     let sources = meta.raw.get("sources").and_then(Value::as_array);
     for (index, source) in sources.into_iter().flatten().enumerate() {
         let text = |value: &Value, key: &str| {
@@ -266,10 +285,10 @@ pub fn source_expressions(meta: &SuperPageMetadata) -> Vec<SourceExpression> {
         };
         let mut read = |role: SourceRole, raw: String, json_path: String| {
             let expressions = match (&role, raw.strip_prefix('=')) {
-                (SourceRole::CustomField { .. } | SourceRole::Filter, _) => vec![raw.as_str()],
                 (SourceRole::Param(_), Some(expression)) => vec![expression],
                 // 其余写法是普通文字，只有 `${...}` 是表达式
                 (SourceRole::Param(_), None) => expression::macros(&raw).into_iter().collect(),
+                _ => vec![raw.as_str()],
             };
             let mut references = Vec::new();
             let mut unresolved = Vec::new();
@@ -278,7 +297,7 @@ pub fn source_expressions(meta: &SuperPageMetadata) -> Vec<SourceExpression> {
                     Ok(names) => {
                         for name in names {
                             let written = name.chain.join(".");
-                            match source_reference(meta, &id, &role, &name.chain) {
+                            match source_reference(&page_names, &id, &role, &name.chain) {
                                 Some(target) => references.push((written, target)),
                                 None => unresolved.push(format!(
                                     "'{written}' is not a data source, component or parameter of this page"
@@ -324,39 +343,99 @@ pub fn source_expressions(meta: &SuperPageMetadata) -> Vec<SourceExpression> {
             }
         }
     }
+    if let Some(canvas) = meta.raw.get("canvas") {
+        automatic_filters(canvas, "canvas", &page_names, &mut found);
+    }
     found
+}
+
+/// 打开 `autoFilter` 的组件过滤哪个数据源的哪一列。
+///
+/// 单个输入组件写在 `conditionField`，没写就不过滤；过滤栏、字段过滤器过滤自己的 `dataSet`，
+/// 列写在里面每一项的 `field`。
+fn automatic_filters(
+    value: &Value,
+    path: &str,
+    names: &PageNames<'_>,
+    found: &mut Vec<SourceExpression>,
+) {
+    let object = match value {
+        Value::Object(object) => object,
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                automatic_filters(item, &format!("{path}[{index}]"), names, found);
+            }
+            return;
+        }
+        _ => return,
+    };
+    let text = |object: &Map<String, Value>, key: &str| {
+        object.get(key).and_then(Value::as_str).map(str::to_string)
+    };
+    let mut add = |id: &str, role: SourceRole, raw: String, json_path: String| {
+        let named = raw.trim().split_once('.');
+        let Some((source, field)) =
+            named.and_then(|(source, field)| Some((names.source(source)?, field)))
+        else {
+            return;
+        };
+        let component = ReferenceTarget::Component {
+            id: id.to_string(),
+            property: None,
+        };
+        let references = vec![
+            (id.to_string(), component),
+            (raw.clone(), model_field(source, field)),
+        ];
+        found.push(SourceExpression {
+            source: source.to_string(),
+            role,
+            json_path,
+            references,
+            raw,
+            unresolved: Vec::new(),
+        });
+    };
+    if object.get("autoFilter") == Some(&Value::Bool(true))
+        && let Some(id) = text(object, "id").filter(|_| object.contains_key("type"))
+    {
+        if let Some(raw) = text(object, "conditionField") {
+            let role = SourceRole::AutoFilter(id.clone());
+            add(&id, role, raw, format!("{path}.conditionField"));
+        }
+        let parts = object.get("comps").and_then(Value::as_array);
+        for (index, part) in parts.into_iter().flatten().enumerate() {
+            let Some(part) = part.as_object() else {
+                continue;
+            };
+            if let (Some(id), Some(kind), Some(raw)) =
+                (text(part, "id"), text(part, "type"), text(part, "field"))
+            {
+                let role = match kind.ends_with(".sortButton") {
+                    true => SourceRole::AutoSort(id.clone()),
+                    false => SourceRole::AutoFilter(id.clone()),
+                };
+                add(&id, role, raw, format!("{path}.comps[{index}].field"));
+            }
+        }
+    }
+    for (key, child) in object {
+        automatic_filters(child, &format!("{path}.{key}"), names, found);
+    }
 }
 
 /// 数据源表达式里的一个名称。自定义字段和过滤条件里的裸名称是数据源自己的列。
 fn source_reference(
-    meta: &SuperPageMetadata,
+    names: &PageNames<'_>,
     source: &str,
     role: &SourceRole,
     chain: &[String],
 ) -> Option<ReferenceTarget> {
-    let (first, rest) = chain.split_first()?;
-    let rest = (!rest.is_empty()).then(|| rest.join("."));
-    if meta.sources.iter().any(|declared| declared.id == *first) {
-        let source = first.clone();
-        return Some(ReferenceTarget::Model {
-            source,
-            field: rest,
-        });
-    }
-    if meta.components.iter().any(|declared| declared.id == *first) {
-        let id = first.clone();
-        return Some(ReferenceTarget::Component { id, property: rest });
-    }
-    if meta.params.iter().any(|declared| declared.id == *first) {
-        return Some(ReferenceTarget::Param(first.clone()));
-    }
-    if let Some(root) = first.strip_prefix('$') {
-        return Some(match rest {
-            Some(rest) => ReferenceTarget::UserProperty(format!("{root}.{rest}")),
-            None => ReferenceTarget::SystemVar(first.clone()),
-        });
-    }
-    (!matches!(role, SourceRole::Param(_))).then(|| model_field(source, &chain.join(".")))
+    let own_column = || Some(model_field(source, &chain.join(".")));
+    names.resolve(chain).or_else(|| match role {
+        SourceRole::Param(_) => None,
+        _ => own_column(),
+    })
 }
 
 /// `itemFilter` 过滤的选项来自哪里；其中的裸名称是选项列表的列。
@@ -401,9 +480,7 @@ enum Reading {
 }
 
 struct Collector<'v> {
-    sources: HashSet<&'v str>,
-    components: HashSet<&'v str>,
-    params: HashSet<&'v str>,
+    names: PageNames<'v>,
     /// 已经作为写入的列名收集过的位置，不再按读取解释。
     written: HashSet<String>,
     result: PageReferences,
@@ -442,7 +519,7 @@ impl<'v> Collector<'v> {
             self.key_reads(object, path, &scope);
         } else if !NON_COMPONENT_CONTAINER_KEYS.contains(&key)
             && let (Some(id), Some(_)) = (text("id"), text("type"))
-            && self.components.contains(id)
+            && self.names.component(id) == Some(id)
         {
             scope.owner = Some(ReferenceOwner::Component(id.to_string()));
             scope.action = None;
@@ -456,10 +533,24 @@ impl<'v> Collector<'v> {
             }
         }
         for (name, child) in object {
-            // `value` 装的是不是表达式由并列的 `valueType` 说明；动作链接的 `data` 恒为表达式。
-            let is_expression = name == "value"
-                && (text("valueType") == Some("exp")
-                    || (key == "data" && scope.action_type() == "link"));
+            // `value` 装的是不是表达式由并列的 `valueType` 说明；动作链接的 `data`、条件样式的
+            // 规则和条形图标的取值恒为表达式。
+            let is_expression = match name.as_str() {
+                "value" => {
+                    text("valueType") == Some("exp")
+                        || (key == "data" && scope.action_type() == "link")
+                        || key == "rule"
+                        || (scope.action.is_none()
+                            && text("type").is_some_and(|kind| BAR_TYPES.contains(&kind)))
+                }
+                "leftValue" | "rightValue" => key == "rule",
+                // 勾选类组件的默认值是表达式，其他组件的要以 `=` 开头才是
+                "defaultValue" => {
+                    scope.action.is_none()
+                        && text("type").is_some_and(|kind| CHECK_TYPES.contains(&kind))
+                }
+                _ => false,
+            };
             let child_path = format!("{path}.{name}");
             match child {
                 Value::String(filter) if name == "itemFilter" && !filter.is_empty() => {
@@ -489,11 +580,11 @@ impl<'v> Collector<'v> {
             .iter()
             .filter_map(|key| component.get(*key)?.as_str());
         let from = bindings.find_map(|binding| match binding.split_once('.') {
-            _ if self.sources.contains(binding) => Some(Items::Source(binding)),
-            Some((source, field)) if self.sources.contains(source) => {
+            Some((source, field)) => {
+                let source = self.names.source(source)?;
                 Some(Items::Field { source, field })
             }
-            _ => None,
+            None => self.names.source(binding).map(Items::Source),
         });
         from.unwrap_or(Items::Unknown)
     }
@@ -507,7 +598,7 @@ impl<'v> Collector<'v> {
         candidates
             .iter()
             .filter_map(Value::as_str)
-            .find(|name| self.sources.contains(name))
+            .find_map(|name| self.names.source(name))
     }
 
     /// 上传、富文本、签名组件把结果拆开写进 `dataSet` 的几列：列名单独写在各自的属性里，
@@ -633,6 +724,9 @@ impl<'v> Collector<'v> {
         if holds_expression(key) {
             return self.expression(text, Reading::Expression, place, scope);
         }
+        if key == "image" {
+            return self.image(place, scope);
+        }
         if self.names_undeclared_source(key, text) {
             let detail = format!("data source of '{text}' is not declared on this page");
             return self.unresolved(path, detail, scope);
@@ -641,36 +735,64 @@ impl<'v> Collector<'v> {
         if key == "submitField" || (key == "models" && scope.action_type() == "refreshModels") {
             return;
         }
-        if key == "responseToVarName" && !self.params.contains(text) {
+        if key == "responseToVarName" && self.names.param(text).is_none() {
             let detail = format!("parameter '{text}' is not declared on this page");
             return self.unresolved(path, detail, scope);
         }
         if let Some((source, field)) = text.trim().split_once('.')
-            && self.sources.contains(source)
+            && let Some(source) = self.names.source(source)
             && is_plain_field(field)
         {
             return self.push(model_field(source, field), ReferenceUse::Read, place, scope);
         }
-        if SOURCE_KEYS.contains(&key) && self.sources.contains(text) {
+        if SOURCE_KEYS.contains(&key)
+            && let Some(source) = self.names.source(text)
+        {
             let target = ReferenceTarget::Model {
-                source: text.to_string(),
+                source: source.to_string(),
                 field: None,
             };
             return self.push(target, source_use(key, scope.action_type()), place, scope);
         }
         if let Some(usage) = component_use(key, scope.action.is_some()) {
-            if !self.components.contains(text) {
+            let Some(id) = self.names.component(text) else {
                 let detail = format!("component '{text}' does not exist on this page");
                 return self.unresolved(path, detail, scope);
-            }
+            };
             let target = ReferenceTarget::Component {
-                id: text.to_string(),
+                id: id.to_string(),
                 property: None,
             };
             return self.push(target, usage, place, scope);
         }
         if LOOSE_KEYS.contains(&key) {
             self.expression(text, Reading::Loose, place, scope);
+        }
+    }
+
+    /// 图片写成一段用空格分开的设置：`cover field model1.photo 0 0 100 no-repeat center`；
+    /// 第二项是 `field` 时，第三项是装着图片的字段。
+    fn image(&mut self, (key, text, path): (&str, &str, &str), scope: &Scope<'v>) {
+        let mut settings = text.split_whitespace().skip(1);
+        if settings.next() != Some("field") {
+            return;
+        }
+        let Some(written) = settings.next() else {
+            return;
+        };
+        let named = written.split_once('.').and_then(|(source, field)| {
+            let source = self.names.source(source)?;
+            Some((source, field))
+        });
+        match named {
+            Some((source, field)) => {
+                let target = model_field(source, field);
+                self.push(target, ReferenceUse::Read, (key, text, path), scope);
+            }
+            None => {
+                let detail = format!("data source of '{written}' is not declared on this page");
+                self.unresolved(path, detail, scope);
+            }
         }
     }
 
@@ -682,7 +804,7 @@ impl<'v> Collector<'v> {
             _ if SOURCE_KEYS.contains(&key) && key != "dimension" && text != "all" => text,
             _ => return false,
         };
-        !self.sources.contains(source)
+        self.names.source(source).is_none()
     }
 
     fn expression(
@@ -702,28 +824,14 @@ impl<'v> Collector<'v> {
             }
         };
         for name in names {
-            let Some((first, rest)) = name.chain.split_first() else {
-                continue;
-            };
-            let rest = (!rest.is_empty()).then(|| rest.join("."));
-            let first = first.as_str();
             let mut from_context = false;
-            let target = if self.sources.contains(first) {
-                ReferenceTarget::Model {
-                    source: first.to_string(),
-                    field: rest,
-                }
-            } else if self.components.contains(first) {
+            let target = if let Some(target) = self.names.resolve(&name.chain) {
+                target
+            } else if let (true, Some(own)) = (is_self(&name.chain), &scope.owner) {
+                // `self` 是条件样式所在的组件
                 ReferenceTarget::Component {
-                    id: first.to_string(),
-                    property: rest,
-                }
-            } else if self.params.contains(first) {
-                ReferenceTarget::Param(first.to_string())
-            } else if let Some(root) = first.strip_prefix('$') {
-                match rest {
-                    Some(rest) => ReferenceTarget::UserProperty(format!("{root}.{rest}")),
-                    None => ReferenceTarget::SystemVar(first.to_string()),
+                    id: own.component().to_string(),
+                    property: None,
                 }
             } else if reading == Reading::Loose {
                 continue;
@@ -748,6 +856,8 @@ impl<'v> Collector<'v> {
             } else if let Some(source) = scope.data_set {
                 from_context = true;
                 model_field(source, &name.chain.join("."))
+            } else if let Some(param) = self.names.param_named(&name.chain[0]) {
+                ReferenceTarget::Param(param.to_string())
             } else {
                 let written = name.chain.join(".");
                 self.unresolved(
@@ -815,6 +925,12 @@ fn model_field(source: &str, field: &str) -> ReferenceTarget {
         source: source.to_string(),
         field: Some(field.to_string()),
     }
+}
+
+fn is_self(chain: &[String]) -> bool {
+    chain
+        .first()
+        .is_some_and(|name| name.eq_ignore_ascii_case("self"))
 }
 
 /// `<数据源>.` 之后是否就是一个字段名，而不是以它开头的表达式。字段业务名可以含空格和括号。

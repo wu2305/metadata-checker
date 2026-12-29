@@ -4,7 +4,7 @@
 //! 结果，两边不会对「哪些引用连得上」给出不同的答案。
 
 use super::PageIdentityMode;
-use crate::superpage::references::{PageReferences, ReferenceTarget};
+use crate::superpage::references::{PageReferences, ReferenceTarget, source_expressions};
 use crate::superpage::{SpgSource, SuperPageMetadata};
 use crate::ui_sources::flow::{self, FlowLogic};
 use crate::ui_sources::{ModelFields, ModelTarget, TableIdentity, UiProject, flow_inputs};
@@ -64,12 +64,16 @@ pub(super) enum Column<'a> {
 /// `(数据源, 字段)` 的选项所在的表，或找不到的原因。
 type OptionTables = HashMap<(String, String), Result<Arc<ModelFields>, String>>;
 
+/// 引用经字段取到的维表列，逐级一项：`客户.地区.名称` 先后用到客户表的地区、地区表的名称。
+type DimensionColumns = HashMap<ReferenceTarget, Vec<(Arc<ModelFields>, String)>>;
+
 #[derive(Default)]
 pub(super) struct PageSources {
     tables: HashMap<String, SourceTable>,
     flows: HashMap<String, EmbeddedFlow>,
     pub(super) unresolved: Vec<UnresolvedTable>,
     option_tables: OptionTables,
+    dimension_columns: DimensionColumns,
     /// 解析时查过的表文件，含不存在的：它们出现、消失或改动时要重新解析本页。
     pub(super) consulted: BTreeSet<String>,
 }
@@ -105,8 +109,91 @@ impl PageSources {
                     }
                 }
             }
+            let of_sources = source_expressions(meta);
+            let of_sources = of_sources.iter().flat_map(|found| &found.references);
+            let targets = references.found.iter().map(|found| &found.target);
+            for target in targets.chain(of_sources.map(|(_, target)| target)) {
+                if !found.dimension_columns.contains_key(target) {
+                    found.follow_dimensions(page, target, project)?;
+                }
+            }
         }
         Ok(found)
+    }
+
+    /// 沿 `字段.维表属性.…` 逐级找到维表的列。
+    ///
+    /// 日期字段的 `.year`、各种字段的 `.txt` 也写在这个位置：它们不是列，在那一级停下。
+    fn follow_dimensions(
+        &mut self,
+        page: &str,
+        target: &ReferenceTarget,
+        project: &UiProject<'_>,
+    ) -> Result<()> {
+        let (start, written, mut from) = match target {
+            ReferenceTarget::Model {
+                source,
+                field: Some(field),
+            } if field.contains('.') => {
+                let from = self.tables.get(source).map(|table| &table.target.path);
+                let from = from.map_or(page, String::as_str).to_string();
+                (self.fields_of(source).cloned().map(Arc::new), field, from)
+            }
+            ReferenceTarget::OptionColumn {
+                source,
+                field,
+                column,
+            } if column.contains('.') => {
+                let key = (source.clone(), field.clone());
+                let Some(Ok(table)) = self.option_tables.get(&key) else {
+                    return Ok(());
+                };
+                (Some(table.clone()), column, table.target.path.clone())
+            }
+            _ => return Ok(()),
+        };
+        let Some(mut table) = start else {
+            return Ok(());
+        };
+        let mut columns = Vec::new();
+        let mut parts = written.split('.');
+        let mut column = parts.next().unwrap_or_default();
+        for next in parts {
+            let key = table.column_or_display_name(column);
+            let Some(reference) = key.and_then(|key| table.dimension_table(key)) else {
+                break;
+            };
+            if let Ok(path) = project.resolve_path(&from, reference) {
+                self.consulted.insert(path);
+            }
+            // 指不到维表的字段由表文件自己的扫描报告
+            let Ok(dimension) = project.resolve_table(&from, reference) else {
+                break;
+            };
+            let Ok(dimension) = project.table(&dimension.path) else {
+                break;
+            };
+            let Some(key) = dimension.column_or_display_name(next).map(str::to_string) else {
+                break;
+            };
+            from = dimension.target.path.clone();
+            columns.push((dimension.clone(), key));
+            (table, column) = (dimension, next);
+        }
+        self.dimension_columns.insert(target.clone(), columns);
+        Ok(())
+    }
+
+    /// 引用经字段取到的维表列。
+    pub(super) fn dimension_columns(
+        &self,
+        target: &ReferenceTarget,
+    ) -> impl Iterator<Item = (&ModelFields, &str)> {
+        let columns = self.dimension_columns.get(target);
+        columns
+            .into_iter()
+            .flatten()
+            .map(|(table, key)| (&**table, key.as_str()))
     }
 
     /// 选项来自字段的维表；字段没有维表时来自字段所在的表。

@@ -945,3 +945,255 @@ fn only_the_current_and_the_previous_graph_are_kept() {
             .contains("Contains comp:input4")
     );
 }
+
+/// 目的：打开「自动过滤」的输入组件会过滤数据，页面里却没有写成表达式；没写过滤哪一列的不过滤。
+#[test]
+fn inputs_that_filter_automatically_are_filters_of_the_source() {
+    let project = Project::with_page(
+        "auto-filter",
+        json!([
+            {"id": "input1", "type": "input", "autoFilter": true, "conditionField": "model1.status"},
+            {"id": "input2", "type": "input", "autoFilter": true},
+            {"id": "input3", "type": "input", "autoFilter": false, "conditionField": "model1.status"},
+            {"id": "bar1", "type": "filterBar", "autoFilter": true, "dataSet": "model2", "comps": [
+                {"id": "comp1", "type": "filterBar.comp", "field": "MODEL2.owner"},
+                {"id": "sort1", "type": "filterBar.sortButton", "field": "model2.total"}
+            ]}
+        ]),
+    );
+    let rows = project
+        .rows("MATCH (n:Node) WHERE n.id CONTAINS '#auto' RETURN n.id, n.meta ORDER BY n.id");
+    let found: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let id = row[0].as_str().expect("id");
+            let meta: Value = serde_json::from_str(row[1].as_str().expect("meta")).expect("json");
+            assert_eq!(meta["owner_type"], "ModelSource");
+            format!(
+                "{} {}",
+                id.replace(&format!("cond:{PAGE}|"), ""),
+                meta["effect_type"]
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "model1#autoFilter.input1#0 \"Filter\"",
+            "model2#autoFilter.comp1#0 \"Filter\"",
+            "model2#autoSort.sort1#0 \"Sort\"",
+        ]
+    );
+    assert_eq!(
+        project.links(&format!("cond:{PAGE}|model2#autoFilter.comp1#0")),
+        set(&[
+            "DependsOn comp:comp1",
+            "DependsOn field:model2.owner",
+            "DependsOn model:model2",
+        ])
+    );
+}
+
+/// 目的：`字段.维表的列` 用到维表那一列；写错的只连字段，日期的 `.year` 不是列。
+#[test]
+fn a_column_reached_through_a_field_is_the_dimension_tables_column() {
+    let project = Project::new("dimension-columns");
+    let table = |columns: Value| json!({"dimensions": columns, "properties": {}});
+    let column = |name: &str| json!({"name": name, "dbfield": name});
+    let keyed =
+        |name: &str, path: &str| json!({"name": name, "dbfield": name, "dimensionPath": path});
+    project.write(
+        "data/tables/orders.tbl",
+        &table(json!([
+            column("id"),
+            column("day"),
+            keyed("customer", "$DATA:/customers.tbl")
+        ])),
+    );
+    project.write(
+        "data/tables/customers.tbl",
+        &table(json!([
+            column("id"),
+            column("phone"),
+            keyed("city", "$DATA:/cities.tbl")
+        ])),
+    );
+    project.write(
+        "data/tables/cities.tbl",
+        &table(json!([column("id"), column("region")])),
+    );
+    let content = page(json!([
+        {"id": "text1", "type": "text", "value": "${model1.customer.city.region}"},
+        {"id": "text2", "type": "text", "value": "${model1.day.year}"},
+        {"id": "text3", "type": "text", "value": "${model1.customer.nothing}"}
+    ]));
+    project.write(PAGE, &content);
+    project.scan();
+    let of_tables = |id: &str| -> BTreeSet<String> {
+        let links = project.links(&component(id)).into_iter();
+        links.filter(|link| link.contains("data/tables")).collect()
+    };
+    let expected = |columns: &[&str]| -> BTreeSet<String> {
+        let link = |column: &&str| format!("Reads field:data/tables/{column}");
+        columns.iter().map(link).collect()
+    };
+    let fields = |id: &str| -> BTreeSet<String> {
+        let links = of_tables(id).into_iter();
+        links.filter(|link| link.contains("field:")).collect()
+    };
+    assert_eq!(
+        fields("text1"),
+        expected(&[
+            "orders.tbl|customer",
+            "customers.tbl|city",
+            "cities.tbl|region",
+        ])
+    );
+    assert_eq!(fields("text2"), expected(&["orders.tbl|day"]));
+    assert_eq!(fields("text3"), expected(&["orders.tbl|customer"]));
+
+    // 换掉中间那张表的维表，没有改动的页面也要跟着变
+    project.write(
+        "data/tables/customers.tbl",
+        &table(json!([
+            column("id"),
+            column("phone"),
+            keyed("city", "$DATA:/archive.tbl")
+        ])),
+    );
+    project.scan();
+    let links = fields("text1");
+    assert!(
+        !links.contains("Reads field:data/tables/cities.tbl|region"),
+        "{links:?}"
+    );
+}
+
+/// 目的：两个列表各有一个 `column1`，要按 `<列表>.<列>` 找到用的是哪一个；名称不分大小写。
+#[test]
+fn list_columns_are_found_by_their_list() {
+    let list = |id: &str, field: &str| {
+        json!({"id": id, "type": "list", "dataSet": "model1", "columns": [
+            {"id": "column1", "type": "list.column", "field": field}
+        ]})
+    };
+    let mobile = json!({"id": "mobileList1", "type": "mobileList", "dataSet": "model1",
+        "attrFields": [{"id": "attrField1", "type": "attrField", "field": "model1.id"}]});
+    let project = Project::with_page(
+        "list-columns",
+        json!([
+            list("list1", "model1.id"),
+            list("list2", "model1.status"),
+            mobile,
+            {"id": "text1", "type": "text", "value": "${LIST2.Column1.value}"},
+            button(json!([{"id": "set", "actionType": "setParamValue", "params": [
+                {"name": "param2", "value": "=mobileList1.attrField1.value"}
+            ]}]))
+        ]),
+    );
+    assert_eq!(
+        project.links(&component("text1")),
+        set(&["DependsOn comp:column1@2"])
+    );
+    assert!(
+        project
+            .links(&action("set"))
+            .contains("ActionReads comp:attrField1")
+    );
+}
+
+/// 目的：图片、条件样式的规则、进度条的值不写成 `=` 表达式，平台照样从中取数。
+#[test]
+fn display_settings_read_the_fields_they_name() {
+    let project = Project::with_page(
+        "display-settings",
+        json!([
+            {"id": "input1", "type": "input"},
+            {"id": "image1", "type": "image", "image": "cover field model1.id 0 0 100 no-repeat"},
+            {"id": "bar1", "type": "dataBar", "value": "model1.amount"},
+            {"id": "text1", "type": "text", "conditionStyles": [
+                {"id": "style1", "type": "exp", "rule": {"value": "input1='1' AND param1='2'"}}
+            ]},
+            {"id": "switch1", "type": "switchbox", "defaultValue": "TOSTR(model1.status)"}
+        ]),
+    );
+    for (id, link) in [
+        ("image1", "Reads field:model1.id"),
+        ("bar1", "Reads field:model1.amount"),
+        ("text1", "DependsOn comp:input1"),
+        ("text1", "DependsOn param:order_id"),
+        ("switch1", "Reads field:model1.status"),
+    ] {
+        let links = project.links(&component(id));
+        assert!(links.contains(link), "{id}: {links:?}");
+    }
+}
+
+/// 目的：组件改了类型以后，文件里会留下新类型用不到的表达式，平台不编译它们。
+#[test]
+fn containers_have_no_value() {
+    let project = Project::with_page(
+        "container-value",
+        json!([
+            {"id": "input1", "type": "input"},
+            {"id": "panel1", "type": "panel", "calcEnabled": true, "exp": "input1.value",
+             "value": "${model1.id}", "components": []}
+        ]),
+    );
+    assert_eq!(project.links(&component("panel1")), set(&[]));
+    assert_eq!(
+        project.rows(&format!(
+            "MATCH (n:Node) WHERE n.id STARTS WITH 'cond:{PAGE}|panel1' RETURN n.id"
+        )),
+        Vec::<Vec<Value>>::new()
+    );
+}
+
+/// 目的：表达式里既能写参数的 id，也能写名称；周围有数据集时，同名的列在先。
+#[test]
+fn parameters_are_found_by_name_after_the_columns_around() {
+    let mut content = page(json!([
+        {"id": "input1", "type": "input", "calcEnabled": true, "exp": "[Reply]"},
+        {"id": "list1", "type": "list", "dataSet": "model1", "columns": [
+            {"id": "column1", "type": "list.column", "value": "${status}"}
+        ]}
+    ]));
+    content["params"][0]["name"] = json!("status");
+    let project = Project::new("param-names");
+    project.write(PAGE, &content);
+    project.scan();
+    assert_eq!(
+        project.links(&component("input1")),
+        set(&["DependsOn param:reply"])
+    );
+    let links = project.links(&component("column1"));
+    assert!(links.contains("Reads field:model1.status"), "{links:?}");
+    assert!(!links.contains("DependsOn param:status"), "{links:?}");
+}
+
+/// 目的：看板跳转传的参数直接写 `combobox1.value`，点按钮时要读这个组件。
+#[test]
+fn a_dashboard_link_reads_the_components_it_passes_on() {
+    let project = Project::new("dashboard-link");
+    project.write(
+        "ana/a.dash",
+        &json!({"canvas": {"id": "canvas", "type": "canvas", "components": [
+            {"id": "combobox1", "type": "combobox"},
+            {"id": "button1", "type": "button", "actions": [
+                {"id": "go", "actionType": "link", "path": 0,
+                 "data": [{"name": "shop", "value": "combobox1.value"}, {"name": "note", "value": "v1.5"}]}
+            ]}
+        ]}, "referenceResources": ["b.dash"]}),
+    );
+    project.write(
+        "ana/b.dash",
+        &json!({"params": [{"id": "param1", "name": "shop"}, {"id": "param2", "name": "note"}]}),
+    );
+    project.scan();
+    // 看板上的表达式各是一个节点，从属于用到它的动作
+    let rows = project.rows(
+        "MATCH (o:Node)<-[:DependsOn]-(c:Node)-[:DependsOn]->(t:Node) \
+         WHERE o.id = 'action:ana/a.dash|button1|go' AND t.id <> o.id RETURN t.id",
+    );
+    assert_eq!(rows, [[json!("comp:ana/a.dash|combobox1")]]);
+}

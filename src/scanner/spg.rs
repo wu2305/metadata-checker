@@ -1557,6 +1557,12 @@ pub fn process_spg_file_in_catalog(
         meta.components.iter().map(|c| c.id.as_str()).collect();
     // 项目图不为不存在的组件造节点，这类引用由扫描诊断报告；旧图保持原有行为
     let undeclared = |id: &str| scope.enabled && !component_id_set.contains(id);
+    let page_names = crate::superpage::page_names::PageNames::new(&meta);
+    let is_part = |id: &str, property: &str| {
+        let part = property.split('.').next().unwrap_or(property);
+        let owner = page_names.component(id);
+        owner.is_some_and(|owner| page_names.part(owner, part).is_some())
+    };
     // 页面 param 集合（M58.3 复核返修 P1-6）：裸 `${paramN}` 是参数引用而非数据
     // 上下文字段，不得落入下方「裸字段 + 继承 dataSet」的 Reads 建边分支
     let param_id_set: std::collections::HashSet<&str> =
@@ -1746,6 +1752,10 @@ pub fn process_spg_file_in_catalog(
                             )?;
                         }
                         crate::superpage::RefType::ComponentProperty(target_id, property) => {
+                            // `list1.column1.value` 指的是列，由 link_references 连到列上
+                            if scope.enabled && is_part(target_id, property) {
+                                continue;
+                            }
                             // 说明 D：与 dependency.rs 的语义对齐——ComponentProperty 与
                             // ComponentValue 一样建 comp→comp DependsOn 边，并带属性名。
                             // 不变式：parse 层（superpage/mod.rs resolve_ref_type /

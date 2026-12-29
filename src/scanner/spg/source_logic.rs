@@ -1,6 +1,6 @@
-//! 页面数据源自己的逻辑：自定义字段的公式，以及传给表或数据流的参数。
+//! 页面数据源自己的逻辑：自定义字段的公式、传给表或数据流的参数，以及自动过滤它的组件。
 
-use super::references::target_symbol;
+use super::references::{dimension_column_nodes, target_symbol};
 use super::{PageScope, add_edge_with_meta, add_identified_node, ensure_referenced_nodes};
 use crate::graph::{EdgeType, NodeType};
 use crate::graph_identity::NodeIdKind;
@@ -40,6 +40,10 @@ fn write_expression(
         SourceRole::Param(name) => ("SourceParam", "PassParam", format!("params.{name}")),
         // 由主流程和其他条件一起写
         SourceRole::Filter => return Ok(None),
+        SourceRole::AutoFilter(component) => {
+            ("AutoFilter", "Filter", format!("autoFilter.{component}"))
+        }
+        SourceRole::AutoSort(component) => ("AutoSort", "Sort", format!("autoSort.{component}")),
     };
     // 只为传参数或自定义字段声明的数据源，此前可能还没有节点
     let owner = ensure_referenced_nodes(graph, source, "", scope)?.model_id;
@@ -129,11 +133,12 @@ fn write_expression(
                 add_edge_with_meta(graph, &id, &param, EdgeType::PassesParam, value, None)?;
             }
         }
-        SourceRole::Filter => {}
+        SourceRole::Filter | SourceRole::AutoFilter(_) | SourceRole::AutoSort(_) => {}
     }
 
     for (written, target) in &expression.references {
-        let target = match target {
+        let mut nodes = dimension_column_nodes(graph, target, scope)?;
+        nodes.push(match target {
             ReferenceTarget::Model { source, field } => match field {
                 Some(field) => {
                     let nodes = ensure_referenced_nodes(graph, source, field, scope)?;
@@ -142,16 +147,18 @@ fn write_expression(
                 None => scope.model_id(source)?,
             },
             other => target_symbol(graph, other, scope, false)?.0,
-        };
-        let meta = json!({"actor_kind": "condition", "operation": "DependsOn"});
-        add_edge_with_meta(
-            graph,
-            &id,
-            &target,
-            EdgeType::DependsOn,
-            Some(written.clone()),
-            Some(meta),
-        )?;
+        });
+        for node in nodes {
+            let meta = json!({"actor_kind": "condition", "operation": "DependsOn"});
+            add_edge_with_meta(
+                graph,
+                &id,
+                &node,
+                EdgeType::DependsOn,
+                Some(written.clone()),
+                Some(meta),
+            )?;
+        }
     }
     Ok(Some(id))
 }
