@@ -583,6 +583,31 @@ fn repeated_names_on_a_dashboard_are_reported() {
     );
 }
 
+/// 目的：给重复的数据源编号时不能占用文件里声明过的 id，否则写明的引用会连到另一张表。
+#[test]
+fn numbering_a_repeated_source_keeps_declared_ids() {
+    let project = Project::new("declared-ids");
+    let source = |id: &str, table: &str| json!({"id": id, "path": format!("$DATA:/{table}.tbl")});
+    project.write(
+        "ana/board.dash",
+        &json!({
+            "sources": [source("model1", "orders"), source("model1", "orders"),
+                        source("Model1@2", "archive")],
+            "canvas": {"id": "canvas", "type": "canvas", "components": [
+                {"id": "kpi1", "type": "kpi",
+                 "dataDefinitions": {"measure": [{"id": "m1", "exp": "model1@2.total"}]}}
+            ]}
+        }),
+    );
+    project.scan();
+    let entry = &project.diagnostics()[0].1;
+    assert!(entry.contains("used more than once"), "{entry}");
+    let sources =
+        project.rows("MATCH (u:Node)-[r:UiToTable]->(t:Node) RETURN r.meta, t.id ORDER BY t.id");
+    let archive = sources[0][0].as_str().expect("meta");
+    assert!(archive.contains("\"Model1@2\""), "{sources:?}");
+}
+
 /// 目的：参数由谁赋值要能从图里查到，包括接口返回值、识别结果和内嵌页面。
 #[test]
 fn every_writer_of_a_parameter_is_linked() {

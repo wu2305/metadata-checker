@@ -256,6 +256,10 @@ impl Parser<'_, '_> {
     }
 
     fn read_sources(&mut self, content: &Value) -> Result<()> {
+        // 编号不能占用文件里别处声明的 id，否则写明 `model1@2` 的引用会指到重复的那个
+        let declared: HashSet<String> = items(content, "sources")
+            .filter_map(|source| Some(text(source, "id")?.to_lowercase()))
+            .collect();
         for (index, source) in items(content, "sources").enumerate() {
             let Some(id) = text(source, "id") else {
                 continue;
@@ -264,7 +268,11 @@ impl Parser<'_, '_> {
             // 与 `.spg` 页面相同：重复的 id 编号，原 id 留给第一个，引用指的就是它
             let mut unique = id.to_string();
             let mut number = 1;
-            while self.sources.contains_key(&unique.to_lowercase()) {
+            let is_taken = |name: &str, number: usize| {
+                let name = name.to_lowercase();
+                self.sources.contains_key(&name) || (number > 1 && declared.contains(&name))
+            };
+            while is_taken(&unique, number) {
                 number += 1;
                 unique = format!("{id}@{number}");
             }
