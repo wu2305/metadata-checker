@@ -1267,6 +1267,9 @@ enum ScanBackend {
         opened_at: SystemTime,
         /// 原来的图坏在哪里；`Some` 表示这次从空图重建。
         damage: Option<String>,
+        /// 图完好但与清单对不上（清单丢失、文件被重写过）；没有文件变化也要重新登记一次，
+        /// 否则查询一直得不到「图是最新的」，每次构建也都要重查整个文件。
+        unregistered: bool,
     },
 }
 
@@ -1343,6 +1346,15 @@ impl ScanBackend {
             #[cfg(feature = "grafeo-store")]
             Self::GrafeoCandidate { damage, .. } => damage.as_deref(),
             _ => None,
+        }
+    }
+
+    /// 图完好，但清单要重新写。
+    #[cfg(feature = "grafeo-store")]
+    fn unregistered(&self) -> bool {
+        match self {
+            Self::GrafeoCandidate { unregistered, .. } => *unregistered,
+            _ => false,
         }
     }
 
@@ -1445,6 +1457,7 @@ impl ScanBackend {
             pointer,
             candidate,
             opened_at,
+            unregistered: !verified && damage.is_none(),
             damage,
         })
     }
@@ -1521,6 +1534,7 @@ impl ScanBackend {
                 mut candidate,
                 opened_at,
                 damage,
+                ..
             } => {
                 // `commit.checkpoint` 是远端 diff-refresh 的同步水位。本地扫描没有远端
                 // 水位，`None` 就是如实的提交内容：manifest 对它同样取摘要，不作为拒绝
@@ -2571,17 +2585,32 @@ impl ProjectIndexer {
         } else {
             Vec::new()
         };
-        Self::unchanged_report(
+        let scanner_entries = store
+            .load_scanner_diagnostic_entries()
+            .map_err(|err| anyhow!("{err}"))?;
+        let report = Self::unchanged_report(
             plan.discovered_count,
-            &store
-                .load_scanner_diagnostic_entries()
-                .map_err(|err| anyhow!("{err}"))?,
+            &scanner_entries,
             &conflicts,
             (
                 store.node_count().map_err(|e| anyhow!("{e}"))?,
                 store.edge_count().map_err(|e| anyhow!("{e}"))?,
             ),
-        )
+        )?;
+        #[cfg(feature = "grafeo-store")]
+        if backend.unregistered() {
+            let commit = IndexCommit {
+                file_states: prev_states,
+                dirty_nodes: Vec::new(),
+                deleted_nodes: Vec::new(),
+                checkpoint: None,
+                delta: None,
+                scanner_entries,
+                scanner_deleted_paths: Vec::new(),
+            };
+            backend.publish_generation(&commit, &conflicts)?;
+        }
+        Ok(report)
     }
 
     /// 没有文件变化时的报告。诊断来自已落库的记录，不会随无变更构建消失（M58.3 F2）。

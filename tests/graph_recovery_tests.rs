@@ -100,6 +100,24 @@ fn a_flipped_bit_is_found_and_repaired_without_any_source_change() {
     assert!(repaired > 0, "没有一处损坏落在内容上");
 }
 
+/// 目的：只有清单丢失或读不懂时，图不必重建，但要重新登记：否则「图是不是最新」一直答不出来。
+#[test]
+fn a_lost_manifest_is_written_again_without_any_source_change() {
+    let project = Project::built("manifest");
+    let source = project.root.join("project");
+    for content in [None, Some("x")] {
+        let manifest = project.graph().with_extension("manifest.json");
+        match content {
+            None => std::fs::remove_file(&manifest).expect("remove"),
+            Some(text) => std::fs::write(&manifest, text).expect("garble"),
+        }
+        ProjectIndexer::is_graph_current(&source, &project.db).expect_err("no usable manifest");
+        let report = project.scan("one").expect("build");
+        assert_eq!((report.report.dirty, rebuilt(&report)), (0, false));
+        assert!(ProjectIndexer::is_graph_current(&source, &project.db).expect("registered again"));
+    }
+}
+
 /// 目的：图坏了而源目录又是空的（没挂载、路径写错），不能发布一张空图。
 #[test]
 fn a_damaged_graph_is_not_replaced_by_an_empty_one() {
