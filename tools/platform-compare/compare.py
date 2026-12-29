@@ -45,8 +45,14 @@ class Graph:
             written = json.loads(meta or "{}").get("param_id")
             if written:
                 self.parameters[file, written.lower()] = name.lower()
-        for kind, source, target in self.rows("MATCH (a:Node)-[r]->(b:Node) RETURN type(r), a.id, b.id"):
+        edges = "MATCH (a:Node)-[r]->(b:Node) RETURN type(r), a.id, b.id, r.meta"
+        for kind, source, target, meta in self.rows(edges):
             self.add(kind, source, target)
+            # 两列可以指向同一个步骤，所以按条数计，不按目标去重；公式连到自己所在步骤的
+            # 那条边（Conditions）只说明归属，不是引用。
+            if source.startswith("cond:") and json.loads(meta or "{}").get("operation") != "Conditions":
+                file, _, name = source.removeprefix("cond:").partition("|")
+                self.uses[file, name.lower().rpartition("#")[0]] += 1
 
     def run(self, *arguments):
         result = subprocess.run([*self.command, *arguments], capture_output=True, text=True, check=False)
@@ -79,8 +85,6 @@ class Graph:
             parts = name.split("#")
             in_action = len(parts) >= 3 and parts[2] in ("conditionExp", "condition")
             owner = (parts[0], without_occurrence(parts[1])) if in_action else (parts[0],)
-            # 两列可以指向同一个步骤，所以按条数计，不按目标去重。
-            self.uses[file, name.lower().rpartition("#")[0]] += 1
         elif source_kind == "field":
             self.links[file, "column", name.lower()].add(target.lower())
             owner = (name.split(".")[0],)
