@@ -640,9 +640,11 @@ impl<'v> Collector<'v> {
             let Some(written) = column.and_then(Value::as_str) else {
                 continue;
             };
-            let own = |rest: &'v str| rest.strip_prefix('.');
-            let column = written.strip_prefix(source).and_then(own);
-            let column = column.unwrap_or(written).trim();
+            let column = match written.split_once('.') {
+                Some((first, rest)) if self.names.source(first) == Some(source) => rest,
+                _ => written,
+            };
+            let column = column.trim();
             if !column.is_empty() {
                 let target = model_field(source, column);
                 self.push(target, ReferenceUse::Write, (key, written, &path), scope);
