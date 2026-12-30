@@ -16,6 +16,9 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+#[path = "support/form_simulation.rs"]
+mod form_simulation;
+
 /// SplitMix64：同一个种子在任何机器上给出同样的序列。
 struct Rng(u64);
 
@@ -526,7 +529,11 @@ struct Workspace {
 
 impl Workspace {
     fn new(seed: u64) -> Self {
-        let root = std::env::temp_dir().join(format!("mc-simulate-{seed}-{}", std::process::id()));
+        Self::for_case("simulate", seed)
+    }
+
+    fn for_case(case: &str, seed: u64) -> Self {
+        let root = std::env::temp_dir().join(format!("mc-{case}-{seed}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("db")).expect("db folder");
         Self {
