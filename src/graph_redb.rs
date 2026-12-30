@@ -277,6 +277,8 @@ pub struct GraphDB {
     dirty_nodes: HashSet<String>,
     removed_nodes: HashSet<String>,
     topology_dirty: bool,
+    /// 物理排列是否仍满足读接口约定。persist 会清除脏位，但不会重排内存图。
+    in_storage_order: bool,
     /// v2 hydrate 失败时的诊断信息（fallback 到 v1 后仍可正常使用，
     /// 调用方可读取此字段决定是否上报 diagnostic）。
     v2_hydrate_warning: Option<String>,
@@ -668,6 +670,7 @@ impl GraphDB {
         db_path: String,
     ) -> Self {
         let seen_edges = graph.edge_weights().cloned().collect();
+        let in_storage_order = graph.node_weights().map(|node| &node.id).is_sorted();
         Self {
             graph,
             node_indices,
@@ -681,6 +684,7 @@ impl GraphDB {
             dirty_nodes: HashSet::new(),
             removed_nodes: HashSet::new(),
             topology_dirty: false,
+            in_storage_order,
             v2_hydrate_warning: None,
             hydrate_diagnostics: crate::diagnostics::HydrateDiagnostics::default(),
         }
@@ -875,6 +879,7 @@ impl GraphDB {
             dirty_nodes: HashSet::new(),
             removed_nodes: HashSet::new(),
             topology_dirty: false,
+            in_storage_order: true,
             v2_hydrate_warning: None,
             hydrate_diagnostics,
         })
@@ -1405,6 +1410,7 @@ impl GraphDB {
             dirty_nodes: HashSet::new(),
             removed_nodes: HashSet::new(),
             topology_dirty: false,
+            in_storage_order: true,
             v2_hydrate_warning: None,
             hydrate_diagnostics,
         })
@@ -1443,7 +1449,7 @@ impl GraphDB {
         };
         let idx = self.graph.add_node(node);
         self.is_dirty = true;
-        self.topology_dirty = true;
+        self.mark_topology_changed();
         self.dirty_nodes.insert(id.clone());
         self.removed_nodes.remove(&id);
         self.node_indices.insert(id, idx);
@@ -1479,6 +1485,11 @@ impl GraphDB {
         });
     }
 
+    fn mark_topology_changed(&mut self) {
+        self.topology_dirty = true;
+        self.in_storage_order = false;
+    }
+
     fn add_edge_record(&mut self, edge: Edge) {
         if let (Some(&from_idx), Some(&to_idx)) = (
             self.node_indices.get(&edge.from),
@@ -1488,7 +1499,7 @@ impl GraphDB {
                 return;
             }
             self.is_dirty = true;
-            self.topology_dirty = true;
+            self.mark_topology_changed();
             self.graph.add_edge(from_idx, to_idx, edge);
         }
     }
@@ -1499,7 +1510,7 @@ impl GraphDB {
             return;
         }
         self.is_dirty = true;
-        self.topology_dirty = true;
+        self.mark_topology_changed();
         self.removed_nodes.extend(node_ids.iter().cloned());
 
         // 删除清单可能有重复或不存在的 id，长度相等不足以证明覆盖整个图。
@@ -2164,18 +2175,23 @@ impl GraphDB {
     ) -> Option<(Vec<NodeEdgePair<'a>>, Vec<NodeEdgePair<'a>>)> {
         let idx = self.node_indices.get(node_id)?;
 
-        let outgoing: Vec<NodeEdgePair<'a>> = self
+        let mut outgoing: Vec<NodeEdgePair<'a>> = self
             .graph
             .edges_directed(*idx, petgraph::Direction::Outgoing)
             .filter_map(|e| self.graph.node_weight(e.target()).map(|n| (n, e.weight())))
             .collect();
 
-        let incoming: Vec<NodeEdgePair<'a>> = self
+        let mut incoming: Vec<NodeEdgePair<'a>> = self
             .graph
             .edges_directed(*idx, petgraph::Direction::Incoming)
             .filter_map(|e| self.graph.node_weight(e.source()).map(|n| (n, e.weight())))
             .collect();
 
+        if !self.in_storage_order {
+            for edges in [&mut outgoing, &mut incoming] {
+                edges.sort_by_cached_key(|(_, edge)| std::cmp::Reverse(edge_storage_key(edge)));
+            }
+        }
         Some((outgoing, incoming))
     }
 
@@ -2211,36 +2227,17 @@ impl GraphReadStore for GraphDB {
     }
 
     fn get_node_edges(&self, node_id: &str) -> GraphStoreResult<Option<GraphNeighbors>> {
-        let idx = match self.node_indices.get(node_id) {
-            Some(i) => *i,
-            None => return Ok(None),
+        let Some((outgoing, incoming)) = GraphDB::get_node_edges(self, node_id) else {
+            return Ok(None);
         };
-
-        let outgoing: Vec<GraphEdgeView> = self
-            .graph
-            .edges_directed(idx, petgraph::Direction::Outgoing)
-            .filter_map(|e| {
-                self.graph.node_weight(e.target()).map(|n| GraphEdgeView {
-                    node: n.clone(),
-                    edge: e.weight().clone(),
-                })
-            })
-            .collect();
-
-        let incoming: Vec<GraphEdgeView> = self
-            .graph
-            .edges_directed(idx, petgraph::Direction::Incoming)
-            .filter_map(|e| {
-                self.graph.node_weight(e.source()).map(|n| GraphEdgeView {
-                    node: n.clone(),
-                    edge: e.weight().clone(),
-                })
-            })
-            .collect();
-
-        // petgraph 邻接 = 插入序；此顺序是既有查询输出的事实标准
-        // （快照语料与其绑死），排序契约见 trait 文档。
-        Ok(Some(GraphNeighbors { outgoing, incoming }))
+        let owned = |(node, edge): NodeEdgePair<'_>| GraphEdgeView {
+            node: node.clone(),
+            edge: edge.clone(),
+        };
+        Ok(Some(GraphNeighbors {
+            outgoing: outgoing.into_iter().map(owned).collect(),
+            incoming: incoming.into_iter().map(owned).collect(),
+        }))
     }
 
     fn node_count(&self) -> GraphStoreResult<usize> {
@@ -2252,9 +2249,13 @@ impl GraphReadStore for GraphDB {
     }
 
     fn iter_nodes(&self) -> GraphStoreResult<Box<dyn Iterator<Item = Node> + '_>> {
-        // hydrate 按 NODES_TABLE 键序（id 字典序）插点 ⇒ NodeIndex 序即
-        // id 字典序；该顺序是既有输出的事实标准（排序契约见 trait 文档）。
-        Ok(Box::new(self.graph.node_weights().cloned()))
+        if self.in_storage_order {
+            return Ok(Box::new(self.graph.node_weights().cloned()));
+        }
+        // 删除会把末尾节点移进空位，新增也不保证 id 字典序。只排引用。
+        let mut nodes: Vec<_> = self.graph.node_weights().collect();
+        nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(Box::new(nodes.into_iter().cloned()))
     }
 }
 
@@ -2271,7 +2272,7 @@ impl GraphWriteStore for GraphDB {
         } else {
             let idx = self.graph.add_node(node);
             self.node_indices.insert(node_id.clone(), idx);
-            self.topology_dirty = true;
+            self.mark_topology_changed();
         }
         self.is_dirty = true;
         self.dirty_nodes.insert(node_id.clone());

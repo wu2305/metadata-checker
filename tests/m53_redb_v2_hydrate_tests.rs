@@ -24,6 +24,53 @@ fn fixture_graph(test_name: &str) -> anyhow::Result<(GraphDB, std::path::PathBuf
     Ok((graph, db_path))
 }
 
+/// 路径搜索在展开时限额，比较边集合看不出邻接顺序导致的候选差异。
+#[test]
+fn live_graph_and_both_redb_layouts_visit_the_same_neighbors_in_order() -> anyhow::Result<()> {
+    use metadata_checker::graph_store::{GraphReadStore, edge_storage_key};
+    fn check(graph: &dyn GraphReadStore) -> anyhow::Result<()> {
+        let ids: Vec<_> = graph.iter_nodes()?.map(|node| node.id).collect();
+        assert!(ids.is_sorted(), "节点顺序不符合读接口约定");
+        for id in ids {
+            let neighbors = graph.get_node_edges(&id)?.expect("已有节点");
+            for direction in [neighbors.outgoing, neighbors.incoming] {
+                let keys = direction.iter().map(|view| edge_storage_key(&view.edge));
+                assert!(keys.is_sorted_by(|a, b| a >= b), "邻接顺序不一致 {id}");
+            }
+        }
+        Ok(())
+    }
+    let (mut graph, db_path) = fixture_graph("neighbor-order")?;
+    check(&GraphDB::open_readonly(&db_path)?)?;
+    check(&graph)?;
+    let page = "page:app/actions_test.spg";
+    let id = "comp:app/actions_test.spg|a";
+    graph.add_node(
+        id.into(),
+        NodeType::Component,
+        "app/actions_test.spg".into(),
+        "a".into(),
+        None,
+    );
+    for pos in [2, 1, 3] {
+        graph.add_edge_with_meta(
+            page,
+            id,
+            EdgeType::Contains,
+            None,
+            Some(serde_json::json!({"pos": pos})),
+        );
+    }
+    check(&graph)?;
+    graph.persist(&graph.load_file_states()?)?;
+    check(&graph)?;
+    check(&GraphDB::open_readonly(&db_path)?)?;
+    check(&GraphDB::open(&db_path)?)?;
+    graph.remove_nodes_by_ids(&[id.into()]);
+    check(&graph)?;
+    Ok(())
+}
+
 /// `GraphDB::open` 在 v2 shadow 有效时应优先 hydrate v2，v1 节点表损坏仍可打开。
 #[test]
 fn m53_open_prefers_v2_hydrate_when_v1_nodes_corrupted() -> anyhow::Result<()> {

@@ -481,7 +481,10 @@ pub fn hydrate_graph_from_v2(layout: &RedbV2Layout, db_path: &str) -> Result<Gra
         node_indices.insert(id.clone(), idx);
     }
 
-    let edges = materialize_edges_from_out_adjacency(layout)?;
+    // v2 邻接表沿用构图顺序。按 v1 的存储键插入后，petgraph 的入边和出边
+    // 才都会以同一降序枚举，带截断的路径查询也才能在两种恢复方式间复现。
+    let mut edges = materialize_edges_from_out_adjacency(layout)?;
+    edges.sort_by_cached_key(crate::graph_store::edge_storage_key);
     let mut seen_edges = HashSet::new();
     for edge in edges {
         let key = edge_key(&edge);
