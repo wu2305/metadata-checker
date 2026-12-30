@@ -256,10 +256,17 @@ pub fn sync_project_from_remote_with_filter(
     // 改名时要按稳定的文件 ID 保护先前路径。
     let mut active = HashSet::new();
     let mut tombstones = HashMap::new();
+    let mut active_ids = HashSet::new();
     for entry in &ordered {
         if entry.deleted {
             tombstones.insert(entry.source_path.as_str(), entry);
         } else if is_analyzable_entry(entry) {
+            if let Some(id) = entry.file_id.as_deref() {
+                anyhow::ensure!(
+                    active_ids.insert(id),
+                    "SESSION_PATH_CONFLICT: same file at multiple active paths: {id}"
+                );
+            }
             anyhow::ensure!(
                 active.insert(entry.source_path.as_str()),
                 "SESSION_PATH_CONFLICT: multiple active files at {}",
@@ -306,6 +313,27 @@ pub fn sync_project_from_remote_with_filter(
         }
     }
 
+    // 部分下载失败时，独立的成功文件可以更新；改名链上相互占用的路径必须
+    // 一起成功。否则 A→B 落盘会覆盖 B 的旧内容，而 B→A 失败后只剩下两份 A。
+    if file_report.failed > 0 {
+        let fetched: HashSet<_> = sync_items
+            .iter()
+            .map(|item| item.content.source_path.as_str())
+            .collect();
+        for prior in manifest.files.iter().filter(|f| !f.deleted) {
+            let Some(id) = prior.file_id.as_deref() else {
+                continue;
+            };
+            let path = prior.source_path.as_str();
+            if active.contains(path) && active_ids.contains(id) {
+                anyhow::ensure!(
+                    fetched.contains(path) != failed_ids.contains(id),
+                    "SESSION_PATH_CONFLICT: incomplete rename at {path}; retry the download"
+                );
+            }
+        }
+    }
+
     let mut report = sync_remote_files_to_session(
         &session_dir,
         &mut manifest,
@@ -340,9 +368,15 @@ pub fn sync_project_from_remote_with_filter(
             if remove_mirror_file(&session_dir, path)? || changed {
                 report.deleted += 1;
             }
-        } else if infer_deletions
-            && !file.deleted
-            && filter.is_none_or(|f| matches_filter(path, file.file_id.as_deref(), f))
+        } else if !file.deleted
+            && (
+                // 新路径已下载，同一 ID 的旧名已失效，局部同步也不能保留第二份。
+                file.file_id
+                    .as_deref()
+                    .is_some_and(|id| active_ids.contains(id))
+                    || (infer_deletions
+                        && filter.is_none_or(|f| matches_filter(path, file.file_id.as_deref(), f)))
+            )
         {
             remove_mirror_file(&session_dir, path)?;
             file.deleted = true;
@@ -760,6 +794,79 @@ mod tests {
             );
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    /// 文件互换路径，其中一个下载失败。即使路径总数不变，也不能让两条记录都属于同一 ID。
+    #[test]
+    fn session_incomplete_swap_preserves_both_owners() {
+        for mode in [SessionSyncMode::Full, SessionSyncMode::Partial] {
+            let root = test_root("incomplete-swap");
+            let manager = SessionManager::new(&root);
+            manager
+                .create_session("s1", "https://bi.test", "proj", "proj", "remote")
+                .unwrap();
+            let mut initial = InMemoryRemoteSessionProvider::new();
+            register_project(&mut initial);
+            add_page(&mut initial, "app/Page.spg", "broken", "1", false, "old-b");
+            add_page(&mut initial, "app/Broken.spg", "id1", "1", false, "old-a");
+            sync_project_from_remote(&initial, &manager, "s1", "proj", mode).unwrap();
+            let before = fs::read(manager.manifest_path("s1")).unwrap();
+            let attempt =
+                sync_project_from_remote(&FailingContentProvider, &manager, "s1", "proj", mode);
+            let mirror = project_mirror_root(&manager.session_dir("s1"));
+            assert_eq!(
+                fs::read_to_string(mirror.join("app/Page.spg")).unwrap(),
+                "old-b"
+            );
+            assert_eq!(
+                fs::read_to_string(mirror.join("app/Broken.spg")).unwrap(),
+                "old-a"
+            );
+            assert_eq!(fs::read(manager.manifest_path("s1")).unwrap(), before);
+            assert!(format!("{:#}", attempt.unwrap_err()).contains("SESSION_PATH_CONFLICT"));
+
+            let mut retry = InMemoryRemoteSessionProvider::new();
+            register_project(&mut retry);
+            add_page(&mut retry, "app/Page.spg", "id1", "2", false, "new-a");
+            add_page(&mut retry, "app/Broken.spg", "broken", "3", false, "new-b");
+            sync_project_from_remote(&retry, &manager, "s1", "proj", mode).unwrap();
+            for (path, expected) in [("app/Page.spg", "new-a"), ("app/Broken.spg", "new-b")] {
+                assert_eq!(fs::read_to_string(mirror.join(path)).unwrap(), expected);
+            }
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    /// 一次局部刷新只下载新名。旧路径的同一文件不能继续作为第二个活动页入图。
+    #[test]
+    fn session_partial_rename_has_one_live_file_for_the_id() {
+        let root = test_root("partial-move");
+        let manager = SessionManager::new(&root);
+        manager
+            .create_session("s1", "https://bi.test", "proj", "proj", "remote")
+            .unwrap();
+        for (name, rev) in [("app/old.spg", "1"), ("app/new.spg", "2")] {
+            let mut remote = InMemoryRemoteSessionProvider::new();
+            register_project(&mut remote);
+            add_page(&mut remote, name, "same", rev, false, "unchanged");
+            sync_project_from_remote(&remote, &manager, "s1", "proj", SessionSyncMode::Partial)
+                .unwrap();
+            let active: Vec<_> = manager
+                .read_manifest("s1")
+                .unwrap()
+                .files
+                .into_iter()
+                .filter(|f| !f.deleted)
+                .map(|f| f.source_path)
+                .collect();
+            assert_eq!(active, [name]);
+        }
+        assert!(
+            !project_mirror_root(&manager.session_dir("s1"))
+                .join("app/old.spg")
+                .exists()
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     /// 改名后下载失败，必须保留同一 ID 的上一份可读镜像，不能按路径差集删除它。

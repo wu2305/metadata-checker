@@ -19,13 +19,14 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Deserializer};
 
 use super::source::MetaFilesChangeSource;
+use super::source::manifest_index;
 use super::types::{
     ChangeSet, ChangedRemoteFile, MetaFilesWatermark, advance_cursor, cursor_accepts,
     snapshot_boundary, sort_and_dedup_events,
 };
 use crate::remote_metadata::MetadataContentType;
 use crate::session::RemoteSessionProvider;
-use crate::session::manifest::{RemoteSessionFile, SessionManifest};
+use crate::session::manifest::SessionManifest;
 use crate::session::reqwest_provider::{ReqwestRemoteSessionProvider, normalize_source_path};
 
 /// 归一化活跃文件信息（active 事件映射输入）。
@@ -298,19 +299,6 @@ impl<T: BiMetaFilesTransport> BiMetaFilesChangeSource<T> {
             deleted: true,
         })
     }
-}
-
-/// 全量同步可能保留改名前的历史墓碑，同一文件以活动记录为准。
-fn manifest_index(manifest: &SessionManifest) -> HashMap<&str, &RemoteSessionFile> {
-    let mut by_id = HashMap::new();
-    for entry in &manifest.files {
-        if let Some(id) = entry.file_id.as_deref()
-            && (!entry.deleted || !by_id.contains_key(id))
-        {
-            by_id.insert(id, entry);
-        }
-    }
-    by_id
 }
 
 impl<T: BiMetaFilesTransport> BiMetaFilesChangeSource<T> {

@@ -6,7 +6,21 @@
 use anyhow::Result;
 
 use super::types::{ChangeSet, MetaFilesWatermark};
-use crate::session::SessionManifest;
+use crate::session::{RemoteSessionFile, SessionManifest};
+use std::collections::HashMap;
+
+/// 全量同步可能保留改名前的历史墓碑，同一文件以活动记录为准。
+pub(super) fn manifest_index(manifest: &SessionManifest) -> HashMap<&str, &RemoteSessionFile> {
+    let mut by_id = HashMap::new();
+    for entry in &manifest.files {
+        if let Some(id) = entry.file_id.as_deref()
+            && (!entry.deleted || !by_id.contains_key(id))
+        {
+            by_id.insert(id, entry);
+        }
+    }
+    by_id
+}
 
 /// META_FILES 变更源契约。
 ///
@@ -22,7 +36,7 @@ pub trait MetaFilesChangeSource {
         &self,
         since: &MetaFilesWatermark,
         _manifest: &SessionManifest,
-        _pending_hashes: &std::collections::HashMap<String, String>,
+        _pending_hashes: &HashMap<String, String>,
     ) -> Result<ChangeSet> {
         self.poll(since)
     }

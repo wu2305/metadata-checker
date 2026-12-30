@@ -14,19 +14,19 @@
 //! - `snapshot.deleted`：bootstrap 删除快照
 //!   `{ file_id, uuid, source_path, updated_at_ms }`。
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use super::source::MetaFilesChangeSource;
+use super::source::manifest_index;
 use super::types::{
     ChangeSet, ChangedRemoteFile, MetaFilesWatermark, advance_cursor, cursor_accepts,
     snapshot_boundary, sort_and_dedup_events,
 };
 use crate::remote_metadata::MetadataContentType;
-use crate::session::{RemoteSessionFile, SessionManifest};
+use crate::session::SessionManifest;
 
 /// fixture META_FILES 变更源。
 ///
@@ -141,11 +141,7 @@ impl MetaFilesChangeSource for FixtureMetaFilesChangeSource {
     /// 未变文件不产出事件。双 cursor 初始化到各自快照边界。
     fn bootstrap(&self, manifest: &SessionManifest) -> Result<ChangeSet> {
         // manifest 按 file_id 建索引；无 file_id 的记录无法对照快照，跳过
-        let manifest_by_id: HashMap<&str, &RemoteSessionFile> = manifest
-            .files
-            .iter()
-            .filter_map(|entry| entry.file_id.as_deref().map(|id| (id, entry)))
-            .collect();
+        let manifest_by_id = manifest_index(manifest);
 
         let mut changed: Vec<ChangedRemoteFile> = Vec::new();
         for active in &self.snapshot.active {
