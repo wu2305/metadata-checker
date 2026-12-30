@@ -660,8 +660,14 @@ impl DiffRefreshOrchestrator {
         if !root.exists() {
             return Ok(!reader.complete() || !states.is_empty());
         }
-        let files = ProjectIndexer::mirror_files(&root, &reader)?;
+        let preindexed = self.manifest.files.is_empty() && !states.is_empty();
+        let files = ProjectIndexer::mirror_files(&root, &reader, preindexed.then_some(&states))?;
         let plan = ProjectIndexer::diff_file_states(&files, &states, &root, &reader)?;
+        // 清单为空时无法从远端确认本地旧图的变更或删除。只允许内容仍匹配时记录水位。
+        anyhow::ensure!(
+            !preindexed || (plan.dirty.is_empty() && plan.deleted.is_empty()),
+            "DIFF_REFRESH_MIRROR_CHANGED: preindexed files changed without a session manifest"
+        );
         Ok(!reader.complete() || !plan.dirty.is_empty() || !plan.deleted.is_empty())
     }
 

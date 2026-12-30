@@ -1824,7 +1824,15 @@ impl ProjectIndexer {
     pub(crate) fn mirror_files(
         project_dir: &Path,
         mirror: &dyn VerifiedMirror,
+        preindexed: Option<&HashMap<String, FileState>>,
     ) -> Result<Vec<PathBuf>> {
+        // 兼容只建过本地图、还没有远端清单的会话。只供空轮对账，
+        // 仅检查图里已有的文件，不能借此把未登记的镜像文件纳入扫描。
+        if let Some(states) = preindexed {
+            let mut files = Self::discover_sources(project_dir, true)?.files;
+            files.retain(|p| states.contains_key(&logical_path_of(p, project_dir)));
+            return Ok(files);
+        }
         Ok(Self::scan_inputs(project_dir, true, Some(mirror))?.files)
     }
 

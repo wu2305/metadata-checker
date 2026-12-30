@@ -198,3 +198,66 @@ fn m57_bootstrap_empty_changeset_still_reports_not_durable_persist() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+/// 旧会话已有绑定图但没有同步清单。空快照不能把旁边的孤页写入图，也不能替
+/// 内容被换掉或丢失的旧页签收水位。
+#[test]
+fn empty_snapshot_checks_existing_graph_without_importing_untracked_pages() -> anyhow::Result<()> {
+    use metadata_checker::ownership::ProjectBinding;
+    for edit in ["same", "missing", "changed"] {
+        let root = test_root();
+        let manager = SessionManager::new(&root);
+        manager.create_session("s1", "https://bi.test", "proj", "proj", "remote")?;
+        let session = manager.session_dir("s1");
+        let mut manifest = manager.read_manifest("s1")?;
+        let mirror = project_mirror_root(&session);
+        fs::create_dir_all(&mirror)?;
+        let page = mirror.join("kept.spg");
+        fs::write(&page, PAGE_A_V1)?;
+        let db = session.join("graph.redb");
+        let binding = ProjectBinding::new("proj")?;
+        ProjectIndexer::scan_for_project(&mirror, &db, &binding)?;
+        manifest.graph_db_path = db.to_string_lossy().into_owned();
+        manager.write_manifest(&manifest)?;
+        fs::write(mirror.join("untracked.spg"), PAGE_A_V1)?;
+        match edit {
+            "missing" => fs::remove_file(&page)?,
+            "changed" => fs::write(&page, PAGE_A_V1.replace("text1", "text2"))?,
+            _ => {}
+        }
+        let source = FixtureMetaFilesChangeSource::from_json_str(
+            r#"{"schema_version":1,"snapshot":{"active":[]}}"#,
+        )?;
+        let runtime = GraphRuntime::load_with_project_dir_and_mode_for_project(
+            &db,
+            Some(&mirror),
+            RuntimeMode::LongLived,
+            &binding,
+        )?;
+        let mut orchestrator = DiffRefreshOrchestrator::new(
+            manager,
+            session,
+            manifest,
+            Box::new(source),
+            Box::new(StubProvider),
+            runtime,
+        );
+        let result = orchestrator.refresh_once();
+        if edit == "same" {
+            let report = result?;
+            assert!(!report.persisted && report.change_count == 0);
+        } else {
+            let error = result.expect_err("不能为未知的本地修改推进水位");
+            assert!(format!("{error:#}").contains("DIFF_REFRESH_MIRROR_CHANGED"));
+        }
+        let graph = GraphDB::open_readonly_with_ownership(&db, &binding)?;
+        assert_eq!(
+            graph.load_diff_refresh_checkpoint()?.is_some(),
+            edit == "same"
+        );
+        assert!(graph.get_node("comp:kept.spg|text1").is_some());
+        assert!(graph.get_node("page:untracked.spg").is_none());
+        fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}
