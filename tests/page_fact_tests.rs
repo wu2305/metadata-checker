@@ -2269,3 +2269,33 @@ fn only_declared_source_ids_can_be_selected_and_duplicate_warnings_follow_proven
         }
     }
 }
+
+/// 同一个组件是行来源也是计算根。每种角色各有证据，重复点名同一角色仍只出现一次。
+#[test]
+fn action_reads_keep_row_and_form_roles_when_the_endpoint_matches() {
+    let project = Project::with_page(
+        "two-roles",
+        json!([
+            {"id":"rows","type":"list","dataSet":"model1","components":[{"type":"input","id":"x","submitField":"model1.id"}]},
+            {"id":"ROWS","type":"list","dataSet":"model2","components":[{"type":"input","id":"x","submitField":"model2.total"}]},
+            button(json!([{"id":"readRows","actionType":"loadData","dataRange":"checked","dataComponent":"rows",
+                            "submitRange":"component","submitComponent":["ROWS","rows","ROWS"]}]))
+        ]),
+    );
+    let rows = project.rows(&format!(
+        "MATCH (a:Node)-[r:ActionReads]->(b:Node) WHERE a.id = '{}' RETURN b.id, r.meta",
+        action("readRows")
+    ));
+    let mut roles = Vec::new();
+    for row in rows {
+        assert_eq!(row[0], component("ROWS"));
+        let meta: Value = serde_json::from_str(row[1].as_str().unwrap()).unwrap();
+        roles.push(meta["source_field"].as_str().unwrap().to_string());
+    }
+    roles.sort();
+    assert_eq!(roles, ["dataComponent", "submitComponent"]);
+    assert_eq!(
+        project.action_fields("readRows", "ActionLoadsData"),
+        set(&["field:model2.*", "field:data/tables/archive.tbl|*"])
+    );
+}

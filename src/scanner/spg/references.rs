@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
-/// 为页面里的每个「所属对象 -> 目标」补一条边。
+/// 按引用角色补齐页面的依赖边。
 pub(super) fn link_references(
     graph: &mut SchemaGuard<'_>,
     references: &PageReferences,
@@ -37,7 +37,8 @@ struct Linked(HashMap<(String, String, EdgeType), HashSet<String>>);
 
 impl Linked {
     /// 这处引用是否要连边：主流程已经连过的不再连；同一对象在几个属性里引用同一目标，
-    /// 每个属性一条边（`source_field` 不同），用到目标组件的几个属性也各一条；动作只连一条。
+    /// 组件属性与动作读取按 source_field 区分。同一列表可以同时提供勾选行并作为表单根。
+    /// 写入、控制仍按动作与目标合并，同一个属性重复列出同一目标也只记一次。
     fn is_new(
         &mut self,
         graph: &SchemaGuard<'_>,
@@ -53,7 +54,9 @@ impl Linked {
         };
         match self.0.get_mut(&link) {
             Some(places) => {
-                matches!(reference.owner, ReferenceOwner::Component(_)) && places.insert(place)
+                (matches!(reference.owner, ReferenceOwner::Component(_))
+                    || *edge_type == EdgeType::ActionReads)
+                    && places.insert(place)
             }
             None if graph.has_edge(from, to, edge_type) => false,
             None => {

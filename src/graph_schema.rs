@@ -1035,11 +1035,11 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         producers: &[
             producer(
                 SPG,
-                "submitData: one edge per model.field written by an input (submitField) in the submit range. The range is the whole page, the named components with everything inside them, the inputs of one data set, or, when not set, the dialog around the button and otherwise the page.",
+                "submitData links to bound input fields in the selected form. Default scope is the nearest dialog or the page. An explicit dataset submission links to selected models only, because the modified rows are known at runtime. A draft restricted to datasets has no component roots. An unsupported range produces a diagnostic and no write edges.",
             ),
             producer(
                 SPG,
-                "updateData / insertData / deleteData: one edge per configured field value of the action's data set.",
+                "updateData and insertData link to their assigned columns. deleteData acts on rows. When checked or highlighted row selection requires a component that cannot be found, the action produces no writes.",
             ),
             producer(
                 SPG_REFERENCES,
@@ -1050,7 +1050,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
     },
     EdgeTypeSchema {
         edge_type: EdgeType::ActionReads,
-        summary: "An action reads a model or field (as a query input, a link parameter value or a set-parameter value).",
+        summary: "An action reads a component, a field, a model or another symbol.",
         emitted: true,
         endpoints: &[
             pair(NodeType::Action, NodeType::Field),
@@ -1099,10 +1099,10 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
             ),
             producer(
                 SPG_REFERENCES,
-                "Every other place in an action that names a page source, a component, a parameter, a user property or a system variable, for all action types: the target is that field, model, component or symbol. An action that finds its rows by key also reads the key columns (source_field primaryKeyFieldValues).",
+                "Every other place in an action that names a page source, a component, a parameter, a user property or a system variable, for all action types: the target is that field, model, component or symbol. An action that finds its rows by key also reads the key columns (source_field primaryKeyFieldValues). Distinct properties such as dataComponent and submitComponent retain separate read edges even when both target the same component.",
             ),
         ],
-        absent_when: "Only expressions that reference a model or field produce it.",
+        absent_when: "No action read is emitted for a disabled selector or a missing target.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::ActionNavigates,

@@ -360,14 +360,14 @@ An action writes to a model (submitData, insertData, updateData, deleteData, ...
   - `source_field` (string): The property holding the reference.
   - `json_path` (string): Where in the page JSON the reference is.
 - produced by:
-  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: submitData: one edge per model.field written by an input (submitField) in the submit range. The range is the whole page, the named components with everything inside them, the inputs of one data set, or, when not set, the dialog around the button and otherwise the page.
-  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: updateData / insertData / deleteData: one edge per configured field value of the action's data set.
+  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: submitData links to bound input fields in the selected form. Default scope is the nearest dialog or the page. An explicit dataset submission links to selected models only, because the modified rows are known at runtime. A draft restricted to datasets has no component roots. An unsupported range produces a diagnostic and no write edges.
+  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: updateData and insertData link to their assigned columns. deleteData acts on rows. When checked or highlighted row selection requires a component that cannot be found, the action produces no writes.
   - `scanner/spg/references.rs::link_references`: copyDataTo / importData: one edge per mapped field of the target data set. insertData / updateData / deleteData without field values, and any other target data set: one model-level edge.
 - when absent: Action types that write nothing have no such edge.
 
 ### ActionReads
 
-An action reads a model or field (as a query input, a link parameter value or a set-parameter value).
+An action reads a component, a field, a model or another symbol.
 
 - endpoints: Action -> Field; Action -> Model; Action -> Component
 - field_path: always set (<model>.<field> that is read; just <model> when the expression names the model without a field (a bare ${model1}), which goes with a Model target; the component id for a Component target; param:<id>, $user.<property> or $<variable> for the other symbols, as written on the page.)
@@ -388,8 +388,8 @@ An action reads a model or field (as a query input, a link parameter value or a 
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A link action's data entries: expressions in parameter values.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A setParamValue action's params: expressions in parameter values.
   - `scanner/ui.rs::process_ui_document`: Any expression inside an action on a dashboard or report; and exportData, which reads the component or sheet it exports.
-  - `scanner/spg/references.rs::link_references`: Every other place in an action that names a page source, a component, a parameter, a user property or a system variable, for all action types: the target is that field, model, component or symbol. An action that finds its rows by key also reads the key columns (source_field primaryKeyFieldValues).
-- when absent: Only expressions that reference a model or field produce it.
+  - `scanner/spg/references.rs::link_references`: Every other place in an action that names a page source, a component, a parameter, a user property or a system variable, for all action types: the target is that field, model, component or symbol. An action that finds its rows by key also reads the key columns (source_field primaryKeyFieldValues). Distinct properties such as dataComponent and submitComponent retain separate read edges even when both target the same component.
+- when absent: No action read is emitted for a disabled selector or a missing target.
 
 ### ActionNavigates
 
