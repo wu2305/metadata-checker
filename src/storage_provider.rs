@@ -39,13 +39,40 @@ pub struct DocumentFileMetadata {
     pub size: u64,
 }
 
+/// 目录枚举与打开不是原子操作。Unix 上避免等候 FIFO 的另一端，并以已打开的句柄
+/// 重新检查文件类型。仍允许符号链接指向普通文件。
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::File::options();
+    #[cfg(all(unix, feature = "cli-local"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.read(true).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("expected a regular file at {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// 在核验过类型的同一个句柄上读取，避免再次按路径打开。
+pub(crate) fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    open_regular(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// 本地文件系统文档读取实现。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalDocumentProvider;
 
 impl DocumentProvider for LocalDocumentProvider {
     fn read_bytes(&self, path: &Path) -> Result<Vec<u8>> {
-        std::fs::read(path).with_context(|| format!("Failed to read file: {}", path.display()))
+        read_regular(path).with_context(|| format!("Failed to read file: {}", path.display()))
     }
 
     fn metadata(&self, path: &Path) -> Result<DocumentFileMetadata> {
@@ -118,6 +145,35 @@ mod tests {
             .read_to_string(Path::new("memory.spg"))
             .expect("memory file should decode");
         assert_eq!(text, r#"{"canvas":{}}"#);
+    }
+
+    /// 模拟目录扫描完才被管道替换的文档。通过线程超时让旧实现也能给出测试失败。
+    #[cfg(all(unix, feature = "cli-local"))]
+    #[test]
+    fn replaced_document_rejects_fifo_without_waiting_for_a_writer() {
+        let root = std::env::temp_dir().join(format!(
+            "mc-fifo-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("target.spg");
+        let link = root.join("alias.spg");
+        std::fs::write(&path, b"{}").unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(LocalDocumentProvider.read_bytes(&link).unwrap(), b"{}");
+        std::fs::remove_file(&path).unwrap();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader =
+            std::thread::spawn(move || send.send(read_regular(&link).unwrap_err().kind()).unwrap());
+        let outcome = receive.recv_timeout(std::time::Duration::from_secs(3));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(outcome.unwrap(), std::io::ErrorKind::InvalidData);
+        reader.join().unwrap();
     }
 
     #[test]

@@ -17,16 +17,13 @@ const POINTER_SCHEMA_VERSION: u32 = 1;
 
 /// 读取指针、归属和清单前核对文件类型。命名管道可能永远等不到另一端。
 fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
-    if !fs::metadata(path)?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "GRAPH_COMMIT_UNAVAILABLE: expected a regular file at {}",
-                path.display()
-            ),
-        ));
-    }
-    fs::read(path)
+    crate::storage_provider::read_regular(path).map_err(|err| {
+        if err.kind() == io::ErrorKind::InvalidData {
+            io::Error::new(err.kind(), format!("GRAPH_COMMIT_UNAVAILABLE: {err}"))
+        } else {
+            err
+        }
+    })
 }
 
 /// The only durable record that readers use to select a complete generation.
@@ -410,12 +407,7 @@ fn manifest_is_complete(manifest: &GrafeoCommitManifest) -> bool {
 fn stable_digest_path(path: &Path) -> Result<String, GenerationError> {
     use std::hash::{Hash, Hasher};
     use std::io::Read;
-    if !fs::metadata(path)?.is_file() {
-        return Err(GenerationError::InvalidPointer(
-            "GRAPH_COMMIT_UNAVAILABLE: expected a regular Grafeo file".into(),
-        ));
-    }
-    let mut file = fs::File::open(path)?;
+    let mut file = crate::storage_provider::open_regular(path)?;
     let len: usize = file.metadata()?.len().try_into().map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,

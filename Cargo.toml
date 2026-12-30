@@ -13,6 +13,7 @@ cli-local = [
     "dep:clap",
     "dep:redb",
     "dep:fs2",
+    "dep:libc",
     "dep:reqwest",
     "reqwest/blocking",
     "reqwest/rustls-tls",
@@ -157,6 +158,10 @@ opt-level = 3
 
 [profile.bench]
 inherits = "release-fast"
+
+[target.'cfg(unix)'.dependencies]
+# 直接使用当前目标的 O_NONBLOCK / O_NOCTTY 常量，避免在枚举后误读管道或设备。
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 criterion = "0.5"

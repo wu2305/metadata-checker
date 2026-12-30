@@ -1378,6 +1378,22 @@ pub trait IndexScanStore:
     fn wants_index_delta(&self) -> bool;
 }
 
+/// 复制候选时也要从已验证的普通文件句柄读，避免更换路径后卡在管道上。
+#[cfg(feature = "grafeo-store")]
+fn copy_grafeo_database(source: &Path, destination: &Path) -> Result<()> {
+    let mut from = crate::storage_provider::open_regular(source)
+        .with_context(|| format!("GRAPH_COMMIT_UNAVAILABLE: cannot open {}", source.display()))?;
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(from.metadata()?.permissions().mode());
+    }
+    let mut to = options.write(true).create_new(true).open(destination)?;
+    std::io::copy(&mut from, &mut to)?;
+    Ok(())
+}
+
 /// 扫描打开的图后端：默认 redb；`.grafeo` 扩展名显式选择 Grafeo。
 ///
 /// 枚举而不是裸 `&mut dyn IndexScanStore`：一个后端要同时满足
@@ -1385,17 +1401,6 @@ pub trait IndexScanStore:
 /// `self -> (graph, ledger)` 的二次拆分（ownership 重建要在**同一个**句柄
 /// 上先清图再回写账本）。枚举把「同一个句柄」这件事留在类型里，两次借用
 /// 各自分给不同的 trait 对象。
-#[cfg(feature = "grafeo-store")]
-fn copy_grafeo_database(source: &Path, destination: &Path) -> Result<()> {
-    anyhow::ensure!(
-        std::fs::metadata(source)?.is_file(),
-        "GRAPH_COMMIT_UNAVAILABLE: expected a regular Grafeo file at {}",
-        source.display()
-    );
-    std::fs::copy(source, destination)?;
-    Ok(())
-}
-
 enum ScanBackend {
     Redb(GraphDB),
     #[cfg(feature = "grafeo-store")]
