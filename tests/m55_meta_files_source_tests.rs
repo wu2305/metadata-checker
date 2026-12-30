@@ -677,3 +677,26 @@ fn m55_meta_files_poll_skips_non_analyzable_active_and_deleted() {
         "non-analyzable entries must not produce events"
     );
 }
+
+/// 顶层目录与项目同名时，绝对路径只能去掉一次项目前缀。
+#[test]
+fn bi_resource_path_keeps_a_same_named_directory() {
+    let transport = StubTransport::default();
+    transport.push_active(
+        serde_json::from_str(
+            r#"[
+        {"id":"a","path":"/proj/proj/a.spg","revision":"1","modifyTime":3},
+        {"id":"b","path":"proj/proj/b.spg","revision":"1","modifyTime":4}
+    ]"#,
+        )
+        .unwrap(),
+    );
+    let source = BiMetaFilesChangeSource::new(transport, "proj");
+    let changes = source.poll(&zero_watermark()).unwrap();
+    let paths: Vec<_> = changes
+        .changed
+        .iter()
+        .map(|c| c.source_path.as_str())
+        .collect();
+    assert_eq!(paths, ["proj/a.spg", "proj/b.spg"]);
+}

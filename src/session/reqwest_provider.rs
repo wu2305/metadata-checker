@@ -168,13 +168,6 @@ impl BiFileInfo {
         fallback.map(std::string::ToString::to_string)
     }
 
-    fn resolved_path<'a>(&'a self, fallback: &'a str) -> &'a str {
-        self.path
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .unwrap_or(fallback)
-    }
-
     fn resolve_extension<'a>(&'a self, fallback: &'a str) -> &'a str {
         self.name
             .as_deref()
@@ -701,7 +694,9 @@ impl ReqwestRemoteSessionProvider {
         let raw = self.get_text(&path)?;
         let json_text = self.decode_structured_payload(&raw, "file descendants")?;
         let parsed = Self::parse_json(&json_text, "file descendants")?;
-        let file_list = Self::find_wrapped_array(&parsed, "children")
+        // BI metadata.ts 的 getFileDescendant 遍历 data.files。children 可能只是
+        // 当前目录下的直接子级，不能用它覆盖完整的后代列表。
+        let file_list = Self::find_wrapped_array(&parsed, "files")
             .context("failed to parse file descendants: expected array")?;
 
         self.parse_metafile_entries(project_ref, file_list)
@@ -741,7 +736,7 @@ impl ReqwestRemoteSessionProvider {
                 serde_json::from_value(file_value.clone()).with_context(|| {
                     format!("failed to parse file descendant entry for project {project_ref}")
                 })?;
-            if let Some(entry) = Self::entry_from_file_info(project_ref, info) {
+            if let Some(entry) = Self::entry_from_file_info(project_ref, info)? {
                 entries.push(entry);
             }
         }
@@ -750,18 +745,25 @@ impl ReqwestRemoteSessionProvider {
     }
 
     /// 将单个 BI 文件信息转换成远程文件条目，目录节点会被跳过。
-    fn entry_from_file_info(project_ref: &str, info: BiFileInfo) -> Option<RemoteMetafileEntry> {
+    fn entry_from_file_info(
+        project_ref: &str,
+        info: BiFileInfo,
+    ) -> Result<Option<RemoteMetafileEntry>> {
         if info.is_folder.unwrap_or(false) {
-            return None;
+            return Ok(None);
         }
 
-        let raw_path = info.resource_path()?;
+        // 清单的缺项会被解释为删除，缺路径的条目不能静默丢弃。
+        let raw_path = info
+            .resource_path()
+            .context("incomplete file descendants: missing file path")?;
         let source_path = normalize_source_path(&raw_path, project_ref);
-        if source_path.is_empty() {
-            return None;
-        }
+        anyhow::ensure!(
+            !source_path.is_empty(),
+            "incomplete file descendants: empty file path"
+        );
 
-        Some(RemoteMetafileEntry {
+        Ok(Some(RemoteMetafileEntry {
             project_ref: project_ref.to_string(),
             source_path,
             file_id: info.resolved_id(None),
@@ -770,7 +772,7 @@ impl ReqwestRemoteSessionProvider {
             mtime: info.modify_time,
             size: None,
             deleted: false,
-        })
+        }))
     }
 }
 
@@ -831,14 +833,14 @@ impl RemoteSessionProvider for ReqwestRemoteSessionProvider {
                 let mut entries = Vec::new();
                 for child in children {
                     if child.is_folder.unwrap_or(false) {
-                        let Some(child_path) = child.resource_path() else {
-                            continue;
-                        };
+                        let child_path = child
+                            .resource_path()
+                            .context("incomplete project children: missing module path")?;
                         entries.extend(self.list_metafiles_from_descendant_path(
                             project_ref,
                             child_path.trim_start_matches('/'),
                         )?);
-                    } else if let Some(entry) = Self::entry_from_file_info(project_ref, child) {
+                    } else if let Some(entry) = Self::entry_from_file_info(project_ref, child)? {
                         entries.push(entry);
                     }
                 }
@@ -869,10 +871,10 @@ impl RemoteSessionProvider for ReqwestRemoteSessionProvider {
         let file_id = info
             .resolved_id(file_ref.file_id.as_deref())
             .ok_or_else(|| anyhow!("file info missing id"))?;
-        let source_path = normalize_source_path(
-            info.resolved_path(&file_ref.source_path),
-            &file_ref.project_ref,
-        );
+        let source_path = info
+            .resource_path()
+            .map(|raw| normalize_source_path(&raw, &file_ref.project_ref))
+            .unwrap_or_default();
         let extension_fallback = file_ref.source_path.rsplit('.').next().unwrap_or("");
         let revision = info.revision.clone();
         let content_type =
@@ -983,12 +985,12 @@ fn looks_like_json_document(input: &str) -> bool {
 
 /// 将 BI 绝对路径转换为项目内逻辑路径。
 pub(crate) fn normalize_source_path(path: &str, project_ref: &str) -> String {
-    let prefix = format!("/{project_ref}/");
-    if path.starts_with(&prefix) {
-        path[prefix.len()..].to_string()
-    } else {
-        path.trim_start_matches('/').to_string()
-    }
+    // 原始路径可带前导斜线。只剥掉一层项目名，保留项目里的同名目录。
+    let path = path.trim_start_matches('/');
+    path.strip_prefix(project_ref)
+        .and_then(|tail| tail.strip_prefix('/'))
+        .unwrap_or(path)
+        .to_owned()
 }
 
 fn percent_encode_path(path: &str, preserve_slash: bool) -> String {

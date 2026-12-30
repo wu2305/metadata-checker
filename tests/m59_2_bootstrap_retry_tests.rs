@@ -1259,3 +1259,113 @@ fn bi_session_poll_keeps_list_revision_when_content_has_no_revision() {
         assert!(flush.persisted);
     });
 }
+
+/// 删除后清空回收站、整目录删除和改成非元数据文件，都可能没有单文件删除事件。
+/// 由完整活动清单发现缺项，不能凭空抬高任一路远端游标。
+#[test]
+fn bi_session_reconciles_a_removed_table_with_no_recycle_entry() {
+    for rename in [false, true] {
+        poll_after_snapshot("no-recycle", |app, transport, content, db, binding| {
+            let old = "field:data/tables/orders.tbl|old";
+            let table = transport.active.borrow_mut().pop().unwrap();
+            if rename {
+                let mut text = table.clone();
+                text.path = Some("/proj/data/tables/notes.txt".into());
+                text.file_type = Some("txt".into());
+                transport.active.borrow_mut().push(text);
+            }
+            let before = durable_checkpoint(db, binding);
+            let report = app.refresh_once().unwrap();
+            assert_eq!(report.change_count, 1);
+            assert!(!field_present(db, binding, old), "清单中已没有表");
+            assert_eq!(durable_checkpoint(db, binding), before);
+            assert_eq!(app.refresh_once().unwrap().change_count, 0);
+            content
+                .borrow_mut()
+                .insert("data/tables/orders.tbl".into(), good_table(&["old"]));
+            transport.active.borrow_mut().truncate(1);
+            transport.active.borrow_mut().push(table);
+            assert_eq!(app.refresh_once().unwrap().change_count, 1);
+            assert!(field_present(db, binding, old));
+        });
+    }
+}
+
+/// 活动表 ID 仍存在，但清单中没有可识别路径。这份响应不能作为删除依据。
+#[test]
+fn bi_session_incomplete_active_row_cannot_erase_a_table() {
+    poll_after_snapshot("invalid-active", |app, transport, _, db, binding| {
+        let before = durable_checkpoint(db, binding);
+        transport.active.borrow_mut()[1].path = None;
+        let error = app.refresh_once().unwrap_err();
+        assert!(format!("{error:#}").contains("INVALID_ACTIVE_CHANGE_EVENT"));
+        assert_eq!(durable_checkpoint(db, binding), before);
+        assert!(field_present(
+            db,
+            binding,
+            "field:data/tables/orders.tbl|old"
+        ));
+    });
+}
+
+/// 已有 checkpoint 时，墓碑写入清单之后、图提交之前中断。重启时回收站已清空。
+#[test]
+fn restart_reconciles_a_consumed_tombstone_even_after_an_earlier_checkpoint() {
+    let (manager, dir, manifest, db, binding) =
+        setup_bootstrap_session("late-restart", &good_table(&["old"]));
+    let transport = SnapshotTransport::new(vec![
+        active_info("file-a", "proj/app/page_a.spg", "1", 2000),
+        active_info("file-t", "proj/data/tables/orders.tbl", "1", 900),
+    ]);
+    let mut first = build_orchestrator(
+        manager.clone(),
+        &dir,
+        manifest,
+        transport.clone(),
+        PathProvider::new(),
+        &binding,
+    );
+    first.set_one_shot_mode(true);
+    let before = first.refresh_once().unwrap().checkpoint;
+    assert!(before.is_some());
+    transport.active.borrow_mut().pop();
+    transport.deleted.borrow_mut().push(BiDeletedMetaFileInfo {
+        file_id: Some("file-t".into()),
+        parent_dir: Some("/proj/data/tables".into()),
+        name: Some("orders.tbl".into()),
+        file_type: Some("tbl".into()),
+        delete_time: Some(2500),
+        uuid: Some("d".into()),
+        is_folder: false,
+    });
+    first.set_persist_fn(Box::new(|_, _| Err(anyhow!("stop before commit"))));
+    let error = first.refresh_once().unwrap_err();
+    assert!(format!("{error:#}").contains("stop before commit"));
+    drop(first);
+    assert!(field_present(
+        &db,
+        &binding,
+        "field:data/tables/orders.tbl|old"
+    ));
+    assert_eq!(durable_checkpoint(&db, &binding), before);
+    transport.deleted.borrow_mut().clear();
+    let manifest = manager.read_manifest("s1").unwrap();
+    let mut second = build_orchestrator(
+        manager,
+        &dir,
+        manifest,
+        transport,
+        PathProvider::new(),
+        &binding,
+    );
+    second.set_one_shot_mode(true);
+    second.refresh_once().unwrap();
+    drop(second);
+    assert!(!field_present(
+        &db,
+        &binding,
+        "field:data/tables/orders.tbl|old"
+    ));
+    assert_eq!(durable_checkpoint(&db, &binding), before);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}

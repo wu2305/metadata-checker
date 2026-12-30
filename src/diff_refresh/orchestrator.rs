@@ -137,6 +137,8 @@ pub struct DiffRefreshOrchestrator {
     pending_scanner_deleted_paths: Vec<String>,
     /// 已装入内存图、等待落库的路径和实际内容摘要。下一轮镜像可能已经换版。
     pending_indexed_hashes: HashMap<String, String>,
+    /// 刚重启或镜像处理被中断时，清单可能已删除文件而图仍保留旧内容。
+    check_mirror: bool,
     pending_rounds: usize,
     warm_fn: WarmFn,
     persist_fn: PersistFn,
@@ -208,6 +210,7 @@ impl DiffRefreshOrchestrator {
             pending_scanner_entries: Vec::new(),
             pending_scanner_deleted_paths: Vec::new(),
             pending_indexed_hashes: HashMap::new(),
+            check_mirror: true,
             pending_rounds: 0,
             warm_fn: Box::new(|runtime, targets| runtime.warm_page_logic_batch(targets)),
             persist_fn: Box::new(|graph, commit| graph.persist_commit(commit)),
@@ -285,11 +288,14 @@ impl DiffRefreshOrchestrator {
 
         // 2. 空 ChangeSet：不写 graph，但首次 bootstrap 需落 checkpoint
         //    以避免下次 tick 重新全量 bootstrap（P2 修复）
-        // 无持久化水位时，清单可能已登记改名或删除，图却在上次提交前中断。
-        // 只有镜像和图也相符才走空轮捷径。已有水位的普通空轮仍然不读源文件。
-        if changeset.change_count == 0
-            && (current_checkpoint.is_some() || !self.bootstrap_needs_rebuild()?)
-        {
+        // 已有水位也可能在上次写完镜像、提交图之前中断，此时回收站可能已清空。
+        // 首次空轮与失败后的空轮核对本地状态。已有待提交批次时先按原边界提交它。
+        let verify =
+            current_checkpoint.is_none() || (self.check_mirror && self.pending_commit.is_none());
+        if changeset.change_count == 0 && (!verify || !self.mirror_needs_rebuild()?) {
+            if verify {
+                self.check_mirror = false;
+            }
             let coverage = self
                 .runtime
                 .read_model
@@ -393,6 +399,7 @@ impl DiffRefreshOrchestrator {
         }
 
         // 3. mirror：失败则 checkpoint 不推进、旧 runtime 保持可用
+        self.check_mirror = true;
         let stage = Instant::now();
         apply_changeset_to_mirror(
             &self.session_dir,
@@ -606,6 +613,7 @@ impl DiffRefreshOrchestrator {
             }
         }
 
+        self.check_mirror = false;
         // 7. best-effort batch warm：失败只记 warm_failures，不影响已推进的 checkpoint
         let stage = Instant::now();
         let warm_failures = self.rewarm_best_effort(&rewarm_targets);
@@ -641,8 +649,8 @@ impl DiffRefreshOrchestrator {
         }
     }
 
-    /// 首次 bootstrap 即使没有远端事件，也可能还欠一次本地图提交。
-    fn bootstrap_needs_rebuild(&self) -> Result<bool> {
+    /// 重启或上轮中断后，即使没有远端事件，也可能还欠一次本地图提交。
+    fn mirror_needs_rebuild(&self) -> Result<bool> {
         if self.runtime.project_binding.is_none() {
             return Ok(false);
         }

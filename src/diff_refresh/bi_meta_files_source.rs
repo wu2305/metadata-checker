@@ -54,19 +54,6 @@ pub struct BiActiveFileInfo {
     pub modify_time: Option<u64>,
 }
 
-/// 归一化 BI 资源路径为项目内逻辑路径。
-///
-/// `normalize_source_path` 只剥 `/proj/` 前缀（带前导斜杠）；
-/// BI 响应也可能返回无前导斜杠的 `proj/...`，此处两种形式都容忍。
-fn normalize_bi_resource_path(raw: &str, project_ref: &str) -> String {
-    let normalized = normalize_source_path(raw, project_ref);
-    let prefix = format!("{project_ref}/");
-    normalized
-        .strip_prefix(&prefix)
-        .map(str::to_string)
-        .unwrap_or(normalized)
-}
-
 impl BiActiveFileInfo {
     /// 还原项目内逻辑路径：`path` 优先，`parentDir + name` 兜底。
     fn resolved_source_path(&self, project_ref: &str) -> Option<String> {
@@ -86,7 +73,7 @@ impl BiActiveFileInfo {
                     .filter(|parent| !parent.trim().is_empty())?;
                 Some(format!("{}/{}", parent.trim_end_matches('/'), name))
             })?;
-        let normalized = normalize_bi_resource_path(&raw, project_ref);
+        let normalized = normalize_source_path(&raw, project_ref);
         if normalized.is_empty() {
             None
         } else {
@@ -158,7 +145,7 @@ impl BiDeletedMetaFileInfo {
             .as_deref()
             .filter(|parent| !parent.trim().is_empty())?;
         let raw = format!("{}/{}", parent.trim_end_matches('/'), name);
-        let normalized = normalize_bi_resource_path(&raw, project_ref);
+        let normalized = normalize_source_path(&raw, project_ref);
         if normalized.is_empty() {
             None
         } else {
@@ -210,7 +197,9 @@ impl BiMetaFilesTransport for ReqwestRemoteSessionProvider {
             .into_iter()
             .map(|entry| BiActiveFileInfo {
                 file_id: entry.file_id,
-                path: Some(entry.source_path),
+                // provider 返回项目内路径。先恢复 BI 绝对路径，避免同名一级目录
+                // 再次被当成项目前缀剥掉。
+                path: Some(format!("/{project_ref}/{}", entry.source_path)),
                 parent_dir: None,
                 name: None,
                 file_type: None,
@@ -302,6 +291,34 @@ impl<T: BiMetaFilesTransport> BiMetaFilesChangeSource<T> {
 }
 
 impl<T: BiMetaFilesTransport> BiMetaFilesChangeSource<T> {
+    /// 缺项可能意味着目录整体删除或回收站已清空。只有完整且无冲突的活动快照
+    /// 可以作为这种判断的依据。非目标类型改名也不应让先前的页或表留在图里。
+    fn active_ids<'a>(&self, entries: &'a [BiActiveFileInfo]) -> Result<HashSet<&'a str>> {
+        let mut ids = HashSet::new();
+        let mut paths = HashSet::new();
+        for file in entries.iter().filter(|f| !f.is_folder) {
+            let path = file
+                .resolved_source_path(&self.project_ref)
+                .ok_or_else(|| anyhow!("INVALID_ACTIVE_CHANGE_EVENT: active entry missing path"))?;
+            if !matches!(
+                file.content_type(&path),
+                MetadataContentType::Table | MetadataContentType::SuperPage
+            ) {
+                continue;
+            }
+            let id = file
+                .file_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("INVALID_ACTIVE_CHANGE_EVENT: active entry missing id"))?;
+            anyhow::ensure!(
+                ids.insert(id) && paths.insert(path),
+                "INVALID_ACTIVE_CHANGE_EVENT: duplicate active file or path"
+            );
+        }
+        Ok(ids)
+    }
+
     /// 两路游标只按各自的新事件推进。BI 接口已经给出全量清单，因此会话还可以
     /// 对照路径、版本和上次成功的摘要，补上时间落在旧游标之前的变更。
     fn poll_lists(
@@ -366,6 +383,29 @@ impl<T: BiMetaFilesTransport> BiMetaFilesChangeSource<T> {
                 accepted_active.push(event);
             } else if reconcile {
                 replay.push(event);
+            }
+        }
+        if let Some((manifest, _)) = session {
+            let ids = self.active_ids(&active_list)?;
+            for old in manifest.files.iter().filter(|file| !file.deleted) {
+                let Some(id) = old.file_id.as_deref() else {
+                    continue;
+                };
+                if ids.contains(id) || deleted_ids.contains(id) {
+                    continue;
+                }
+                // 这是本地对账产生的删除，没有新的服务端事件，不能参与水位计算。
+                replay.push(ChangedRemoteFile {
+                    event_id: format!("missing:{id}"),
+                    file_id: id.to_owned(),
+                    source_path: old.source_path.clone(),
+                    previous_source_path: None,
+                    content_type: MetadataContentType::from_extension(
+                        old.source_path.rsplit('.').next().unwrap_or(""),
+                    ),
+                    updated_at_ms: since.deleted.updated_at_ms,
+                    deleted: true,
+                });
             }
         }
         let next_watermark = MetaFilesWatermark {
@@ -440,11 +480,9 @@ impl<T: BiMetaFilesTransport> MetaFilesChangeSource for BiMetaFilesChangeSource<
             .list_active_files(&self.project_ref)
             .context("DIFF_REFRESH_BOOTSTRAP_FAILED: fetch active snapshot")?;
         let manifest_by_id = manifest_index(manifest);
-        let active_ids: HashSet<_> = active_list
-            .iter()
-            .filter(|info| !info.is_folder)
-            .filter_map(|info| info.file_id.as_deref())
-            .collect();
+        let active_ids = self
+            .active_ids(&active_list)
+            .map_err(|error| anyhow!("DIFF_REFRESH_BOOTSTRAP_FAILED: {error:#}"))?;
 
         let mut changed: Vec<ChangedRemoteFile> = Vec::new();
         let mut active_boundary: Vec<(u64, String)> = Vec::new();

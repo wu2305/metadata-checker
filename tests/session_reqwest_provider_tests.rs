@@ -546,3 +546,21 @@ fn fetch_metafile_content_pins_the_listed_numeric_revision() {
         assert_eq!(content.revision, file.revision);
     }
 }
+
+/// BI 的 getFileDescendant 返回 files 数组。项目下一级目录也可能与项目同名。
+#[test]
+fn list_metafiles_preserves_the_inner_project_name_and_prefers_files() {
+    let body = r#"{"children":[],"files":[{"id":"a","path":"/proj/proj/a.spg","revision":"1","modifyTime":111}]}"#;
+    let provider = ReqwestRemoteSessionProvider::new(serve_once(200, body)).unwrap();
+    let files = provider.list_metafiles("proj").unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].source_path, "proj/a.spg");
+}
+
+/// 若非目录条目没有可还原的路径，绝不能当作一份成功的空快照。
+#[test]
+fn list_metafiles_does_not_discard_an_incomplete_row() {
+    let body = r#"{"files":[{"id":"a","name":"a.spg","revision":"1","modifyTime":111}]}"#;
+    let provider = ReqwestRemoteSessionProvider::new(serve_once(200, body)).unwrap();
+    assert!(provider.list_metafiles("proj").is_err());
+}

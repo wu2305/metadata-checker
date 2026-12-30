@@ -84,7 +84,8 @@ pub struct MetaFilesWatermark {
 /// 单个远程文件变更事件。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChangedRemoteFile {
-    /// 唯一事件 ID：`active:<file_id>:<revision>` 或 `deleted:<uuid>`
+    /// 远端事件 ID 为 `active:<file_id>:<revision>` 或 `deleted:<uuid>`。
+    /// 活动快照缺项产生的本地删除为 `missing:<file_id>`，不参与远端游标计算。
     pub event_id: String,
     /// 稳定文件 ID（改名事件保持同一 file_id）
     pub file_id: String,
