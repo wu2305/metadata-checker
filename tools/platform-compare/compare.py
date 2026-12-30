@@ -5,8 +5,8 @@
 （见同目录 platform.cjs）。更新与重建比较、随机编辑测试都看不出「两次都读错」，这里可以。
 
 平台有而图里没有，不一定是图错：日期列的 `.date` 之类的部分、已经关掉的设置，图里本来就不记。
-所以结果按种类计数，`--save` 记下这次的数，改动扫描器以后用 `--known` 只看变多的种类；
-有变多的就以 1 退出。
+--save 保存逐项差异，--known 按包含项目、源文件、实例、设置和目标的多重集比较。
+平台没有提供完整身份或写入预期时，单列为无法验证，不计入通过或已证实的缺失。
 
 用法（平台的编译产物要自己准备，不在本仓库里）：
   python3 -I tools/platform-compare/compare.py --binary target/release/metadata-checker \
@@ -17,6 +17,7 @@ import argparse
 import collections
 import json
 import pathlib
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -38,7 +39,6 @@ class Graph:
         self.run("--project-dir", folder, "--build-graph")
         self.links = collections.defaultdict(set)
         self.children = collections.defaultdict(dict)
-        self.uses = collections.Counter()
         self.parameters = {}
         for node, meta in self.rows("MATCH (n:Node) WHERE n.id STARTS WITH 'param:' RETURN n.id, n.meta"):
             file, _, name = node.removeprefix("param:").partition("|")
@@ -47,12 +47,9 @@ class Graph:
                 self.parameters[file, written.lower()] = name.lower()
         edges = "MATCH (a:Node)-[r]->(b:Node) RETURN type(r), a.id, b.id, r.meta"
         for kind, source, target, meta in self.rows(edges):
-            self.add(kind, source, target)
-            # 两列可以指向同一个步骤，所以按条数计，不按目标去重；公式连到自己所在步骤的
-            # 那条边（Conditions）只说明归属，不是引用。
-            if source.startswith("cond:") and json.loads(meta or "{}").get("operation") != "Conditions":
-                file, _, name = source.removeprefix("cond:").partition("|")
-                self.uses[file, name.lower().rpartition("#")[0]] += 1
+            details = json.loads(meta or "{}")
+            if details.get("operation") != "Conditions":
+                self.add(kind, source, target, details.get("source_field"))
 
     def run(self, *arguments):
         result = subprocess.run([*self.command, *arguments], capture_output=True, text=True, check=False)
@@ -65,7 +62,7 @@ class Graph:
         assert not answer.get("truncated"), query
         return answer["rows"]
 
-    def add(self, kind, source, target):
+    def add(self, kind, source, target, setting=None):
         source_kind, _, rest = source.partition(":")
         file, _, name = rest.partition("|")
         target_kind, _, target_rest = target.partition(":")
@@ -73,30 +70,53 @@ class Graph:
         if kind == "Contains":
             if source_kind == target_kind == "comp":
                 inside = self.children[file, name.lower()]
-                inside[without_occurrence(target_name).lower()] = target_name.lower()
+                inside[target_name.lower()] = target_name.lower()
+                # 仅在父组件内还原部件名，不能跨实例匹配动作。
+                alias = without_occurrence(target_name).lower()
+                if alias != target_name.lower():
+                    inside.setdefault(alias, target_name.lower())
             return
         if kind in ("Triggers", "FieldAlias", "DataflowInternal"):
             return
         owner = (name,)
         if source_kind == "action":
             component, _, action = name.partition("|")
-            owner = (component, without_occurrence(action))
+            owner = (component, action)
         elif source_kind == "cond":
             parts = name.split("#")
             in_action = len(parts) >= 3 and parts[2] in ("conditionExp", "condition")
-            owner = (parts[0], without_occurrence(parts[1])) if in_action else (parts[0],)
+            owner = (parts[0], parts[1]) if in_action else (parts[0],)
         elif source_kind == "field":
-            self.links[file, "column", name.lower()].add(target.lower())
+            if kind == "DerivesFrom":
+                self.links[file, "column", name.lower()].add(target)
             owner = (name.split(".")[0],)
+        if source_kind == "cond" and kind == "DependsOn":
+            self.links[file, "formula", name.rpartition("#")[0].lower()].add(target)
+        if source_kind == "action" and kind in ("FieldWrite", "ActionWrites"):
+            if target_file == file and target_kind == "field":
+                self.links[file, None, "writes"].add((name, target_name))
+            return
+        if source_kind == "action" and kind != "ActionReads":
+            return
+        if kind not in ("ActionReads", "DependsOn", "Reads", "UsesParam"):
+            return
         same_file = target_file == file and target_name
         found = (target_kind, (target_name if same_file else target_rest).lower())
-        self.links[(file, *(part.lower() for part in owner))].add(found)
+        key = (file, *(part.lower() for part in owner))
+        self.links[key].add(found)
+        if setting:
+            self.links[(*key, None, found)].add(setting)
 
     def component(self, file, name):
         """平台用 `列表1.列2` 称呼的部分，在图里的组件名。"""
+        if (file, name.lower()) in self.links:
+            return name.lower()
         current, *parts = name.lower().split(".")
         for part in parts:
-            current = self.children.get((file, current), {}).get(part) or part
+            child = self.children.get((file, current), {}).get(part)
+            if child is None:
+                return name.lower()
+            current = child
         return current
 
 
@@ -148,7 +168,10 @@ def page_target(graph, file, owner, reference):
     """平台认出的一个引用，对应图里的哪个目标；`None` 表示图里不单独记这种引用。"""
     kind, name = reference["kind"], (reference.get("id") or "").lower()
     used = reference["property"] or ""
-    if used in ("filter", "displayFormat", "format", "$float", "$filter") or reference.get("type") == "action":
+    if (
+        used in ("filter", "displayFormat", "format", "$float", "$filter")
+        or reference.get("type") == "action"
+    ):
         return None
     if kind == "field":
         return "field", name
@@ -166,27 +189,13 @@ def page_target(graph, file, owner, reference):
     return None if name == owner[0] else ("comp", name)
 
 
-def in_graph(found, target):
-    if target in found:
-        return True
-    kind, name = target
-    if kind != "field":
-        return False
-    # 沿维表取的列（`数据源.列.维表列`）在图里指向维表自己的列。
-    source, *path = name.split(".")
-    if (kind, ".".join([source, *path[:1]])) not in found:
-        return False
-    last = "|" + path[-1]
-    return len(path) == 1 or any(k == kind and n.endswith(last) for k, n in found)
-
-
 def compare_page(graph, file, content, page):
     disabled = switched_off_actions(content)
     for item in page["properties"]:
         if not item["owners"]:
             continue
         owner = owner_in_graph(graph, file, item["owners"])
-        if len(owner) == 2 and (without_occurrence(owner[0]), owner[1]) in disabled:
+        if len(owner) == 2 and owner in disabled:
             continue
         if item["name"] in ("value", "defaultValue") and OWN_VALUE.match(owner[0]):
             continue
@@ -196,7 +205,14 @@ def compare_page(graph, file, content, page):
             if target is None:
                 continue
             found = graph.links.get((file, *owner), set())
-            ok = in_graph(found, target)
+            ok = target in found
+            sites = graph.links.get((file, *owner, None, target))
+            if sites and setting not in sites and item["name"] not in sites:
+                # 同一目标可能出现在多个设置上。已知位置不同的读取不能代替本条。
+                ok = False
+            if not ok and target[0] == "field" and target[1].count(".") > 1:
+                # 平台未给维表路径。不能用任意表的同名末列证明一致。
+                ok = None
             if reference["property"] == "filterStr" and not ok:
                 # 图里连到筛选栏里的各个筛选项，而不是筛选栏本身。
                 inside = graph.children.get((file, target[1]), {}).values()
@@ -205,65 +221,118 @@ def compare_page(graph, file, content, page):
                 ok = ok or ("system", "$user") in found
             where = "action" if len(owner) == 2 else item["owners"][0]["class"]
             kind = f"页面 {target[0]} {where}.{setting}"
-            yield ok, Link(kind, file, ".".join(owner), target[1], item.get("expression"))
+            yield (
+                ok,
+                Link(
+                    kind,
+                    file,
+                    "|".join(owner),
+                    target[1],
+                    [item.get("parent"), item["name"], item.get("expression"), reference.get("property")],
+                ),
+            )
+    # 编译器的 refs 是读引用，不能由此断言多写或少写。
+    for actor, target in sorted(graph.links.get((file, None, "writes"), ())):
+        yield None, Link("页面 FieldWrite", file, actor, target, None)
 
 
 # ---- 表的数据流 ----
 
 
-def stored_names(column):
-    """列在库里的名字。同一步里重名时平台在后面加数字，图里保留文件写的名字。"""
-    name = str(column["stored"]).lower()
-    return name, re.sub(r"\d+$", "", name)
+def table_path(file, raw):
+    """只还原能确定的项目内路径，保留目录和大小写。"""
+    if not isinstance(raw, str) or not raw:
+        return None
+    if raw.startswith("$DATA:/"):
+        raw = "data/tables/" + raw[7:]
+    elif raw.startswith(("./", "../")):
+        raw = posixpath.join(posixpath.dirname(file), raw)
+    elif raw.startswith(("/", "$")) or ":" in raw:
+        return None
+    path = posixpath.normpath(raw)
+    return None if path.startswith("../") else path
 
 
 def compare_table(graph, file, content, table):
-    """每个输出列沿平台给出的输入列走到源头，图里要有同一条来历；每条公式要有同样多的引用。"""
+    """核对平台实际给出的来源。未给出身份的公式、合并分支不能凭数量通过。"""
     nodes = {node["id"]: node for node in table["nodes"]}
-    columns = {(node["id"], item["name"].lower()): item for node in table["nodes"] for item in node["columns"]}
+    columns = {(node["id"], item["name"]): item for node in nodes.values() for item in node["columns"]}
     written = content["dataFlow"]["nodes"]
     written = written if isinstance(written, dict) else {node["id"]: node for node in written}
-    for node in table["nodes"]:
+
+    def origin(node, item):
+        stored = item.get("stored")
+        if not stored:
+            return None
+        if item.get("expression"):
+            return f"cond:{file}|{node['id']}#column.{stored}#0"
+        if node["type"] == "ModelTable":
+            settings = written.get(node["id"], {})
+            path = table_path(file, settings.get("moduleTablePath") or settings.get("path"))
+            if path:
+                return f"field:{path}|{stored}"
+        return None
+
+    for node in nodes.values():
         for item in node["columns"]:
-            needed = len(item.get("references") or [])
-            if item.get("expression") and needed:
-                step = f"{node['id']}#column.".lower()
-                ok = max(graph.uses[file, step + name] for name in stored_names(item)) >= needed
-                yield ok, Link(f"表 公式 {node['type']}", file, step + stored_names(item)[0], str(needed), item["expression"])
-    outputs = [node for node in table["nodes"] if node["type"] == "Output" and node["inputs"]]
-    named = [node for node in outputs if node["id"] != "default"]
-    for item in (named or outputs or [{"columns": []}])[0]["columns"]:
-        node_id = (named or outputs)[0]["id"]
-        current, passed, merged = item, [(node_id, item)], False
-        while current.get("from") and not current.get("expression") and len(passed) < 200:
-            merged = merged or nodes[node_id]["type"] == "Union"
-            node_id = current["from"][0]
-            following = columns.get((node_id, current["from"][1].lower()))
-            if following is None:
-                break
-            current = following
-            passed.append((node_id, current))
-        if len(passed) == 1 and not item.get("expression"):
-            continue  # 平台也没有给出来历：直接对应一张数据库表。
-        found = graph.links.get((file, "column", str(item["stored"]).lower()), set())
-        local = file.lower()
-        ok = any(
-            target == f"step:{local}|{step.lower()}"
-            or target.startswith(tuple(f"cond:{local}|{step.lower()}#column.{name}#" for name in stored_names(column)))
-            for target in found
-            for step, column in passed
-        )
-        if nodes[node_id]["type"] == "ModelTable":
-            source = (written.get(node_id, {}).get("path") or "").rsplit("/", 1)[-1].lower()
-            ok = ok or any(t.startswith("field:") and t.split("|")[0].endswith(source) for t in found)
-        # 合并节点的列有多个来历，平台只给出第一个。
-        ok = ok or (merged and bool(found))
-        yield ok, Link(f"表 列 {nodes[node_id]['type']}", file, str(item["stored"]), str(current["stored"]), None)
+            refs = item.get("references") or []
+            if item.get("expression") and refs:
+                step = f"{node['id']}#column.{item.get('stored')}"
+                found = graph.links.get((file, "formula", step.lower()), set())
+                for ref in refs:
+                    # 仅在上游步骤和列都明确时才能核实。引用数相等不代表目标相同。
+                    inputs = node.get("inputs", [])
+                    parent = inputs[0] if len(inputs) == 1 else None
+                    column = columns.get((parent, ref)) if isinstance(ref, str) else None
+                    target = origin(nodes[parent], column) if column else None
+                    ok = target in found if target else None
+                    yield (
+                        ok,
+                        Link(f"表 公式 {node['type']}", file, step, target or str(ref), item["expression"]),
+                    )
+            if node["type"] != "Output" or not node.get("inputs"):
+                continue
+            current, source, visited = item, node, set()
+            owner = f"{node['id']}|{item.get('stored')}"
+            while current.get("from") and not current.get("expression"):
+                key = tuple(current["from"])
+                if key in visited or key not in columns:
+                    break
+                visited.add(key)
+                if source["type"] == "Union":
+                    # getInputField 只返回一支。未提供的分支另列，不以任意非空来源替代。
+                    yield None, Link("表 Union 其余分支", file, owner, source["id"], key)
+                source, current = nodes[key[0]], columns[key]
+            target = origin(source, current)
+            found = graph.links.get((file, "column", str(item.get("stored")).lower()), set())
+            ok = target in found if target and item.get("stored") else None
+            yield (
+                ok,
+                Link(
+                    f"表 列 {source['type']}",
+                    file,
+                    owner,
+                    target or str(current.get("stored")),
+                    current.get("from"),
+                ),
+            )
+
+
+def difference(issues, known):
+    """同类的新增和消失互不抵消，重复项也保留次数。"""
+    if not isinstance(known, list):
+        raise SystemExit("旧版计数基线缺少引用身份，请用 --save 重新生成")
+    return collections.Counter(issues) - collections.Counter(known)
 
 
 def read_platform(dist, projects, out):
     script = [
-        "node", str(HERE / "platform.cjs"), "--dist", dist, "--out", str(out),
+        "node",
+        str(HERE / "platform.cjs"),
+        "--dist",
+        dist,
+        "--out",
+        str(out),
         *(f"{name}={folder}" for name, folder in projects.items()),
     ]
     subprocess.run(script, check=True)
@@ -276,13 +345,18 @@ def main():
     parser.add_argument("projects", nargs="+", metavar="项目名=目录")
     parser.add_argument("--binary", required=True)
     parser.add_argument("--dist", required=True)
-    parser.add_argument("--save", help="把各种类的数量写到这个文件")
-    parser.add_argument("--known", help="以前保存的数量；只报告变多的种类")
+    parser.add_argument("--save", help="保存逐项差异")
+    parser.add_argument("--known", help="以前保存的逐项差异，只报告新增项")
     parser.add_argument("--examples", type=int, default=2)
     options = parser.parse_args()
     projects = dict(item.split("=", 1) for item in options.projects)
 
-    checked, missing = collections.Counter(), collections.defaultdict(list)
+    checked, unknown = collections.Counter(), collections.Counter()
+    issues = []
+
+    def record(project, link):
+        issues.append(json.dumps([project, *link], ensure_ascii=False, sort_keys=True))
+
     with tempfile.TemporaryDirectory(prefix="platform-compare-") as work:
         work = pathlib.Path(work)
         graphs = {
@@ -292,25 +366,34 @@ def main():
         for found in read_platform(options.dist, projects, work / "platform.jsonl"):
             _, project, file = found["file"].split("/", 2)
             if found["kind"] == "failed":
-                missing["平台读不了的文件"].append(Link("", file, "", "", found["reason"]))
+                record(project, Link("平台读不了的文件", file, "", "", found["reason"]))
                 continue
             source = pathlib.Path(projects[project], file).read_text(encoding="utf-8-sig")
             compare = compare_page if found["kind"] == "page" else compare_table
             for ok, link in compare(graphs[project], file, json.loads(source), found):
+                if ok is None:
+                    unknown[link.kind] += 1
+                    continue
                 checked[link.kind.split(" ")[0]] += 1
                 if not ok:
-                    missing[link.kind].append(link)
+                    record(project, link)
 
-    counts = {kind: len(links) for kind, links in sorted(missing.items())}
+    known = json.loads(pathlib.Path(options.known).read_text("utf-8")) if options.known else []
+    if isinstance(known, list):
+        known = [json.dumps(row, ensure_ascii=False, sort_keys=True) for row in known]
+    more = difference(issues, known)
     if options.save:
-        pathlib.Path(options.save).write_text(json.dumps(counts, ensure_ascii=False, indent=1), "utf-8")
-    known = json.loads(pathlib.Path(options.known).read_text("utf-8")) if options.known else {}
-    more = {kind: number for kind, number in counts.items() if number > known.get(kind, 0)}
-    print(f"核对 {dict(checked)}，图里没有的 {sum(counts.values())} 处")
-    for kind, number in sorted(more.items(), key=lambda item: -item[1]):
-        print(f"{number}（原来 {known.get(kind, 0)}） {kind}")
-        for link in missing[kind][: options.examples]:
-            print(f"    {link.file} {link.owner} -> {link.target}  {str(link.written)[:120]}")
+        pathlib.Path(options.save).write_text(
+            json.dumps([json.loads(row) for row in sorted(issues)], ensure_ascii=False, indent=1), "utf-8"
+        )
+    print(f"核对 {dict(checked)}，缺失 {len(issues)} 处，新增 {sum(more.values())} 处")
+    print(f"无法验证 {dict(unknown)}")
+    shown = collections.Counter()
+    for item, count in sorted(more.items()):
+        project, kind, file, owner, target, written = json.loads(item)
+        if shown[kind] < options.examples:
+            print(f"    {count} × {kind} {project}/{file} {owner} -> {target}  {str(written)[:120]}")
+        shown[kind] += 1
     raise SystemExit(1 if options.known and more else 0)
 
 
