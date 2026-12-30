@@ -2677,3 +2677,64 @@ fn changing_an_input_to_a_container_retracts_only_its_own_binding() {
         }
     }
 }
+
+/// 同一行同一列，交换根或重复一个根会改变最后覆盖的值。参与者仍按页面顺序展示。
+/// 外层根被条件挡住时，不能把内层输入的访问顺序误算到它上面。
+#[test]
+fn overlapping_submissions_keep_draft_precedence_separate_from_page_order() {
+    let project = Project::new("draft-priority");
+    let mut content = page(json!([
+        {"id":"outer","type":"panel","components":[
+            {"id":"left","type":"panel","components":[
+                {"id":"x","type":"input","submitField":"model1.id"}
+            ]}
+        ]},
+        {"id":"right","type":"panel","components":[
+            {"id":"x","type":"input","submitField":"model1.ID"}
+        ]},
+        button(json!([{"id":"save","actionType":"submitData","submitRange":"component"}]))
+    ]));
+    for (roots, blocked, wanted) in [
+        (json!(["left", "right"]), false, json!(["x", "x@2"])),
+        (json!(["right", "left"]), false, json!(["x@2", "x"])),
+        (
+            json!(["left", "right", "outer"]),
+            false,
+            json!(["x@2", "x"]),
+        ),
+        (json!(["left", "right", "outer"]), true, json!(["x", "x@2"])),
+        (json!(["right", "left", "RIGHT"]), true, json!(["x", "x@2"])),
+        (
+            json!(["right", "left", "right", "left"]),
+            true,
+            json!(["x@2", "x"]),
+        ),
+    ] {
+        content["canvas"]["components"][0]["submitCondition"] = json!(!blocked);
+        content["canvas"]["components"][2]["actions"][0]["submitComponent"] = roots.clone();
+        project.write(PAGE, &content);
+        project.scan();
+        let rows = project.rows(&format!(
+            "MATCH (a:Node)-[r]->(b:Node) WHERE a.id = '{}' RETURN r.meta, b.id",
+            action("save")
+        ));
+        let mut counts = (0, 0);
+        for row in rows {
+            let target = row[1].as_str().unwrap();
+            if !target.starts_with("model:") && !target.starts_with("field:") {
+                continue;
+            }
+            let m: Value = serde_json::from_str(row[0].as_str().unwrap()).unwrap();
+            assert_eq!(m["input_ids"], json!(["x", "x@2"]));
+            if m["operation"] == "ActionWrites" {
+                counts.0 += 1;
+                assert_eq!(m["draft_input_order"], wanted, "{roots} {blocked} {target}");
+            } else {
+                counts.1 += 1;
+                assert_eq!(m["operation"], "ActionValidates");
+                assert!(m.get("draft_input_order").is_none());
+            }
+        }
+        assert_eq!(counts, (4, 4));
+    }
+}

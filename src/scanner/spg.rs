@@ -575,6 +575,39 @@ impl<'a> SubmitFields<'a> {
         groups
     }
 
+    /// collectDraft 依次处理点名的根，子组件先于自身。多个输入写同一行的同一列时，
+    /// 后值覆盖前值。只记各输入的最后一次访问，避免重叠根把事实数放大。
+    fn draft_input_order(
+        &self,
+        inputs: &[&'a str],
+        last_root: &HashMap<&str, usize>,
+    ) -> Option<Vec<&'a str>> {
+        let spans = self.subtrees.as_ref()?;
+        let mut ordered = inputs.to_vec();
+        ordered.sort_by_cached_key(|id| {
+            let mut last = 0;
+            if !last_root.is_empty() {
+                for ancestor in self.with_ancestors(id) {
+                    let name = ancestor.id.as_str();
+                    if self.blocked.contains(name) {
+                        break;
+                    }
+                    if let Some(&index) = last_root.get(name) {
+                        last = last.max(index);
+                    }
+                    // 点名部件本身有效，向上穿过被跳过的部件无效。
+                    if self.skipped_parts.contains(name) {
+                        break;
+                    }
+                }
+            }
+            // 子树结束位置就是后序。若父子同处末尾，较晚开始的子树先写。
+            let span = &spans[id];
+            (last, span.end, std::cmp::Reverse(span.start))
+        });
+        Some(ordered)
+    }
+
     /// 组件自己和它外面的各层。旧库里重复的 id 没有编号，父子可能互指，所以限定层数。
     fn with_ancestors(&self, id: &str) -> impl Iterator<Item = &'a SpgComponent> {
         let parent_of = |component: &&'a SpgComponent| {
@@ -2253,6 +2286,18 @@ pub(super) fn process_parsed_page(
                         }
                         let groups =
                             submit_fields.contributors(comp, action, operation, |field| field);
+                        let draft = scope.enabled && operation == FormOperation::Submit;
+                        let mut last_root = HashMap::new();
+                        if draft
+                            && action.submit_range.as_deref() == Some("component")
+                            && groups.values().any(|inputs| inputs.len() > 1)
+                        {
+                            for (index, root) in action.submit_component.iter().enumerate() {
+                                if let Some(id) = submit_fields.names.component(root) {
+                                    last_root.insert(id, index);
+                                }
+                            }
+                        }
                         for ((model, field), inputs) in groups {
                             if field.is_empty() {
                                 continue;
@@ -2267,6 +2312,13 @@ pub(super) fn process_parsed_page(
                                 "target_field": field,
                                 "source_expr": format!("{model}.{field}"),
                             });
+                            if draft
+                                && inputs.len() > 1
+                                && let Some(order) =
+                                    submit_fields.draft_input_order(&inputs, &last_root)
+                            {
+                                action_meta["draft_input_order"] = serde_json::json!(order);
+                            }
                             if scope.enabled {
                                 action_meta["input_ids"] = serde_json::json!(inputs);
                             }

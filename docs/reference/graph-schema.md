@@ -328,6 +328,7 @@ Field-level edge written next to a model-level one by the same actor: a componen
 - endpoints: Action -> Field; Component -> Field
 - field_path: always set (<model>.<field> that is written, validated or loaded; <model>.* for ActionLoadsData.)
 - meta keys:
+  - `draft_input_order` (array): On a submitData field with multiple contributors, instance ids in order of last possible draft assignment. Selected roots run in selector order, children before parents. For ordinary inputs assigning one row and column, the last active value wins. Actual rows and dynamic conditions depend on runtime state.
   - `input_ids` (array): For project form operations, page-local component instance ids that contribute this field or model, in page order. Resolve each as comp:<page>|<id> to inspect its json_path. Overlapping selections include each instance once.
   - `actor_kind` (string): component | action.
   - `actor_id` (string): Id of the actor.
@@ -350,6 +351,7 @@ An action writes to a model (submitData, insertData, updateData, deleteData, ...
 - endpoints: Action -> Model
 - field_path: always set (<model>.<field> that is written.)
 - meta keys:
+  - `draft_input_order` (array): On a submitData field with multiple contributors, instance ids in order of last possible draft assignment. Selected roots run in selector order, children before parents. For ordinary inputs assigning one row and column, the last active value wins. Actual rows and dynamic conditions depend on runtime state.
   - `input_ids` (array): For project form operations, page-local component instance ids that contribute this field or model, in page order. Resolve each as comp:<page>|<id> to inspect its json_path. Overlapping selections include each instance once.
   - `actor_kind` (string): action.
   - `actor_id` (string): Action id.

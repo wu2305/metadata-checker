@@ -985,6 +985,11 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         field_path_meaning: "<model>.<field> that is written, validated or loaded; <model>.* for ActionLoadsData.",
         meta_keys: &[
             opt(
+                "draft_input_order",
+                Array,
+                "On a submitData field with multiple contributors, instance ids in order of last possible draft assignment. Selected roots run in selector order, children before parents. For ordinary inputs assigning one row and column, the last active value wins. Actual rows and dynamic conditions depend on runtime state.",
+            ),
+            opt(
                 "input_ids",
                 Array,
                 "For project form operations, page-local component instance ids that contribute this field or model, in page order. Resolve each as comp:<page>|<id> to inspect its json_path. Overlapping selections include each instance once.",
@@ -1026,6 +1031,11 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         field_path: FieldPathUse::Always,
         field_path_meaning: "<model>.<field> that is written.",
         meta_keys: &[
+            opt(
+                "draft_input_order",
+                Array,
+                "On a submitData field with multiple contributors, instance ids in order of last possible draft assignment. Selected roots run in selector order, children before parents. For ordinary inputs assigning one row and column, the last active value wins. Actual rows and dynamic conditions depend on runtime state.",
+            ),
             opt(
                 "input_ids",
                 Array,
