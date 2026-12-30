@@ -806,11 +806,12 @@ fn extend_dirty_with_referrers(
     //
     // 表文件例外：引用者要重新对照它的列，但引用者的节点不变，不必再往外传。只有绑定项目
     // 的图会记下查过的表，它由账本重建，不批删节点。
+    let scheduled: HashSet<&str> = plan.dirty.iter().map(|(rel, _, _)| rel.as_str()).collect();
     let mut referrers: HashSet<String> = candidates
         .iter()
         .filter(|(path, referenced)| {
-            let is_dirty = plan.dirty.iter().any(|(rel, _, _)| rel == *path);
-            !is_dirty && referenced.iter().any(|rel| changed_tables.contains(rel))
+            !scheduled.contains(path.as_str())
+                && referenced.iter().any(|rel| changed_tables.contains(rel))
         })
         .map(|(path, _)| (*path).clone())
         .collect();
@@ -826,7 +827,10 @@ fn extend_dirty_with_referrers(
                 .any(|target| changed_targets.contains(target))
             {
                 changed_targets.insert(normalized);
-                referrers.insert((*path).clone());
+                // 看板等文档已经整批排入，继续传播引用变化，但不得重复解析和计数。
+                if !scheduled.contains(path.as_str()) {
+                    referrers.insert((*path).clone());
+                }
                 grew = true;
             }
         }
@@ -3123,6 +3127,34 @@ impl PreparedIndexUpdate {
 mod tests {
     use super::*;
     use crate::graph::EdgeType;
+
+    #[test]
+    fn a_dashboard_already_scheduled_is_not_added_again_as_a_page_referrer() {
+        let root = Path::new("project");
+        let files = ["page.spg", "app.dash"].map(|file| root.join(file));
+        let entry = FileScanDiagnostics {
+            referenced_files: vec!["page.spg".into()],
+            ..Default::default()
+        };
+        let records = [("app.dash".into(), serde_json::to_vec(&entry).unwrap())];
+        let mut plan = IndexPlan {
+            discovered_count: files.len(),
+            dirty: vec![("page.spg".into(), files[0].clone(), None)],
+            deleted: vec![],
+        };
+        let discovered = files
+            .iter()
+            .map(|path| logical_path_of(path, root))
+            .collect();
+        extend_dirty_with_referrers(&mut plan, &records, &files, root, &discovered, true);
+        assert_eq!(
+            plan.dirty
+                .iter()
+                .map(|(id, _, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["page.spg", "app.dash"]
+        );
+    }
 
     fn temp_db(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
