@@ -693,3 +693,205 @@ fn deferred_bootstrap_bad_tbl_rebootstraps_until_fixed() {
         "修复后新字段必须入图"
     );
 }
+
+/// 轮 1 在内存里成功更新，轮 2 又把同一文件写坏。持久化到轮 1 的水位时，
+/// 图也必须保留轮 1 的内容，即使两次编辑之间没有落盘。
+#[test]
+fn deferred_failure_keeps_the_last_live_success_at_the_reported_cursor() {
+    let (manager, dir, manifest, db, binding) =
+        setup_bound_session("deferred-good-then-bad", &good_table(&["initial"]));
+    let table = "data/tables/orders.tbl";
+    let provider = QueuedProvider::new();
+    provider.push(table, "file-t", "2", &good_table(&["new_field"]));
+    provider.push(table, "file-t", "3", BAD_TABLE);
+    let mut app = build_orchestrator(
+        manager,
+        &dir,
+        manifest,
+        two_edits("file-t", table),
+        provider,
+        &binding,
+    );
+    app.set_persist_policy(LongLivedPersistPolicy {
+        dirty_node_threshold: usize::MAX,
+        max_pending_rounds: 2,
+    });
+    let first = app.refresh_once().unwrap();
+    assert!(!first.persisted);
+    let new_field = "field:data/tables/orders.tbl|new_field";
+    assert!(app.runtime().graph.get_node(new_field).unwrap().is_some());
+    assert!(!field_present(&db, &binding, new_field));
+    let second = app.refresh_once().unwrap();
+    assert!(second.persisted);
+    assert_eq!(second.parse_failures, [table]);
+    assert_eq!(second.checkpoint, first.checkpoint);
+    assert_eq!(durable_checkpoint(&db, &binding), first.checkpoint);
+    assert!(
+        field_present(&db, &binding, new_field),
+        "已经确认了版本 2 的水位，却把图回滚到了版本 1"
+    );
+    assert!(!field_present(
+        &db,
+        &binding,
+        "field:data/tables/orders.tbl|initial"
+    ));
+    assert!(
+        app.manifest()
+            .files
+            .iter()
+            .find(|f| f.source_path == table)
+            .unwrap()
+            .needs_index_retry()
+    );
+}
+
+fn two_edits(file_id: &str, path: &str) -> ReplayChangeSource {
+    ReplayChangeSource::new(
+        ["2", "3"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, version)| {
+                let time = 1000 + i as u64;
+                let event = active_event(file_id, path, version, time);
+                let mark = watermark(time, vec![event.event_id.clone()]);
+                (vec![event], mark)
+            })
+            .collect(),
+    )
+}
+
+/// 同一文件编辑再撤销，最终文件与持久层相同。图、缓存和诊断都应撤销。
+#[test]
+fn deferred_undo_with_identical_disk_bytes_retracts_duplicate_diagnostic_and_page_cache() {
+    let (manager, dir, manifest, db, binding) =
+        setup_bound_session("deferred-undo", &good_table(&["initial"]));
+    let page = "app/page_a.spg";
+    let original = page_with_dwtable("Page A", "src_a", "$DATA:/orders.tbl");
+    let mut duplicate: serde_json::Value = serde_json::from_str(&original).unwrap();
+    duplicate["canvas"]["components"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"id":"label","type":"input"}));
+    let provider = QueuedProvider::new();
+    provider.push(page, "file-a", "2", &duplicate.to_string());
+    provider.push(page, "file-a", "3", &original);
+    let mut app = build_orchestrator(
+        manager,
+        &dir,
+        manifest,
+        two_edits("file-a", page),
+        provider,
+        &binding,
+    );
+    app.set_persist_policy(LongLivedPersistPolicy {
+        dirty_node_threshold: usize::MAX,
+        max_pending_rounds: 2,
+    });
+    let has_duplicate = |app: &DiffRefreshOrchestrator| {
+        app.runtime()
+            .status()
+            .load_diagnostics
+            .iter()
+            .any(|d| d.code == "SCANNER_DUPLICATE_COMPONENT_ID")
+    };
+    let first = app.refresh_once().unwrap();
+    assert!(!first.persisted);
+    assert!(has_duplicate(&app));
+    let second = app.refresh_once().unwrap();
+    assert!(second.persisted);
+    assert!(!has_duplicate(&app), "撤销后仍然报告中间版本的重复组件");
+    assert!(
+        second
+            .invalidated_pages
+            .iter()
+            .any(|id| id == "page:app/page_a.spg"),
+        "撤销没有使中间版本失效 {:?}",
+        second.invalidated_pages
+    );
+    let graph = GraphDB::open_readonly_with_ownership(&db, &binding).unwrap();
+    let entries = graph.load_scanner_diagnostic_entries().unwrap();
+    assert!(
+        !ProjectIndexer::merge_scanner_diagnostic_entries(&entries)
+            .unwrap()
+            .iter()
+            .any(|d| d.code == "SCANNER_DUPLICATE_COMPONENT_ID")
+    );
+}
+
+/// 切到同步模式的提交失败，随后遇到一次空轮，触发之前那次成功候选的持久化。
+/// 失败候选的 hash 和诊断都不得被计入上一次候选。
+#[test]
+fn deferred_flush_after_failed_mode_switch_keeps_hashes_and_diagnostics_with_its_graph() {
+    struct TwoPolls(ReplayChangeSource);
+    impl MetaFilesChangeSource for TwoPolls {
+        fn poll(&self, since: &MetaFilesWatermark) -> Result<ChangeSet> {
+            let mut rounds = self.0.rounds.borrow_mut();
+            if rounds.is_empty() {
+                return Ok(ChangeSet::new(vec![], since.clone()));
+            }
+            let (events, mark) = rounds.remove(0);
+            Ok(ChangeSet::new(events, mark))
+        }
+        fn bootstrap(&self, _: &SessionManifest) -> Result<ChangeSet> {
+            Err(anyhow!("unexpected bootstrap"))
+        }
+    }
+    let (manager, dir, manifest, db, binding) =
+        setup_bound_session("deferred-mixed", &good_table(&["initial"]));
+    let page = "app/page_a.spg";
+    let provider = QueuedProvider::new();
+    provider.push(
+        page,
+        "file-a",
+        "2",
+        &page_with_dwtable("B", "src_b", "$DATA:/orders.tbl"),
+    );
+    provider.push(
+        page,
+        "file-a",
+        "3",
+        r#"{"canvas":{"components":[{"type":"input","id":"x"},{"type":"input","id":"x"}]}}"#,
+    );
+    let mut app = build_orchestrator(
+        manager,
+        &dir,
+        manifest,
+        TwoPolls(two_edits("file-a", page)),
+        provider,
+        &binding,
+    );
+    app.set_persist_policy(LongLivedPersistPolicy {
+        dirty_node_threshold: usize::MAX,
+        max_pending_rounds: 2,
+    });
+    let first = app.refresh_once().unwrap();
+    assert!(!first.persisted);
+    let page_record = |app: &DiffRefreshOrchestrator| {
+        app.manifest()
+            .files
+            .iter()
+            .find(|file| file.source_path == page)
+            .unwrap()
+            .clone()
+    };
+    let first_hash = page_record(&app).hash;
+    app.set_one_shot_mode(true);
+    app.set_persist_fn(Box::new(|_, _| Err(anyhow!("simulated failure"))));
+    assert!(app.refresh_once().is_err());
+    assert_ne!(page_record(&app).hash, first_hash);
+    app.set_persist_fn(Box::new(|graph, commit| graph.persist_commit(commit)));
+    app.set_one_shot_mode(false);
+    let flush = app.refresh_once().unwrap();
+    assert!(flush.persisted);
+    assert_eq!(durable_checkpoint(&db, &binding), first.checkpoint);
+    let file = page_record(&app);
+    assert!(file.needs_index_retry(), "版本 3 未进入图却被记作已索引");
+    assert_eq!(file.indexed_hash, first_hash);
+    assert!(
+        !app.runtime()
+            .status()
+            .load_diagnostics
+            .iter()
+            .any(|d| d.code == "SCANNER_DUPLICATE_COMPONENT_ID")
+    );
+}

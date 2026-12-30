@@ -13,7 +13,7 @@
 //! - 失败语义：mirror/prepare/commit 任一失败直接返回 Err，checkpoint 不推进、
 //!   旧 runtime 保持可用；re-warm 是 best-effort，失败只记入 `warm_failures`。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -27,7 +27,7 @@ use crate::diff_refresh::DiffRefreshTickReport;
 use crate::graph::GraphDB;
 use crate::graph_store::{IndexCommit, PersistReport};
 use crate::runtime::{BatchWarmReport, GraphRuntime, RuntimeMode};
-use crate::scanner::indexer::ProjectIndexer;
+use crate::scanner::indexer::{PendingScan, ProjectIndexer};
 use crate::session::RefreshScope;
 use crate::session::SessionManager;
 use crate::session::manifest::SessionManifest;
@@ -135,14 +135,8 @@ pub struct DiffRefreshOrchestrator {
     pending_scanner_entries: Vec<(String, Vec<u8>)>,
     /// M58.3 PR2：deferred 模式跨轮累积的删除文件路径（落库时移除其诊断 entry）
     pending_scanner_deleted_paths: Vec<String>,
-    /// M59-2 B：本轮（及 deferred 跨轮累积）已成功 prepare、但尚未 durable
-    /// 落库的源文件逻辑路径。
-    ///
-    /// 只有 durable 落库成功后才由 [`Self::commit_indexed_hashes`] 转写成
-    /// manifest 的 `indexed_hash`。放在这里而不是立刻写 manifest，是因为
-    /// 「prepare 成功」与「图已落库」之间还有 persist 这一步：提前写会让
-    /// 失败/重启后的文件被真实 bootstrap 判 unchanged 而永久跳过。
-    pending_indexed_paths: HashSet<String>,
+    /// 已装入内存图、等待落库的路径和实际内容摘要。下一轮镜像可能已经换版。
+    pending_indexed_hashes: HashMap<String, String>,
     pending_rounds: usize,
     warm_fn: WarmFn,
     persist_fn: PersistFn,
@@ -213,7 +207,7 @@ impl DiffRefreshOrchestrator {
             pending_commit: None,
             pending_scanner_entries: Vec::new(),
             pending_scanner_deleted_paths: Vec::new(),
-            pending_indexed_paths: HashSet::new(),
+            pending_indexed_hashes: HashMap::new(),
             pending_rounds: 0,
             warm_fn: Box::new(|runtime, targets| runtime.warm_page_logic_batch(targets)),
             persist_fn: Box::new(|graph, commit| graph.persist_commit(commit)),
@@ -416,12 +410,24 @@ impl DiffRefreshOrchestrator {
         let stage = Instant::now();
         let prepared = if let Some(project_binding) = self.runtime.project_binding.as_ref() {
             let root = project_mirror_root(&self.session_dir);
+            let pending = if let Some(commit) = &self.pending_commit {
+                Some(PendingScan {
+                    file_states: &commit.file_states,
+                    ledgers: self.runtime.graph.ownership_ledgers().context(
+                        "GRAPH_OWNERSHIP_SCHEMA_STALE: pending ownership graph has no ledger",
+                    )?,
+                    scanner_entries: self.live_scanner_entries()?,
+                })
+            } else {
+                None
+            };
             let prepare = |reader: &MirrorReader<'_>| {
                 ProjectIndexer::prepare_internal(
                     &root,
                     &self.graph_db_path,
                     Some(project_binding),
                     reader,
+                    pending.as_ref(),
                     |previous| {
                         // 若活动文件仍待核验，下面必须丢弃候选并重取。真正的空图
                         // 只有每个旧文件都收到删除记录时才允许提交。
@@ -530,7 +536,7 @@ impl DiffRefreshOrchestrator {
         // 下一轮真实 bootstrap 就判 unchanged ⇒ 空 ChangeSet 分支推水位 ⇒
         // 文件永久不再重试。写入推迟到 durable 落库成功之后（见
         // `commit_indexed_hashes`）。
-        self.stage_indexed_paths(&prepared.parse_failures);
+        let indexed_hashes = self.prepared_hashes(&prepared.parse_failures);
 
         let mut persisted = false;
         let mut persist_report = None;
@@ -541,16 +547,16 @@ impl DiffRefreshOrchestrator {
 
         if self.persist_mode == DiffRefreshPersistMode::Synchronous {
             let mut stage = Instant::now();
-            // M58.3 复核返修：先合并 pending overlay 再挂到 commit 的 scanner
-            // 载荷，与图/checkpoint 一次原子写（模式中途切换时此前 deferred
-            // 轮次累积的诊断不丢失；正常同步模式下 pending 为空，等价于只写
-            // 本轮）。不再在 persist 成功后另开事务写 SCANNER_* 表。
-            self.merge_pending_scanner_diagnostics(
+            // 同步候选尚未安装。若持久化失败，原有的延迟候选仍能独立提交，
+            // 不能带上这份失败候选的诊断或摘要。
+            commit.scanner_entries = self.pending_scanner_entries.clone();
+            commit.scanner_deleted_paths = self.pending_scanner_deleted_paths.clone();
+            Self::merge_scanner_diagnostics(
+                &mut commit.scanner_entries,
+                &mut commit.scanner_deleted_paths,
                 prepared.scanner_entries,
                 prepared.scanner_deleted_paths,
             );
-            commit.scanner_entries = self.pending_scanner_entries.clone();
-            commit.scanner_deleted_paths = self.pending_scanner_deleted_paths.clone();
             // 与 deferred 路径一样经 persist_fn 落库（缺省即 GraphDB::persist_commit），
             // 保证注入点（测试/包装）对两种模式都生效，不再绕过
             let report = (self.persist_fn)(&mut candidate, &commit)
@@ -560,6 +566,7 @@ impl DiffRefreshOrchestrator {
             persist_report = Some(report);
             stage = Instant::now();
             self.runtime.install_replacement(candidate, replacement);
+            self.pending_indexed_hashes = indexed_hashes;
             timing.swap_ms = stage.elapsed().as_millis();
             self.clear_pending_state();
             // M59-2 B：durable 已落库，此刻才把本轮成功解析的文件记为「已索引」。
@@ -575,6 +582,7 @@ impl DiffRefreshOrchestrator {
         } else {
             let mut stage = Instant::now();
             self.runtime.install_replacement(candidate, replacement);
+            self.pending_indexed_hashes = indexed_hashes;
             timing.swap_ms = stage.elapsed().as_millis();
             // M59-2 B：deferred 失败轮的 pending 水位必须与 commit.checkpoint
             // 停在同一提交边界上——bootstrap 轮失败 ⇒ None（下一轮重新
@@ -703,7 +711,12 @@ impl DiffRefreshOrchestrator {
         self.pending_rounds = self.pending_rounds.saturating_add(1);
         self.pending_checkpoint = checkpoint;
         self.pending_commit = Some(commit);
-        self.merge_pending_scanner_diagnostics(scanner_entries, scanner_deleted_paths);
+        Self::merge_scanner_diagnostics(
+            &mut self.pending_scanner_entries,
+            &mut self.pending_scanner_deleted_paths,
+            scanner_entries,
+            scanner_deleted_paths,
+        );
     }
 
     /// M58.3 PR2：跨轮合并 pending scanner 诊断 entries。
@@ -711,23 +724,25 @@ impl DiffRefreshOrchestrator {
     /// 与 scan 落库语义一致：本轮删除的文件丢弃其 pending entry 并登记删除路径；
     /// 本轮脏文件的 entry 覆盖同名旧 entry（后者覆盖前者），并清除其陈旧
     /// 删除记录（文件被重新创建）。不变式：pending entries 与 deleted paths 不交。
-    fn merge_pending_scanner_diagnostics(
-        &mut self,
+    fn merge_scanner_diagnostics(
+        pending_entries: &mut Vec<(String, Vec<u8>)>,
+        pending_deleted: &mut Vec<String>,
         entries: Vec<(String, Vec<u8>)>,
         deleted_paths: Vec<String>,
     ) {
-        self.pending_scanner_entries
-            .retain(|(path, _)| !deleted_paths.contains(path));
-        for path in deleted_paths {
-            if !self.pending_scanner_deleted_paths.contains(&path) {
-                self.pending_scanner_deleted_paths.push(path);
-            }
-        }
-        for (path, bytes) in entries {
-            self.pending_scanner_entries.retain(|(p, _)| p != &path);
-            self.pending_scanner_deleted_paths.retain(|p| p != &path);
-            self.pending_scanner_entries.push((path, bytes));
-        }
+        let updated: HashSet<&str> = entries.iter().map(|(path, _)| path.as_str()).collect();
+        let deleted: HashSet<&str> = deleted_paths.iter().map(String::as_str).collect();
+        pending_entries.retain(|(path, _)| {
+            !deleted.contains(path.as_str()) && !updated.contains(path.as_str())
+        });
+        pending_deleted
+            .retain(|path| !updated.contains(path.as_str()) && !deleted.contains(path.as_str()));
+        pending_deleted.extend(
+            deleted_paths
+                .into_iter()
+                .filter(|path| !updated.contains(path.as_str())),
+        );
+        pending_entries.extend(entries);
     }
 
     /// 当前 pending 状态是否达到持久化阈值或轮次回退条件。
@@ -755,60 +770,72 @@ impl DiffRefreshOrchestrator {
         Ok(report)
     }
 
-    /// 登记本轮成功解析的源文件为「待确认已索引」。
-    ///
-    /// `parse_failures` 里的逻辑路径跳过——它们内容已进镜像但未进图，必须保持
-    /// 失配以便下一轮重投。路径未在 manifest 中登记时不处理（非本 session
-    /// 管理的文件）。
-    ///
-    /// 只登记**逻辑路径**，不在这里写 manifest：此刻内容仅在内存候选图里，
-    /// 落库结果未知。真正写 `indexed_hash` 的是 [`Self::commit_indexed_hashes`]。
-    fn stage_indexed_paths(&mut self, parse_failures: &[crate::scanner::indexer::ParseFailure]) {
-        let failed_paths: HashSet<&str> = parse_failures
+    /// 固定候选图真正读到的版本。坏文件可能仍保留上轮成功的内存贡献。
+    fn prepared_hashes(
+        &self,
+        parse_failures: &[crate::scanner::indexer::ParseFailure],
+    ) -> HashMap<String, String> {
+        let failed: HashSet<&str> = parse_failures
             .iter()
             .map(|failure| failure.logical_path.as_str())
             .collect();
-        // 本轮解析失败的路径必须**撤下**登记：deferred 模式下它们可能是上一轮
-        // 成功登记过的，而 manifest 里的 `hash` 已经指向本轮这份解析不出来的
-        // 新内容。留着会让 `commit_indexed_hashes` 把未入图的内容标成已索引。
-        self.pending_indexed_paths
-            .retain(|path| !failed_paths.contains(path.as_str()));
-
-        let mut staged: HashSet<String> = self.pending_indexed_paths.iter().cloned().collect();
-        for file in &self.manifest.files {
-            if file.deleted || file.hash.is_none() {
-                continue;
-            }
-            if failed_paths.contains(file.source_path.as_str()) {
-                continue;
-            }
-            staged.insert(file.source_path.clone());
-        }
-        self.pending_indexed_paths = staged;
+        self.manifest
+            .files
+            .iter()
+            .filter(|file| !file.deleted)
+            .filter_map(|file| {
+                let hash = if failed.contains(file.source_path.as_str()) {
+                    self.pending_indexed_hashes.get(&file.source_path)
+                } else {
+                    file.hash.as_ref()
+                }?;
+                Some((file.source_path.clone(), hash.clone()))
+            })
+            .collect()
     }
 
-    /// 把已登记文件的镜像 hash 记为「已索引」并落盘。
-    ///
-    /// **只在 durable 落库成功后调用**：`indexed_hash` 的语义是「图已成功索引
-    /// 到这个内容」，而 prepare 只把内容放进内存候选图。提前写会让失败/重启
-    /// 后的文件被真实 bootstrap 判 unchanged，进而被空 ChangeSet 分支永久跳过。
-    ///
-    /// 只对本轮登记过的路径求值，因此 deferred 模式下跨轮累积的 pending 也能
-    /// 在真正落库的那一轮一次性收敛。
+    /// 图已成功落库。只登记这次提交对应的摘要，镜像中的更新版本仍然需要重试。
     fn commit_indexed_hashes(&mut self) -> Result<()> {
-        if self.pending_indexed_paths.is_empty() {
+        let mut indexed = std::mem::take(&mut self.pending_indexed_hashes);
+        if indexed.is_empty() {
             return Ok(());
         }
-        let staged = std::mem::take(&mut self.pending_indexed_paths);
-        for file in self.manifest.files.iter_mut() {
-            if file.deleted || file.hash.is_none() || !staged.contains(&file.source_path) {
-                continue;
+        for file in &mut self.manifest.files {
+            if !file.deleted
+                && let Some(hash) = indexed.remove(&file.source_path)
+            {
+                file.indexed_hash = Some(hash);
             }
-            file.indexed_hash = file.hash.clone();
         }
         self.session_manager
             .write_manifest(&self.manifest)
             .context("persist session manifest after durable commit")
+    }
+
+    /// 查询诊断和下一轮判脏共用同一份已安装状态，包括尚未持久化的引用依赖。
+    fn live_scanner_entries(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        let mut entries = self
+            .runtime
+            .graph
+            .load_scanner_diagnostic_entries()
+            .context("load durable scanner diagnostic entries")?;
+        if !self.pending_scanner_entries.is_empty()
+            || !self.pending_scanner_deleted_paths.is_empty()
+        {
+            let overlay_paths: HashSet<&str> = self
+                .pending_scanner_entries
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .chain(
+                    self.pending_scanner_deleted_paths
+                        .iter()
+                        .map(String::as_str),
+                )
+                .collect();
+            entries.retain(|(path, _)| !overlay_paths.contains(path.as_str()));
+            entries.extend(self.pending_scanner_entries.iter().cloned());
+        }
+        Ok(entries)
     }
 
     /// M58.3 PR2：以「durable entries 应用 pending overlay」口径计算并刷新
@@ -822,27 +849,7 @@ impl DiffRefreshOrchestrator {
     /// 成功刷新时由 `replace_scanner_diagnostics` 一并清除该 warning。
     fn refresh_live_scanner_diagnostics(&mut self) {
         let result = (|| -> Result<Vec<crate::output::Diagnostic>> {
-            let mut entries = self
-                .runtime
-                .graph
-                .load_scanner_diagnostic_entries()
-                .context("load durable scanner diagnostic entries")?;
-            if !self.pending_scanner_entries.is_empty()
-                || !self.pending_scanner_deleted_paths.is_empty()
-            {
-                let overlay_paths: HashSet<&str> = self
-                    .pending_scanner_entries
-                    .iter()
-                    .map(|(path, _)| path.as_str())
-                    .chain(
-                        self.pending_scanner_deleted_paths
-                            .iter()
-                            .map(|path| path.as_str()),
-                    )
-                    .collect();
-                entries.retain(|(path, _)| !overlay_paths.contains(path.as_str()));
-                entries.extend(self.pending_scanner_entries.iter().cloned());
-            }
+            let entries = self.live_scanner_entries()?;
             ProjectIndexer::merge_scanner_diagnostic_entries(&entries)
                 .context("merge live scanner diagnostic entries")
         })();
