@@ -164,7 +164,13 @@ fn visit(value: &mut Value, key: &str) {
             {
                 retain_switched_on(object, &COMPONENT_SWITCHES);
                 let kind = object.get("type").and_then(Value::as_str);
-                if kind.is_some_and(|kind| WITHOUT_VALUE.contains(&kind)) {
+                let without_value = kind.is_some_and(|kind| WITHOUT_VALUE.contains(&kind));
+                // BI 只给输入组件编译通用提交列。按钮与文本仍能有值，改型后遗留的
+                // submitField 却不能让它们参加写入、校验或重算。保留未知扩展的绑定。
+                if without_value || matches!(kind, Some("button" | "text")) {
+                    object.remove("submitField");
+                }
+                if without_value {
                     object.remove("exp");
                     object.remove("value");
                 }
@@ -248,6 +254,25 @@ mod tests {
             json!({"id":"a","actionType":"submitData","submitRange":"primaryKey"})
         );
         assert_eq!(component["actions"][1], reset);
+    }
+
+    /// 容器自己的旧设置不影响子输入，文本和按钮仍然可以使用值表达式。
+    #[test]
+    fn stale_submit_fields_do_not_turn_display_widgets_into_inputs() {
+        let child = json!({"id":"x","type":"input","submitField":"s.id"});
+        for kind in [
+            "panel", "canvas", "dialog", "list", "button", "text", "custom",
+        ] {
+            let widget = kept(json!({
+                "id":"p","type":kind,"submitField":"s.id","exp":"a","components":[child]
+            }));
+            assert_eq!(widget.get("submitField").is_some(), kind == "custom");
+            assert_eq!(
+                widget.get("exp").is_some(),
+                matches!(kind, "button" | "text" | "custom")
+            );
+            assert_eq!(widget["components"][0], child);
+        }
     }
 
     /// 目的：只有组件和动作按这张表处理，同名的其他内容不动。

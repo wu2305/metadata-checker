@@ -2619,3 +2619,61 @@ fn specialized_inputs_compile_their_columns_in_the_right_model() {
         "{issues:?}"
     );
 }
+
+/// BI 只给输入组件编译通用提交字段。改成按钮、文本或容器后，旧设置仍可能留在文件里。
+/// 两个输入曾经指向同一列，改型后只看最终字段集合无法发现多算的来源。
+#[test]
+fn changing_an_input_to_a_container_retracts_only_its_own_binding() {
+    let project = Project::new("input-type-change");
+    let mut content = page(json!([
+        {"id":"wrapper","type":"panel","dataSet":"model1","components":[
+            {"id":"x","type":"input","submitField":"id"},
+            {"id":"x","type":"input","submitField":"model1.id"}
+        ]},
+        button(json!([
+            {"id":"save","actionType":"submitData","submitRange":"component","submitComponent":["wrapper"]},
+            {"id":"reset","actionType":"resetData","submitRange":"component","submitComponent":["wrapper"]}
+        ]))
+    ]));
+    for (kind, ids) in [
+        ("input", json!(["x", "x@2"])),
+        ("button", json!(["x@2"])),
+        ("text", json!(["x@2"])),
+        ("panel", json!(["x@2"])),
+        ("input", json!(["x", "x@2"])),
+    ] {
+        content["canvas"]["components"][0]["components"][0]["type"] = json!(kind);
+        project.write(PAGE, &content);
+        project.scan();
+        for (name, op, field) in [
+            ("save", "ActionWrites", "id"),
+            ("save", "ActionValidates", "id"),
+            ("reset", "ActionLoadsData", "*"),
+        ] {
+            let rows = project.rows(&format!(
+                "MATCH (a:Node)-[r:FieldWrite]->(b:Node) WHERE a.id = '{}' AND b.id = 'field:{PAGE}|model1.{field}' RETURN r.meta",
+                action(name)
+            ));
+            let sources: Vec<_> = rows
+                .iter()
+                .map(|row| serde_json::from_str::<Value>(row[0].as_str().unwrap()).unwrap())
+                .filter(|m| m["operation"] == op)
+                .map(|m| m["input_ids"].clone())
+                .collect();
+            assert_eq!(sources, [ids.clone()], "{kind} {op}");
+        }
+        for (id, active) in [("x", kind == "input"), ("x@2", true)] {
+            let links = project.links(&component(id));
+            assert_eq!(
+                links.contains("FieldWrite field:model1.id"),
+                active,
+                "{kind} {id}"
+            );
+            assert_eq!(
+                links.contains("Writes model:data/tables/orders.tbl"),
+                active,
+                "{kind} {id}"
+            );
+        }
+    }
+}
