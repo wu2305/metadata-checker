@@ -1069,12 +1069,7 @@ impl<'v> Collector<'v> {
             };
             return self.push(target, usage, place, scope);
         }
-        if let Some((source, field)) = text.trim().split_once('.')
-            && let Some(source) = self.names.source(source)
-            && is_plain_field(field)
-        {
-            return self.push(model_field(source, field), ReferenceUse::Read, place, scope);
-        }
+        // dataSet 等属性按完整模型名查找。先拆分会把模型 m.a 错连成 m 的 a 列。
         if SOURCE_KEYS.contains(&key)
             && let Some(source) = self.names.source(text)
         {
@@ -1083,6 +1078,12 @@ impl<'v> Collector<'v> {
                 field: None,
             };
             return self.push(target, source_use(key, scope.action_type()), place, scope);
+        }
+        if let Some((source, field)) = text.trim().split_once('.')
+            && let Some(source) = self.names.source(source)
+            && is_plain_field(field)
+        {
+            return self.push(model_field(source, field), ReferenceUse::Read, place, scope);
         }
         if LOOSE_KEYS.contains(&key) {
             self.expression(text, Reading::Loose, place, scope);

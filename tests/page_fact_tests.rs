@@ -2326,6 +2326,15 @@ fn dotted_source_and_dotted_column_remain_distinct_through_form_operations() {
     );
     project.write(PAGE, &content);
     project.scan();
+    let box_reads = project
+        .links(&component("box"))
+        .into_iter()
+        .filter(|edge| edge.starts_with("Reads "))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        box_reads,
+        set(&["Reads model:m.a", "Reads model:data/tables/archive.tbl"])
+    );
     let one = set(&["field:m%2Ea.id", "field:data/tables/archive.tbl|id"]);
     let two = set(&["field:m.a.id", "field:data/tables/orders.tbl|a.id"]);
     for op in ["ActionWrites", "ActionValidates"] {
