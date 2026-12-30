@@ -564,39 +564,56 @@ impl Workspace {
             .expect("scan project");
     }
 
-    fn rows(&self, db: &Path, query: &str) -> Vec<Vec<Value>> {
-        let reader = GrafeoQueryReader::open_active(db, Some(&self.binding)).expect("open graph");
+    fn rows(reader: &GrafeoQueryReader, query: &str) -> Vec<Vec<Value>> {
         let table = reader.query_gql_read_only(query, 1_000_000).expect("query");
-        serde_json::from_value(table.to_json()["rows"].clone()).expect("rows")
+        assert!(!table.truncated, "不能只比较被截断的前几行");
+        table.rows
     }
 
     /// 组件连到组件、参数和表的列的边，表的列只看表文件那一份。
     fn links(&self, db: &Path) -> BTreeSet<(String, String)> {
-        let rows = self.rows(
-            db,
+        let reader = GrafeoQueryReader::open_active(db, Some(&self.binding)).expect("open graph");
+        let rows = Self::rows(
+            &reader,
             "MATCH (a:Node)-[r]->(b:Node) WHERE a.id STARTS WITH 'comp:' \
-             AND type(r) IN ['DependsOn', 'Reads'] RETURN a.id, b.id",
+             AND type(r) IN ['DependsOn', 'Reads'] RETURN a.id, b.id, type(r)",
         );
         let text = |value: &Value| value.as_str().expect("text").to_string();
         rows.iter()
-            .map(|row| (text(&row[0]), text(&row[1])))
-            .filter(|(_, target)| {
-                ["comp:", "param:", "field:data/"]
-                    .iter()
-                    .any(|kind| target.starts_with(kind))
+            .filter_map(|row| {
+                let target = text(&row[1]);
+                let relation = if target.starts_with("field:data/") {
+                    "Reads"
+                } else if target.starts_with("comp:") || target.starts_with("param:") {
+                    "DependsOn"
+                } else {
+                    return None;
+                };
+                assert_eq!(row[2], relation, "{row:?}");
+                Some((text(&row[0]), target))
             })
             .collect()
     }
 
-    /// 图的全部内容。
-    fn content(&self, db: &Path) -> BTreeSet<String> {
+    /// 每条记录出现的次数也要相同。用集合会掩盖重复写入，单看端点会漏掉
+    /// 关系种类、来源路径和诊断丢失。三次查询共用同一代的只读句柄。
+    fn content(&self, db: &Path) -> BTreeMap<String, usize> {
+        let reader = GrafeoQueryReader::open_active(db, Some(&self.binding)).expect("open graph");
         let queries = [
             "MATCH (n:Node) RETURN n.id, n.node_type, n.path, n.name, n.meta, n.origin_file",
             "MATCH (a:Node)-[r]->(b:Node) RETURN a.id, type(r), b.id, r.field_path, r.meta, \
              r.origin_file",
+            "MATCH (s:IndexState) WHERE s.key STARTS WITH 'scanner_entry:' RETURN s.key, s.value",
         ];
-        let rows = queries.iter().flat_map(|query| self.rows(db, query));
-        rows.map(|row| json!(row).to_string()).collect()
+        let mut counts = BTreeMap::new();
+        for query in queries {
+            for row in Self::rows(&reader, query) {
+                *counts
+                    .entry(serde_json::to_string(&row).expect("序列化行"))
+                    .or_default() += 1;
+            }
+        }
+        counts
     }
 }
 
@@ -641,8 +658,15 @@ fn simulate(seed: u64, steps: usize) {
                 .join(format!("fresh-{step}.grafeo"));
             workspace.scan(&fresh);
             let (updated, rebuilt) = (workspace.content(&db), workspace.content(&fresh));
-            let extra: Vec<_> = updated.difference(&rebuilt).take(5).collect();
-            let missing: Vec<_> = rebuilt.difference(&updated).take(5).collect();
+            let differences = |left: &BTreeMap<String, usize>, right: &BTreeMap<String, usize>| {
+                left.iter()
+                    .filter(|(row, n)| **n > right.get(*row).copied().unwrap_or_default())
+                    .take(5)
+                    .map(|(row, n)| (row.clone(), *n))
+                    .collect::<Vec<_>>()
+            };
+            let extra = differences(&updated, &rebuilt);
+            let missing = differences(&rebuilt, &updated);
             assert!(
                 missing.is_empty() && extra.is_empty(),
                 "种子 {seed} 第 {step} 步（{last}）更新与重建不同\n更新后缺少：{missing:#?}\n更新后多出：{extra:#?}"
