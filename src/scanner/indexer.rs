@@ -1425,6 +1425,8 @@ struct CandidateFile {
     path: PathBuf,
     name: String,
     keep: bool,
+    /// 只有全新逻辑库会预登记。发生普通错误或空项目不发布时，与候选一起撤销。
+    provisional_owner: Option<PathBuf>,
 }
 
 #[cfg(feature = "grafeo-store")]
@@ -1456,6 +1458,9 @@ impl Drop for CandidateFile {
             let _ = std::fs::remove_file(crate::grafeo_generation::manifest_path(&self.path));
             let _ = std::fs::remove_file(crate::graph_grafeo::pre_upgrade_path(&self.path));
             let _ = remove_if_exists(&crate::graph_grafeo::wal_path(&self.path));
+            if let Some(owner) = &self.provisional_owner {
+                let _ = std::fs::remove_file(owner);
+            }
         }
     }
 }
@@ -1557,7 +1562,16 @@ impl ScanBackend {
                 "GRAPH_COMMIT_UNAVAILABLE: Grafeo candidate path already exists"
             ));
         }
+        // 已检查无旧库、无遗留候选、无既有归属，且外层持有逻辑库锁。
+        // 首次构建被强杀时析构不会执行，保留这个标记才能由同一项目安全重建。
+        let provisional_owner = match (project_binding, ownership_enabled) {
+            (Some(binding), true) if !registered && source.is_none() && damage.is_none() => {
+                pointer.register_owner(binding)?
+            }
+            _ => None,
+        };
         let candidate = CandidateFile {
+            provisional_owner,
             path: candidate_path.clone(),
             name: candidate_file,
             keep: false,
@@ -3304,6 +3318,32 @@ impl PreparedIndexUpdate {
 mod tests {
     use super::*;
     use crate::graph::{EdgeType, Node};
+
+    /// 新库首次打开候选时就应能证明项目归属。正常取消时撤销临时登记，
+    /// 旧库或来历不明的候选不允许通过这个入口认领。
+    #[cfg(feature = "grafeo-store")]
+    #[test]
+    fn first_generation_reserves_only_a_fresh_path_until_publication() -> Result<()> {
+        use crate::grafeo_generation::ActivePointer;
+        let db = temp_db("first-owner").with_extension("grafeo");
+        let root = db.parent().unwrap();
+        let pointer = ActivePointer::for_database(&db);
+        let binding = ProjectBinding::new("lab/project")?;
+        let other = ProjectBinding::new("lab/other")?;
+        let candidate = ScanBackend::open_grafeo_candidate(&db, Some(&binding), true)?;
+        assert!(pointer.check_owner(Some(&binding))?);
+        assert!(pointer.check_owner(Some(&other)).is_err());
+        assert!(pointer.read()?.is_none());
+        drop(candidate);
+        assert!(!pointer.check_owner(Some(&binding))?);
+        let orphan = root.join("graph.grafeo.candidate-100-200.grafeo");
+        std::fs::write(&orphan, b"unidentified")?;
+        assert!(ScanBackend::open_grafeo_candidate(&db, Some(&binding), true).is_err());
+        assert!(!pointer.check_owner(Some(&binding))?);
+        assert_eq!(std::fs::read(orphan)?, b"unidentified");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     /// 指纹计算和字段解析之间，元数据同步把同一路径替换成了等长的另一张表。
     /// 新表在脏文件中时用已经读到的内容；原来未变时不能用新列覆盖旧指纹的结果。

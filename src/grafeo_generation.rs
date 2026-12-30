@@ -190,34 +190,65 @@ impl ActivePointer {
         fault: Option<PointerWriteFault>,
     ) -> Result<(), GenerationError> {
         validate_pointer(next)?;
-        let parent = containing_dir(&self.path);
-        fs::create_dir_all(parent)?;
-        let file_name = self
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("active");
-        let tmp = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
         let bytes = serde_json::to_vec(next).map_err(|err| {
             GenerationError::InvalidPointer(format!("serialize active pointer: {err}"))
         })?;
-        let result = (|| {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            if fault == Some(PointerWriteFault::AfterTempSyncBeforeRename) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "injected pointer switch failure",
-                ));
-            }
-            fs::rename(&tmp, &self.path)?;
-            sync_parent(parent)?;
-            Ok(())
-        })();
-        let _ = fs::remove_file(&tmp);
-        result.map_err(GenerationError::Io)
+        install_sidecar(&self.path, &bytes, Sidecar::Replace(fault))?;
+        Ok(())
     }
+}
+
+/// 指针与清单可以整份替换，项目标记只能首次登记。
+enum Sidecar {
+    Replace(Option<PointerWriteFault>),
+    #[cfg(feature = "grafeo-store")]
+    Register,
+}
+
+/// 临时文件与目标同目录。文件名还带序号与时间，重启后复用进程号也不会删掉别的临时文件。
+fn install_sidecar(path: &Path, data: &[u8], mode: Sidecar) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = containing_dir(path);
+    fs::create_dir_all(parent)?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = parent.join(format!(
+        ".graph-tmp-{}-{nonce}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        match mode {
+            Sidecar::Replace(Some(PointerWriteFault::AfterTempSyncBeforeRename)) => {
+                return Err(io::Error::other("injected pointer switch failure"));
+            }
+            Sidecar::Replace(None) => fs::rename(&tmp, path)?,
+            #[cfg(feature = "grafeo-store")]
+            Sidecar::Register => {
+                // 已存在的归属绝不覆盖。支持硬链接的文件系统上，读者只可能看到完整标记。
+                // 不支持的卷仍按原来独占新建的方式写，意外中断留下的残缺标记会阻止认领。
+                if let Err(err) = fs::hard_link(&tmp, path) {
+                    if err.kind() == io::ErrorKind::AlreadyExists {
+                        return Err(err);
+                    }
+                    let mut owner = OpenOptions::new().write(true).create_new(true).open(path)?;
+                    owner.write_all(data)?;
+                    owner.sync_all()?;
+                }
+            }
+        }
+        sync_parent(parent)
+    })();
+    let _ = fs::remove_file(&tmp);
+    result
 }
 
 fn validate_pointer(pointer: &ActiveGeneration) -> Result<(), GenerationError> {
@@ -356,30 +387,13 @@ fn write_manifest_atomic(
     path: &Path,
     manifest: &GrafeoCommitManifest,
 ) -> Result<(), GenerationError> {
-    let parent = containing_dir(path);
-    fs::create_dir_all(parent)?;
     let bytes = serde_json::to_vec_pretty(manifest).map_err(|err| {
         GenerationError::InvalidPointer(format!(
             "GRAPH_COMMIT_UNAVAILABLE: manifest serialization failed: {err}"
         ))
     })?;
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}",
-        path.file_name()
-            .and_then(|v| v.to_str())
-            .unwrap_or("manifest"),
-        std::process::id()
-    ));
-    let result = (|| {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)?;
-        sync_parent(parent)?;
-        Ok::<(), io::Error>(())
-    })();
-    let _ = fs::remove_file(&tmp);
-    result.map_err(GenerationError::Io)
+    install_sidecar(path, &bytes, Sidecar::Replace(None))?;
+    Ok(())
 }
 
 #[cfg(feature = "grafeo-store")]
@@ -603,20 +617,17 @@ impl ActivePointer {
         Ok(true)
     }
 
-    /// 只在原库校验通过或新库即将发布时登记。并发创建不得覆盖别人的绑定。
-    pub(crate) fn register_owner(&self, binding: &ProjectBinding) -> anyhow::Result<()> {
+    /// 新库在写任何候选前登记，旧库仅在校验通过后登记。返回本次新建的标记供取消时撤销。
+    pub(crate) fn register_owner(
+        &self,
+        binding: &ProjectBinding,
+    ) -> anyhow::Result<Option<PathBuf>> {
         if self.check_owner(Some(binding))? {
-            return Ok(());
+            return Ok(None);
         }
         let path = self.path.with_extension("owner");
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)?;
-        file.write_all(&serde_json::to_vec(binding)?)?;
-        file.sync_all()?;
-        sync_parent(containing_dir(&path))?;
-        Ok(())
+        install_sidecar(&path, &serde_json::to_vec(binding)?, Sidecar::Register)?;
+        Ok(Some(path))
     }
 
     /// 旧版本没有独立绑定。遗留的候选也可能是唯一仍可恢复的副本。
