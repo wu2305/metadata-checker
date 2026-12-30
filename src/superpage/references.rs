@@ -599,6 +599,18 @@ impl<'v> Collector<'v> {
                 action: action.to_string(),
             });
             scope.action = Some(object);
+            if let Some(range) = text("submitRange")
+                && super::switches::invalid_form_range(scope.action_type(), range)
+            {
+                self.unresolved(
+                    &format!("{path}.submitRange"),
+                    format!(
+                        "{} has unsupported submitRange '{range}'",
+                        scope.action_type()
+                    ),
+                    &scope,
+                );
+            }
             if matches!(
                 scope.action_type(),
                 "copyDataTo" | "updateData" | "deleteData"

@@ -2064,3 +2064,44 @@ fn dataset_name_collision_is_reported_without_redirecting_bound_inputs() {
         );
     }
 }
+
+/// 从重置切到提交或校验后，旧的范围、主键和目标不能触发整页读写。
+#[test]
+fn invalid_form_ranges_do_not_expand_to_the_page() {
+    let project = Project::with_page(
+        "invalid-form-range",
+        json!([
+            {"type":"input","id":"x","submitField":"model1.amount"},
+            button(json!([
+                {"id":"submit","actionType":"submitData","submitRange":"primaryKey",
+                 "dataSet":"model2","primaryKeyFieldValues":[{"name":"id","value":"model1.id","valueType":"exp"}]},
+                {"id":"draft","actionType":"submitData","saveDraft":true,"submitRange":"typo","submitComponent":["x"]},
+                {"id":"check","actionType":"validateForm","submitRange":"dataset","dataSet":"model1"},
+                {"id":"good","actionType":"submitData","submitComponent":["gone"],"dataSet":"model2"}
+            ]))
+        ]),
+    );
+    for id in ["submit", "draft", "check"] {
+        assert_eq!(project.links(&action(id)), set(&[]), "{id}");
+    }
+    assert_eq!(
+        project.action_fields("good", "ActionWrites"),
+        set(&["field:model1.amount", "field:data/tables/orders.tbl|amount"])
+    );
+    let page = project
+        .diagnostics()
+        .into_iter()
+        .find(|(path, _)| path == PAGE)
+        .unwrap()
+        .1;
+    let entry: Value = serde_json::from_str(&page).unwrap();
+    assert_eq!(entry["unresolved_reference"], 3, "{entry}");
+    for (i, range) in ["primaryKey", "typo", "dataset"].iter().enumerate() {
+        let item = &entry["occurrences"][i];
+        assert_eq!(
+            item["location"]["json_path"],
+            format!("canvas.components[1].actions[{i}].submitRange")
+        );
+        assert!(item["detail"].as_str().unwrap().contains(range), "{item}");
+    }
+}

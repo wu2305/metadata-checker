@@ -43,6 +43,16 @@ const ACTION_SWITCHES: [(&str, &str, On); 6] = [
 /// 没有值的组件：平台不编译它们的 `exp` 和 `value`。文件里有时留着，是组件由别的类型改来的。
 const WITHOUT_VALUE: [&str; 4] = ["canvas", "panel", "list", "dialog"];
 
+/// 平台动作对范围做严格比较。省略时由属性定义填入默认值；未知枚举不会进入默认分支。
+pub(crate) fn invalid_form_range(kind: &str, range: &str) -> bool {
+    match range {
+        "default" | "page" | "dialog" | "component" => false,
+        "dataset" => kind == "validateForm",
+        "primaryKey" => matches!(kind, "submitData" | "validateForm"),
+        _ => matches!(kind, "submitData" | "validateForm" | "resetData"),
+    }
+}
+
 /// 每种动作只读自己的范围开关。切换动作类型时另一套旧设置可能还在。
 fn action_settings(object: &mut Map<String, Value>) {
     let kind = object.get("actionType").and_then(Value::as_str);
@@ -57,13 +67,19 @@ fn action_settings(object: &mut Map<String, Value>) {
     let draft_copy =
         kind == Some("copyDataTo") && object.get("saveDraft") == Some(&Value::Bool(true));
     let range = object.get(if submit { "submitRange" } else { "dataRange" });
-    let by_key = On::Is("primaryKey").matches(range);
+    let invalid = range
+        .and_then(Value::as_str)
+        .is_some_and(|value| invalid_form_range(kind.unwrap_or_default(), value));
+    let by_key = !invalid && On::Is("primaryKey").matches(range);
     let unused_selector = row_action
         && matches!(
             range.and_then(Value::as_str),
             None | Some("currentRow" | "resultset" | "primaryKey" | "all")
         );
-    if submit {
+    if invalid {
+        object.remove("submitComponent");
+        object.remove("dataSet");
+    } else if submit {
         match range.and_then(Value::as_str) {
             // BI 暂存只对选中的组件调用 collectDraft；按数据集提交时组件集合为空。
             Some("dataset") if draft_submit => {
@@ -214,8 +230,14 @@ mod tests {
             "id": "a", "actionType": "submitData", "submitRange": "primaryKey",
             "primaryKeyFieldValues": [{"name": "id"}],
         });
-        let component = kept(json!({"id": "b", "type": "button", "actions": [by_range]}));
-        assert_eq!(component["actions"][0], by_range);
+        let mut reset = by_range.clone();
+        reset["actionType"] = json!("resetData");
+        let component = kept(json!({"id":"b","type":"button","actions":[by_range,reset]}));
+        assert_eq!(
+            component["actions"][0],
+            json!({"id":"a","actionType":"submitData","submitRange":"primaryKey"})
+        );
+        assert_eq!(component["actions"][1], reset);
     }
 
     /// 目的：只有组件和动作按这张表处理，同名的其他内容不动。

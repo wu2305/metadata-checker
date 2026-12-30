@@ -428,6 +428,11 @@ impl<'a> SubmitFields<'a> {
         action: &SpgAction,
         operation: FormOperation,
     ) -> Vec<&str> {
+        if action.submit_range.as_deref().is_some_and(|range| {
+            crate::superpage::switches::invalid_form_range(&action.action_type, range)
+        }) {
+            return Vec::new();
+        }
         let dialog = || {
             let mut around = self.with_ancestors(&host.id);
             let found = around.find(|component| component.component_type == "dialog")?;
