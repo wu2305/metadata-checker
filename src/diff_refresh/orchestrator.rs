@@ -426,13 +426,8 @@ impl DiffRefreshOrchestrator {
                     &root,
                     &self.graph_db_path,
                     Some(project_binding),
-                    reader,
+                    Some(reader),
                     pending.as_ref(),
-                    |previous| {
-                        // 若活动文件仍待核验，下面必须丢弃候选并重取。真正的空图
-                        // 只有每个旧文件都收到删除记录时才允许提交。
-                        !reader.complete() || reader.confirms_empty(previous)
-                    },
                 )
                 .context("prepare candidate ownership graph")
             };
@@ -657,7 +652,7 @@ impl DiffRefreshOrchestrator {
         if !root.exists() {
             return Ok(!reader.complete() || !states.is_empty());
         }
-        let files = ProjectIndexer::discover_files(&root)?;
+        let files = ProjectIndexer::mirror_files(&root, &reader)?;
         let plan = ProjectIndexer::diff_file_states(&files, &states, &root, &reader)?;
         Ok(!reader.complete() || !plan.dirty.is_empty() || !plan.deleted.is_empty())
     }

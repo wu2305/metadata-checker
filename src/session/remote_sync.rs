@@ -3,6 +3,7 @@
 //! 使用 RemoteSessionProvider 拉取内容，调用 sync_remote_files_to_session 写入 mirror。
 //! 覆盖 partial / full 两种同步模式。
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -18,8 +19,8 @@ use crate::session::{
     RemoteSessionProvider, SessionManager,
     manifest::RemoteSessionFile,
     sync::{
-        SessionSyncItem, SessionSyncMode, SessionSyncReport, project_mirror_root,
-        sync_remote_files_to_session,
+        SessionSyncItem, SessionSyncMode, SessionSyncReport, checked_relative_path,
+        project_mirror_root, sync_remote_files_to_session,
     },
 };
 
@@ -251,20 +252,23 @@ pub fn sync_project_from_remote_with_filter(
         ..SessionRefreshFileReport::default()
     };
     file_report.discovered = ordered.len();
-    let analyzable_paths: Vec<String> = ordered
-        .iter()
-        .filter(|entry| {
-            if entry.deleted {
-                return true;
-            }
-            is_analyzable_entry(entry)
-        })
-        .map(|entry| entry.source_path.clone())
-        .collect();
-
+    // 同一个路径可同时出现在新文件与旧墓碑中。下载失败也不能删除旧镜像，
+    // 改名时要按稳定的文件 ID 保护先前路径。
+    let mut active = HashSet::new();
+    let mut tombstones = HashMap::new();
+    for entry in &ordered {
+        if entry.deleted {
+            tombstones.insert(entry.source_path.as_str(), entry);
+        } else if is_analyzable_entry(entry) {
+            anyhow::ensure!(
+                active.insert(entry.source_path.as_str()),
+                "SESSION_PATH_CONFLICT: multiple active files at {}",
+                entry.source_path
+            );
+        }
+    }
     let mut sync_items = Vec::new();
-    let mut synced_paths = Vec::new();
-    let mut failed_paths = Vec::new();
+    let mut failed_ids = HashSet::new();
     for entry in &ordered {
         if !entry.deleted && is_analyzable_entry(entry) {
             file_report.analyzable += 1;
@@ -282,12 +286,11 @@ pub fn sync_project_from_remote_with_filter(
                         mtime: entry.mtime,
                         size: entry.size,
                     });
-                    synced_paths.push(entry.source_path.clone());
                     file_report.synced += 1;
                 }
                 Err(error) => {
                     file_report.failed += 1;
-                    failed_paths.push(entry.source_path.clone());
+                    failed_ids.extend(entry.file_id.as_deref());
                     diagnostics.push(SessionRefreshDiagnostic {
                         code: "REMOTE_FETCH_FAILED".to_string(),
                         message: error.to_string(),
@@ -311,44 +314,73 @@ pub fn sync_project_from_remote_with_filter(
     )
     .with_context(|| format!("failed to sync files to session {}", session_id))?;
 
-    let scope = discover_scope_paths(&ordered, filter);
-    for entry in &ordered {
-        if entry.deleted {
-            if should_apply_scope(entry, &scope) && mode == SessionSyncMode::Full {
-                if let Some(record) = manifest
-                    .files
-                    .iter_mut()
-                    .find(|file| file.source_path == entry.source_path)
-                {
-                    if !record.deleted {
-                        if mark_entry_deleted(&session_dir, &mut manifest, entry)? {
-                            report.deleted += 1;
-                        }
-                    }
-                } else if should_apply_scope(entry, &scope) {
-                    if mark_entry_deleted(&session_dir, &mut manifest, entry)? {
-                        report.deleted += 1;
-                    }
-                }
-            } else if mode != SessionSyncMode::Full {
-                if mark_entry_deleted(&session_dir, &mut manifest, entry)? {
-                    report.deleted += 1;
-                }
+    let infer_deletions = mode == SessionSyncMode::Full && !is_filter_miss;
+    for file in &mut manifest.files {
+        let path = file.source_path.as_str();
+        let deleted = tombstones.remove(path);
+        if active.contains(path)
+            || file
+                .file_id
+                .as_deref()
+                .is_some_and(|id| failed_ids.contains(id))
+        {
+            continue;
+        }
+        // 墓碑的身份属于旧文件。只对同一文件生效，特别是局部刷新不能删除新主人。
+        let applies = deleted
+            .filter(|e| file.file_id.is_none() || e.file_id.is_none() || file.file_id == e.file_id);
+        if let Some(entry) = applies {
+            let changed = !file.deleted;
+            file.file_id.clone_from(&entry.file_id);
+            file.revision.clone_from(&entry.revision);
+            file.etag.clone_from(&entry.etag);
+            file.mtime = entry.mtime;
+            file.size = entry.size;
+            file.deleted = true;
+            if remove_mirror_file(&session_dir, path)? || changed {
+                report.deleted += 1;
             }
+        } else if infer_deletions
+            && !file.deleted
+            && filter.is_none_or(|f| matches_filter(path, file.file_id.as_deref(), f))
+        {
+            remove_mirror_file(&session_dir, path)?;
+            file.deleted = true;
+            file_report.skipped += 1;
+            report.deleted += 1;
         }
     }
+    let before = manifest.files.len();
+    for (path, entry) in tombstones {
+        if active.contains(path)
+            || entry
+                .file_id
+                .as_deref()
+                .is_some_and(|id| failed_ids.contains(id))
+        {
+            continue;
+        }
+        remove_mirror_file(&session_dir, path)?;
+        manifest.files.push(RemoteSessionFile {
+            source_path: entry.source_path.clone(),
+            file_id: entry.file_id.clone(),
+            revision: entry.revision.clone(),
+            etag: entry.etag.clone(),
+            mtime: entry.mtime,
+            size: entry.size,
+            hash: None,
+            indexed_hash: None,
+            deleted: true,
+        });
+        report.deleted += 1;
+    }
+    if manifest.files.len() > before {
+        manifest
+            .files
+            .sort_by(|a, b| a.source_path.cmp(&b.source_path));
+    }
 
-    if mode == SessionSyncMode::Full && !is_filter_miss {
-        file_report.skipped += mark_missing_files_deleted(
-            &session_dir,
-            &mut manifest,
-            &synced_paths,
-            &failed_paths,
-            &scope,
-            &analyzable_paths,
-            &mut report,
-        )?;
-    } else if mode == SessionSyncMode::Full && is_filter_miss {
+    if mode == SessionSyncMode::Full && is_filter_miss {
         diagnostics.push(SessionRefreshDiagnostic {
             code: "REMOTE_FILTER_MISS_NO_DELETE".to_string(),
             message: "full sync skipped missing-scope file deletion because filter had no matches"
@@ -370,95 +402,25 @@ fn filter_remote_entries(
     };
     entries
         .iter()
-        .filter(|entry| match_entry_filter(entry, filter))
+        .filter(|entry| matches_filter(&entry.source_path, entry.file_id.as_deref(), filter))
         .cloned()
         .collect()
 }
 
-fn match_entry_filter(
-    entry: &crate::session::remote_provider::RemoteMetafileEntry,
-    filter: &SessionRefreshFilter,
-) -> bool {
-    if let Some(module) = &filter.module {
-        let prefix = format!("{module}/");
-        if entry.source_path != *module && !entry.source_path.starts_with(&prefix) {
-            return false;
-        }
-    }
-    if let Some(source_path) = &filter.source_path {
-        if entry.source_path != *source_path {
-            return false;
-        }
-    }
-    if let Some(file_id) = &filter.file_id {
-        if entry.file_id.as_deref() != Some(file_id.as_str()) {
-            return false;
-        }
-    }
-    true
+/// 远端选取与本地删除必须使用同一个筛选交集；当前页只影响下载顺序。
+fn matches_filter(path: &str, id: Option<&str>, filter: &SessionRefreshFilter) -> bool {
+    filter.module.as_deref().is_none_or(|module| {
+        let module = module.trim_end_matches('/');
+        path == module
+            || path
+                .strip_prefix(module)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }) && filter.source_path.as_deref().is_none_or(|p| p == path)
+        && filter.file_id.as_deref().is_none_or(|i| Some(i) == id)
 }
 
 fn has_entry_filter(filter: &SessionRefreshFilter) -> bool {
     filter.module.is_some() || filter.source_path.is_some() || filter.file_id.is_some()
-}
-
-fn discover_scope_paths(
-    entries: &[crate::session::remote_provider::RemoteMetafileEntry],
-    filter: Option<&SessionRefreshFilter>,
-) -> Vec<String> {
-    if let Some(filter) = filter {
-        if let Some(module) = &filter.module {
-            return vec![format!("{module}/")];
-        }
-        if let Some(source_path) = &filter.source_path {
-            return vec![source_path.clone()];
-        }
-        let file_id_path = filter
-            .file_id
-            .as_ref()
-            .and_then(|file_id| {
-                entries
-                    .iter()
-                    .find(|entry| entry.file_id.as_ref() == Some(file_id))
-                    .map(|entry| entry.source_path.clone())
-            })
-            .into_iter()
-            .collect::<Vec<_>>();
-        if !file_id_path.is_empty() {
-            return file_id_path;
-        }
-    }
-
-    Vec::new()
-}
-
-fn should_apply_scope(
-    entry: &crate::session::remote_provider::RemoteMetafileEntry,
-    scope_paths: &[String],
-) -> bool {
-    if scope_paths.is_empty() {
-        return true;
-    }
-    scope_paths
-        .iter()
-        .any(|scope| should_match_scope(&entry.source_path, scope))
-}
-
-fn should_match_scope_paths(source_path: &str, scope_paths: &[String]) -> bool {
-    scope_paths.is_empty()
-        || scope_paths
-            .iter()
-            .any(|scope| should_match_scope(source_path, scope))
-}
-
-fn should_match_scope(source_path: &str, scope: &str) -> bool {
-    if source_path == scope {
-        return true;
-    }
-    if !scope.ends_with('/') {
-        return source_path.starts_with(&format!("{scope}/"));
-    }
-    source_path.starts_with(scope)
 }
 
 fn order_remote_entries(
@@ -494,9 +456,7 @@ fn is_analyzable_entry(entry: &crate::session::remote_provider::RemoteMetafileEn
 fn validate_remote_entry(
     entry: &crate::session::remote_provider::RemoteMetafileEntry,
 ) -> Result<()> {
-    if entry.source_path.contains('\\')
-        || (entry.source_path.len() >= 2 && entry.source_path.as_bytes()[1] == b':')
-    {
+    if checked_relative_path(&entry.source_path).is_err() {
         return Err(anyhow!(
             "invalid file ref: source_path '{}' is not a project-internal logical path",
             entry.source_path
@@ -519,137 +479,14 @@ fn file_ref_from_entry(
     Ok(request)
 }
 
-fn mark_entry_deleted(
-    session_dir: &std::path::Path,
-    manifest: &mut crate::session::manifest::SessionManifest,
-    entry: &crate::session::remote_provider::RemoteMetafileEntry,
-) -> Result<bool> {
-    let mut changed = if let Some(record) = manifest
-        .files
-        .iter_mut()
-        .find(|file| file.source_path == entry.source_path)
-    {
-        let was_active = !record.deleted;
-        record.file_id = entry.file_id.clone();
-        record.revision = entry.revision.clone();
-        record.etag = entry.etag.clone();
-        record.mtime = entry.mtime;
-        record.size = entry.size;
-        record.deleted = true;
-        was_active
-    } else {
-        manifest.files.push(RemoteSessionFile {
-            source_path: entry.source_path.clone(),
-            file_id: entry.file_id.clone(),
-            revision: entry.revision.clone(),
-            etag: entry.etag.clone(),
-            mtime: entry.mtime,
-            size: entry.size,
-            hash: None,
-            indexed_hash: None,
-            deleted: true,
-        });
-        manifest
-            .files
-            .sort_by(|left, right| left.source_path.cmp(&right.source_path));
-        true
-    };
-
-    let mirror_path = project_mirror_root(session_dir).join(&entry.source_path);
-    if mirror_path.exists() {
-        fs::remove_file(&mirror_path).with_context(|| {
-            format!(
-                "failed to remove deleted remote file {}",
-                mirror_path.display()
-            )
-        })?;
-        changed = true;
+fn remove_mirror_file(session_dir: &std::path::Path, source_path: &str) -> Result<bool> {
+    let path = project_mirror_root(session_dir).join(checked_relative_path(source_path)?);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to remove deleted remote file {}", path.display())),
     }
-    Ok(changed)
-}
-
-fn mark_missing_files_deleted(
-    session_dir: &std::path::Path,
-    manifest: &mut crate::session::manifest::SessionManifest,
-    synced_paths: &[String],
-    failed_paths: &[String],
-    scope_paths: &[String],
-    analyzable_paths: &[String],
-    report: &mut SessionSyncReport,
-) -> Result<usize> {
-    let mut skipped = 0usize;
-    let target_paths: Vec<String> = manifest
-        .files
-        .iter()
-        .map(|file| file.source_path.clone())
-        .collect();
-    for path in target_paths {
-        if failed_paths.iter().any(|candidate| candidate == &path) {
-            continue;
-        }
-        if should_match_scope_paths(&path, scope_paths)
-            && !analyzable_paths.iter().any(|candidate| candidate == &path)
-            && !synced_paths.iter().any(|item| item == &path)
-        {
-            if let Some(record) = manifest
-                .files
-                .iter_mut()
-                .find(|file| file.source_path == path)
-            {
-                if record.deleted {
-                    continue;
-                }
-            }
-            if mark_missing_path_deleted(session_dir, manifest, &path)? {
-                report.deleted += 1;
-            }
-            skipped += 1;
-        }
-    }
-    Ok(skipped)
-}
-
-fn mark_missing_path_deleted(
-    session_dir: &std::path::Path,
-    manifest: &mut crate::session::manifest::SessionManifest,
-    source_path: &str,
-) -> Result<bool> {
-    let changed = if let Some(record) = manifest
-        .files
-        .iter_mut()
-        .find(|file| file.source_path == source_path)
-    {
-        let was_active = !record.deleted;
-        record.deleted = true;
-        was_active
-    } else {
-        manifest.files.push(RemoteSessionFile {
-            source_path: source_path.to_string(),
-            file_id: None,
-            revision: None,
-            etag: None,
-            mtime: None,
-            size: None,
-            hash: None,
-            indexed_hash: None,
-            deleted: true,
-        });
-        manifest
-            .files
-            .sort_by(|left, right| left.source_path.cmp(&right.source_path));
-        true
-    };
-
-    let mirror_path = project_mirror_root(session_dir).join(source_path);
-    if mirror_path.exists() {
-        fs::remove_file(&mirror_path).with_context(|| {
-            format!(
-                "failed to remove deleted remote file {}",
-                mirror_path.display()
-            )
-        })?;
-    }
-    Ok(changed)
 }
 
 /// 使用稳定项目绑定构建 session ownership 图。
@@ -804,7 +641,7 @@ pub fn refresh_session_from_remote(
     )
     .with_context(|| format!("failed to build graph for session {}", session_id))?;
     drop(reader);
-    let failed: std::collections::HashSet<_> = scan
+    let failed: HashSet<_> = scan
         .parse_failures
         .iter()
         .map(|failure| failure.logical_path.as_str())
@@ -874,6 +711,154 @@ mod tests {
             filter: None,
             graph_db_path: Some(db.to_owned()),
         }
+    }
+
+    /// 筛选是交集。模块中未命中的兄弟页不能被一次单页刷新删掉。
+    #[test]
+    fn session_filter_intersection_cannot_delete_siblings() {
+        for by_id in [true, false] {
+            let root = test_root("filter-intersection");
+            let manager = SessionManager::new(&root);
+            manager
+                .create_session("s1", "https://bi.test", "proj", "proj", "remote")
+                .unwrap();
+            let mut remote = InMemoryRemoteSessionProvider::new();
+            register_project(&mut remote);
+            add_page(&mut remote, "app/a.spg", "a", "1", false, "old-a");
+            add_page(&mut remote, "app/b.spg", "b", "1", false, "old-b");
+            sync_project_from_remote(&remote, &manager, "s1", "proj", SessionSyncMode::Full)
+                .unwrap();
+            add_page(&mut remote, "app/a.spg", "a", "2", false, "new-a");
+            add_page(&mut remote, "app/b.spg", "b", "2", false, "new-b");
+            let filter = SessionRefreshFilter {
+                module: Some("app".into()),
+                source_path: (!by_id).then(|| "app/a.spg".into()),
+                file_id: by_id.then(|| "a".into()),
+                current_source_path: None,
+            };
+            let (report, files, _) = sync_project_from_remote_with_filter(
+                &remote,
+                &manager,
+                "s1",
+                "proj",
+                SessionSyncMode::Full,
+                Some(&filter),
+            )
+            .unwrap();
+            assert_eq!(
+                (files.discovered, report.written, report.deleted),
+                (1, 1, 0)
+            );
+            let mirror = project_mirror_root(&manager.session_dir("s1"));
+            assert_eq!(
+                fs::read_to_string(mirror.join("app/a.spg")).unwrap(),
+                "new-a"
+            );
+            assert_eq!(
+                fs::read_to_string(mirror.join("app/b.spg")).unwrap(),
+                "old-b"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    /// 改名后下载失败，必须保留同一 ID 的上一份可读镜像，不能按路径差集删除它。
+    #[test]
+    fn session_failed_rename_keeps_last_page_until_recovery() {
+        let root = test_root("failed-rename");
+        let manager = SessionManager::new(&root);
+        manager
+            .create_session("s1", "https://bi.test", "proj", "proj", "remote")
+            .unwrap();
+        let mirror = project_mirror_root(&manager.session_dir("s1"));
+        let mut initial = InMemoryRemoteSessionProvider::new();
+        register_project(&mut initial);
+        add_page(&mut initial, "app/old.spg", "broken", "1", false, "good");
+        sync_project_from_remote(&initial, &manager, "s1", "proj", SessionSyncMode::Full).unwrap();
+        let (report, files, _) = sync_project_from_remote_with_filter(
+            &FailingContentProvider,
+            &manager,
+            "s1",
+            "proj",
+            SessionSyncMode::Full,
+            None,
+        )
+        .unwrap();
+        assert_eq!((report.written, report.deleted, files.failed), (1, 0, 1));
+        assert_eq!(
+            fs::read_to_string(mirror.join("app/old.spg")).unwrap(),
+            "good"
+        );
+        let mut recovered = InMemoryRemoteSessionProvider::new();
+        register_project(&mut recovered);
+        add_page(
+            &mut recovered,
+            "app/Broken.spg",
+            "broken",
+            "3",
+            false,
+            "fixed",
+        );
+        add_page(&mut recovered, "app/Page.spg", "id1", "2", false, "new");
+        sync_project_from_remote(&recovered, &manager, "s1", "proj", SessionSyncMode::Full)
+            .unwrap();
+        assert!(!mirror.join("app/old.spg").exists());
+        assert_eq!(
+            fs::read_to_string(mirror.join("app/Broken.spg")).unwrap(),
+            "fixed"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 路径已被新文件占用，局部同步收到旧 ID 的墓碑时不能删当前文件。
+    #[test]
+    fn session_stale_tombstone_cannot_erase_reused_path() {
+        let root = test_root("reused");
+        let manager = SessionManager::new(&root);
+        manager
+            .create_session("s1", "https://bi.test", "proj", "proj", "remote")
+            .unwrap();
+        let mut remote = InMemoryRemoteSessionProvider::new();
+        register_project(&mut remote);
+        add_page(&mut remote, "app/a.spg", "new", "1", false, "ok");
+        sync_project_from_remote(&remote, &manager, "s1", "proj", SessionSyncMode::Full).unwrap();
+        add_page(&mut remote, "app/a.spg", "old", "2", true, "stale");
+        let report =
+            sync_project_from_remote(&remote, &manager, "s1", "proj", SessionSyncMode::Partial)
+                .unwrap();
+        assert_eq!(report.deleted, 0);
+        assert_eq!(
+            fs::read_to_string(project_mirror_root(&manager.session_dir("s1")).join("app/a.spg"))
+                .unwrap(),
+            "ok"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 崩溃遗留的未登记文件没有清单版本，不能混进会话图，也不应删除本地文件。
+    #[test]
+    fn session_unregistered_mirror_page_cannot_enter_graph() {
+        let root = test_root("orphan");
+        let manager = SessionManager::new(&root);
+        let db = root.join("graph.redb");
+        let mut remote = InMemoryRemoteSessionProvider::new();
+        register_project(&mut remote);
+        let good = r#"{"canvas":{"id":"canvas","type":"canvas","components":[]}}"#;
+        add_page(&mut remote, "app/a.spg", "a", "1", false, good);
+        refresh_session_from_remote(&remote, &manager, options_for_session(&db)).unwrap();
+        let orphan = project_mirror_root(&manager.session_dir("s1")).join("app/z.spg");
+        fs::write(&orphan, good).unwrap();
+        refresh_session_from_remote(&remote, &manager, options_for_session(&db)).unwrap();
+        let graph = crate::graph::GraphDB::open_readonly_with_ownership(
+            &db,
+            &ProjectBinding::new("proj").unwrap(),
+        )
+        .unwrap();
+        let states = graph.load_file_states().unwrap();
+        assert_eq!(states.len(), 1, "{:?}", states.keys());
+        assert!(states.contains_key("app/a.spg"));
+        assert!(orphan.is_file());
+        let _ = fs::remove_dir_all(root);
     }
 
     /// 自动创建会话只能在没有清单时生效。解析失败、串号、串项目都不能动已有文件。

@@ -4,6 +4,7 @@
 //! 不处理真实 HTTP、登录或图数据库扫描。
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{ErrorKind, Read, Write};
@@ -70,12 +71,33 @@ pub fn sync_remote_files_to_session(
     })?;
 
     let mut report = SessionSyncReport::default();
-    let mut seen_paths = Vec::new();
+    // 路径是镜像文件的唯一位置。批次内只建一次索引，避免每新增一页就重排全部记录。
+    let mut positions: HashMap<_, _> = manifest
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.source_path.clone(), i))
+        .collect();
+    let before = manifest.files.len();
+    let mut seen_paths = HashSet::with_capacity(items.len());
     for item in items {
-        sync_one_file(&project_root, manifest, item, &mut report)?;
-        seen_paths.push(item.content.source_path.clone());
+        let path = item.content.source_path.as_str();
+        checked_relative_path(path)?;
+        seen_paths.insert(path);
     }
-
+    for item in items {
+        let path = item.content.source_path.as_str();
+        let index = positions.get(path).copied();
+        sync_one_file(&project_root, manifest, item, index, &mut report)?;
+        if index.is_none() {
+            positions.insert(path.to_owned(), manifest.files.len() - 1);
+        }
+    }
+    if manifest.files.len() > before {
+        manifest
+            .files
+            .sort_by(|left, right| left.source_path.cmp(&right.source_path));
+    }
     if mode == SessionSyncMode::Full {
         mark_missing_files_deleted(&project_root, manifest, &seen_paths, &mut report)?;
     }
@@ -92,18 +114,13 @@ fn sync_one_file(
     project_root: &Path,
     manifest: &mut SessionManifest,
     item: &SessionSyncItem,
+    existing_index: Option<usize>,
     report: &mut SessionSyncReport,
 ) -> Result<()> {
     let source_path = &item.content.source_path;
-    let relative_path = checked_relative_path(source_path)?;
-    let target_path = project_root.join(relative_path);
+    let target_path = project_root.join(source_path);
     let hash = hash_text(&item.content.raw_text);
     let size = item.size.or(Some(item.content.raw_text.len() as u64));
-
-    let existing_index = manifest
-        .files
-        .iter()
-        .position(|file| file.source_path == *source_path);
 
     if let Some(index) = existing_index {
         let existing = &manifest.files[index];
@@ -146,9 +163,6 @@ fn sync_one_file(
         manifest.files[index] = file_record;
     } else {
         manifest.files.push(file_record);
-        manifest
-            .files
-            .sort_by(|left, right| left.source_path.cmp(&right.source_path));
     }
     report.written += 1;
     Ok(())
@@ -157,12 +171,12 @@ fn sync_one_file(
 fn mark_missing_files_deleted(
     project_root: &Path,
     manifest: &mut SessionManifest,
-    seen_paths: &[String],
+    seen_paths: &HashSet<&str>,
     report: &mut SessionSyncReport,
 ) -> Result<()> {
     let mut deleted_paths = Vec::new();
     for file in &mut manifest.files {
-        if file.deleted || seen_paths.iter().any(|path| path == &file.source_path) {
+        if file.deleted || seen_paths.contains(file.source_path.as_str()) {
             continue;
         }
         file.deleted = true;
@@ -199,7 +213,14 @@ pub(crate) fn checked_relative_path(source_path: &str) -> Result<PathBuf> {
 }
 
 fn is_safe_logical_path(source_path: &str) -> bool {
-    if !is_logical_source_path(source_path) {
+    // Path::components 会折叠目录中间的 "." 和重复分隔符，导致清单中的两个键
+    // 实际指向同一份文件。先按远端的逻辑路径检查，保证写入与删除使用同一个键。
+    if !is_logical_source_path(source_path)
+        || source_path.contains(['\\', '\0'])
+        || source_path
+            .split('/')
+            .any(|part| part.is_empty() || part == ".")
+    {
         return false;
     }
     if source_path.len() >= 2 && source_path.as_bytes()[1] == b':' {
@@ -364,6 +385,23 @@ mod tests {
         assert_eq!(manifest.files.len(), 1);
         assert!(project_mirror_root(&root).join("app/Page.spg").exists());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn session_mirror_rejects_aliased_paths_before_writing_any_file() {
+        for alias in ["app/./a.spg", "app//a.spg", "app/a.spg/", r"app\a.spg"] {
+            let root = test_root("alias");
+            let mut manifest = manifest();
+            let items =
+                ["app/a.spg", alias].map(|path| SessionSyncItem::new(content(path, "1", "bad")));
+            assert!(
+                sync_remote_files_to_session(&root, &mut manifest, &items, SessionSyncMode::Full)
+                    .is_err()
+            );
+            assert!(manifest.files.is_empty());
+            assert!(!project_mirror_root(&root).join("app/a.spg").exists());
+            let _ = fs::remove_dir_all(root);
+        }
     }
 
     #[test]

@@ -195,9 +195,11 @@ fn tombstone(event: &ChangedRemoteFile) -> RemoteSessionFile {
     }
 }
 
-/// 只对 BI 清单中有确切内容摘要的活动页与表做比对。未列出的本地扩展仍由扫描器处理。
+/// 会话中只有清单里的活动页与表可入图，避免把崩溃残留或已删除的副本当作页面。
+/// 其他本地扩展（如脚本）仍由扫描器处理。
 /// 在扫描阶段第一次读文件时核对字节，避免两次读到不同版本，也避免每次刷新重读整个镜像。
 pub(crate) struct MirrorReader<'a> {
+    active: HashSet<&'a str>,
     deleted: BTreeSet<&'a str>,
     pending: std::cell::RefCell<BTreeMap<std::path::PathBuf, &'a RemoteSessionFile>>,
 }
@@ -205,7 +207,15 @@ pub(crate) struct MirrorReader<'a> {
 impl<'a> MirrorReader<'a> {
     pub(crate) fn new(root: &Path, manifest: &'a SessionManifest) -> Result<Self> {
         let mut pending = BTreeMap::new();
+        let mut active = HashSet::new();
         for f in &manifest.files {
+            if !f.deleted {
+                anyhow::ensure!(
+                    active.insert(f.source_path.as_str()),
+                    "DIFF_REFRESH_PATH_CONFLICT: multiple active files at {}",
+                    f.source_path
+                );
+            }
             if !f.deleted
                 && f.hash.is_some()
                 && (f.source_path.ends_with(".spg") || f.source_path.ends_with(".tbl"))
@@ -214,6 +224,7 @@ impl<'a> MirrorReader<'a> {
             }
         }
         Ok(Self {
+            active,
             pending: pending.into(),
             deleted: manifest
                 .files
@@ -250,6 +261,10 @@ impl<'a> MirrorReader<'a> {
 }
 
 impl crate::scanner::indexer::VerifiedMirror for MirrorReader<'_> {
+    fn includes(&self, logical_path: &str) -> bool {
+        !(logical_path.ends_with(".spg") || logical_path.ends_with(".tbl"))
+            || self.active.contains(logical_path)
+    }
     fn complete(&self) -> bool {
         self.pending.borrow().is_empty()
     }

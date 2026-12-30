@@ -1786,6 +1786,7 @@ pub(crate) struct PendingScan<'a> {
 
 /// 受清单约束的会话镜像。扫描使用同一批字节，写图前确认所有活动文件都已核验。
 pub(crate) trait VerifiedMirror: DocumentProvider {
+    fn includes(&self, logical_path: &str) -> bool;
     fn complete(&self) -> bool;
     fn confirms_empty(&self, previous: &HashMap<String, FileState>) -> bool;
 }
@@ -1801,6 +1802,30 @@ impl ProjectIndexer {
     /// 仅做本地路径发现，不读取文件内容。
     pub fn discover_files(project_dir: &Path) -> Result<Vec<PathBuf>> {
         Self::discover_sources(project_dir, false).map(|found| found.files)
+    }
+
+    /// 会话镜像中未登记的页和表可能是一次中断同步的残留。过滤必须早于构造
+    /// 名称目录和引用关系，否则即使没有为它们建节点，其他页面也会指向它们。
+    fn scan_inputs(
+        project_dir: &Path,
+        bound: bool,
+        mirror: Option<&dyn VerifiedMirror>,
+    ) -> Result<DiscoveredFiles> {
+        let mut found = Self::discover_sources(project_dir, bound)?;
+        if let Some(mirror) = mirror {
+            found
+                .files
+                .retain(|p| mirror.includes(&logical_path_of(p, project_dir)));
+            found.unusable.retain(|f| mirror.includes(&f.logical_path));
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn mirror_files(
+        project_dir: &Path,
+        mirror: &dyn VerifiedMirror,
+    ) -> Result<Vec<PathBuf>> {
+        Ok(Self::scan_inputs(project_dir, true, Some(mirror))?.files)
     }
 
     /// 发现本次扫描的文件。脚本只有绑定项目的扫描才读：未绑定的扫描按文件增量改图，
@@ -2560,7 +2585,7 @@ impl ProjectIndexer {
         let prev_states = backend.store().load_file_states()?;
 
         let DiscoveredFiles { files, unusable } =
-            Self::discover_sources(project_dir, ownership_enabled)?;
+            Self::scan_inputs(project_dir, ownership_enabled, mirror)?;
         // 目录写错、没挂载上时一个文件也找不到；照「全部删除」处理会清空整张图还报成功
         if project_binding.is_some() && files.is_empty() {
             if let Some(damage) = backend.damage() {
@@ -3051,14 +3076,7 @@ impl ProjectIndexer {
     /// M58.3 复核返修：调用方须先把它们挂到 commit 的 scanner 载荷上
     /// （可与 pending 累积合并），再 persist，保证与图同事务落库。
     pub fn prepare(project_dir: &Path, db_path: &Path) -> Result<PreparedIndexUpdate> {
-        Self::prepare_internal(
-            project_dir,
-            db_path,
-            None,
-            &LocalStorageProvider,
-            None,
-            |_| false,
-        )
+        Self::prepare_internal(project_dir, db_path, None, None, None)
     }
 
     /// 按稳定项目绑定准备 ownership 候选图，供 session/diff-refresh 生产路径使用。
@@ -3067,14 +3085,7 @@ impl ProjectIndexer {
         db_path: &Path,
         project_binding: &ProjectBinding,
     ) -> Result<PreparedIndexUpdate> {
-        Self::prepare_internal(
-            project_dir,
-            db_path,
-            Some(project_binding),
-            &LocalStorageProvider,
-            None,
-            |_| false,
-        )
+        Self::prepare_internal(project_dir, db_path, Some(project_binding), None, None)
     }
 
     /// 会话刷新在同一次文件读取上核对远端镜像摘要，不另读一份可能已经变动的源文件。
@@ -3082,9 +3093,8 @@ impl ProjectIndexer {
         project_dir: &Path,
         db_path: &Path,
         project_binding: Option<&ProjectBinding>,
-        provider: &dyn DocumentProvider,
+        mirror: Option<&dyn VerifiedMirror>,
         pending: Option<&PendingScan<'_>>,
-        confirm_empty: impl FnOnce(&HashMap<String, FileState>) -> bool,
     ) -> Result<PreparedIndexUpdate> {
         // M59-3 C2：diff-refresh 候选 prepare 还没接线 grafeo（PreparedIndexUpdate
         // 内嵌 GraphDB 候选图，属 diff-refresh 通路范围，不是 C2）。
@@ -3117,13 +3127,14 @@ impl ProjectIndexer {
         };
 
         let DiscoveredFiles { files, unusable } =
-            Self::discover_sources(project_dir, ownership_enabled)?;
+            Self::scan_inputs(project_dir, ownership_enabled, mirror)?;
         // 与普通扫描一样，不能因为挂载暂时消失就准备删除整图。会话同步可根据清单
         // 确认真正的全量删除，或先丢弃这一候选并修复缺失文件。
         if ownership_enabled
             && files.is_empty()
             && !prev_states.is_empty()
-            && !confirm_empty(prev_states)
+            && !mirror
+                .is_some_and(|source| !source.complete() || source.confirms_empty(prev_states))
         {
             anyhow::bail!(
                 "GRAPH_PROJECT_EMPTY: no metadata files found in {} for {} indexed files",
@@ -3131,6 +3142,10 @@ impl ProjectIndexer {
                 prev_states.len()
             );
         }
+        let provider: &dyn DocumentProvider = match mirror {
+            Some(source) => source,
+            None => &LocalStorageProvider,
+        };
         let (mut plan, unreadable) =
             Self::diff_sources(&files, prev_states, project_dir, provider)?;
 
