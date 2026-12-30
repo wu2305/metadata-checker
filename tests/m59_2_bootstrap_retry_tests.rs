@@ -913,3 +913,205 @@ fn bad_spg_is_skipped_and_retried_until_fixed() {
     let advanced = second.checkpoint.clone().expect("修复轮必须推进水位");
     assert_eq!(durable_checkpoint(&db_path, &binding), Some(advanced));
 }
+
+/// 上次镜像写成功、候选图落盘失败。重启看到的远端快照仍完全相同。
+/// 删除没有新内容可投递；只改名时新内容的 hash 也与旧值相同。
+fn replay_path_change_after_failed_commit(rename: bool) {
+    let tag = if rename {
+        "rename-only-retry"
+    } else {
+        "delete-only-retry"
+    };
+    let table = good_table(&["order_id", "amount"]);
+    let (manager, dir, manifest, db, binding) = setup_bootstrap_session(tag, &table);
+    let old = "field:data/tables/orders.tbl|amount";
+    let new = "field:data/tables/moved.tbl|amount";
+    let snapshot = || {
+        let mut files = vec![active_info("file-a", "proj/app/page_a.spg", "1", 900)];
+        if rename {
+            files.push(active_info(
+                "file-t",
+                "proj/data/tables/moved.tbl",
+                "2",
+                1000,
+            ));
+        }
+        let provider = QueuedProvider::new();
+        if rename {
+            provider.push("data/tables/moved.tbl", "file-t", "2", &table);
+        }
+        (SnapshotTransport::new(files), provider)
+    };
+    let (transport, provider) = snapshot();
+    let mut first = build_orchestrator(
+        manager.clone(),
+        &dir,
+        manifest,
+        transport,
+        provider,
+        &binding,
+    );
+    first.set_one_shot_mode(true);
+    first.set_persist_fn(Box::new(|_, _| Err(anyhow!("stop before commit"))));
+    let error = first.refresh_once().unwrap_err();
+    assert!(format!("{error:#}").contains("stop before commit"));
+    drop(first);
+    assert!(durable_checkpoint(&db, &binding).is_none());
+    assert!(field_present(&db, &binding, old));
+    let (transport, provider) = snapshot();
+    let manifest = manager.read_manifest("s1").unwrap();
+    let mut second = build_orchestrator(manager, &dir, manifest, transport, provider, &binding);
+    second.set_one_shot_mode(true);
+    second.refresh_once().unwrap();
+    drop(second);
+    assert!(durable_checkpoint(&db, &binding).is_some());
+    assert!(
+        !field_present(&db, &binding, old),
+        "水位已推进，旧路径仍在图里"
+    );
+    assert_eq!(field_present(&db, &binding, new), rename);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+#[test]
+fn bootstrap_reconciles_a_delete_after_a_failed_graph_commit() {
+    replay_path_change_after_failed_commit(false)
+}
+
+#[test]
+fn bootstrap_reconciles_a_content_preserving_rename_after_a_failed_graph_commit() {
+    replay_path_change_after_failed_commit(true)
+}
+
+/// 远端只改了页面，本地镜像里未改名、未改版本的表却已丢失或被同长度的其他表替换。
+/// 校验恢复必须早于候选发布，不能把表误报成远端删除，或把本地污染当作服务器内容。
+#[test]
+fn a_page_edit_does_not_publish_a_missing_or_replaced_mirror_table() {
+    let table = good_table(&["order_id", "amount"]);
+    let impostor = good_table(&["order_id", "copied"]);
+    assert_eq!(table.len(), impostor.len());
+    for replacement in [None, Some(impostor.as_str())] {
+        let (manager, dir, manifest, db, binding) = setup_bootstrap_session("mirror-drift", &table);
+        let path = project_mirror_root(&dir).join("data/tables/orders.tbl");
+        if let Some(content) = replacement {
+            std::fs::write(&path, content).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let transport = SnapshotTransport::new(vec![
+            active_info("file-a", "proj/app/page_a.spg", "2", 1000),
+            active_info("file-t", "proj/data/tables/orders.tbl", "1", 900),
+        ]);
+        let provider = PathProvider::new();
+        let content = provider.handle();
+        content
+            .borrow_mut()
+            .insert("data/tables/orders.tbl".into(), table.clone());
+        content.borrow_mut().insert(
+            "app/page_a.spg".into(),
+            page_with_dwtable("Page changed", "src_a", "$DATA:/orders.tbl"),
+        );
+        let mut orch = build_orchestrator(manager, &dir, manifest, transport, provider, &binding);
+        orch.set_one_shot_mode(true);
+        orch.refresh_once().unwrap();
+        drop(orch);
+        assert!(field_present(
+            &db,
+            &binding,
+            "field:data/tables/orders.tbl|amount"
+        ));
+        assert!(!field_present(
+            &db,
+            &binding,
+            "field:data/tables/orders.tbl|copied"
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), table);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+}
+
+/// 只有本地镜像丢失时不能删图；服务器明确通知所有文件已删除时允许按清单清空。
+#[test]
+fn losing_the_whole_mirror_is_distinct_from_deleting_the_last_remote_file() {
+    let table = good_table(&["order_id", "amount"]);
+    for deleted in [false, true] {
+        let (manager, dir, manifest, db, binding) = setup_bootstrap_session("empty-mirror", &table);
+        let root = project_mirror_root(&dir);
+        std::fs::remove_dir_all(&root).unwrap();
+        let active = if deleted {
+            vec![]
+        } else {
+            vec![
+                active_info("file-a", "proj/app/page_a.spg", "1", 1000),
+                active_info("file-t", "proj/data/tables/orders.tbl", "1", 900),
+            ]
+        };
+        let provider = PathProvider::new();
+        let content = provider.handle();
+        content
+            .borrow_mut()
+            .insert("data/tables/orders.tbl".into(), table.clone());
+        content.borrow_mut().insert(
+            "app/page_a.spg".into(),
+            page_with_dwtable("Page A", "src_a", "$DATA:/orders.tbl"),
+        );
+        let mut orch = build_orchestrator(
+            manager,
+            &dir,
+            manifest,
+            SnapshotTransport::new(active),
+            provider,
+            &binding,
+        );
+        orch.set_one_shot_mode(true);
+        orch.refresh_once().unwrap();
+        drop(orch);
+        assert!(durable_checkpoint(&db, &binding).is_some());
+        assert_eq!(
+            field_present(&db, &binding, "field:data/tables/orders.tbl|amount"),
+            !deleted
+        );
+        assert_eq!(root.join("app/page_a.spg").exists(), !deleted);
+        assert_eq!(root.join("data/tables/orders.tbl").exists(), !deleted);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+}
+
+/// 修复缓存时服务器已经换版，应保留旧图和旧水位，不能把另一个版本登记为已入图。
+#[test]
+fn mirror_repair_cannot_race_a_new_server_revision() {
+    let (manager, dir, manifest, db, binding) =
+        setup_bootstrap_session("mirror-race", &good_table(&["amount"]));
+    let path = project_mirror_root(&dir).join("data/tables/orders.tbl");
+    std::fs::remove_file(&path).unwrap();
+    let transport = SnapshotTransport::new(vec![
+        active_info("file-a", "proj/app/page_a.spg", "1", 1000),
+        active_info("file-t", "proj/data/tables/orders.tbl", "1", 900),
+    ]);
+    let provider = PathProvider::new();
+    provider
+        .handle()
+        .borrow_mut()
+        .insert("data/tables/orders.tbl".into(), good_table(&["future"]));
+    let mut orch = build_orchestrator(manager, &dir, manifest, transport, provider, &binding);
+    orch.set_one_shot_mode(true);
+    let err = orch.refresh_once().unwrap_err();
+    assert!(
+        format!("{err:#}").contains("DIFF_REFRESH_MIRROR_CHANGED"),
+        "{err:#}"
+    );
+    drop(orch);
+    assert!(!path.exists());
+    assert!(durable_checkpoint(&db, &binding).is_none());
+    assert!(field_present(
+        &db,
+        &binding,
+        "field:data/tables/orders.tbl|amount"
+    ));
+    assert!(!field_present(
+        &db,
+        &binding,
+        "field:data/tables/orders.tbl|future"
+    ));
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}

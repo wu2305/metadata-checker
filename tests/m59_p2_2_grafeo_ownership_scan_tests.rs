@@ -1423,3 +1423,21 @@ fn lossy_names_do_not_coalesce_with_a_valid_page_or_each_other() {
     }
     std::fs::remove_dir_all(pair.project.parent().unwrap()).expect("cleanup");
 }
+
+/// 目录临时为空时，带项目绑定的候选准备与正式扫描都必须保留旧图。
+#[test]
+fn an_empty_local_source_cannot_be_prepared_as_deletion_of_the_project() {
+    let pair = Pair::new("empty-prepare");
+    let path = "data/tables/a.tbl";
+    pair.write(path, &table_json("a", &["id"]));
+    pair.redb_scan_with_diagnostics();
+    pair.remove(path);
+    let error = ProjectIndexer::prepare_for_project(&pair.project, &pair.redb_path, &pair.binding)
+        .err()
+        .expect("不能生成删光全部文件的候选图");
+    assert!(error.to_string().contains("GRAPH_PROJECT_EMPTY"));
+    let graph = GraphDB::open_readonly_with_ownership(&pair.redb_path, &pair.binding).unwrap();
+    assert!(graph.get_node("model:data/tables/a.tbl").is_some());
+    drop(graph);
+    std::fs::remove_dir_all(pair.project.parent().unwrap()).unwrap();
+}

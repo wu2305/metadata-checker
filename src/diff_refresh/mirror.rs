@@ -18,6 +18,7 @@ use crate::session::manifest::{RemoteSessionFile, SessionManifest};
 use crate::session::sync::{
     StagedText, checked_relative_path, hash_text, mirror_matches, project_mirror_root,
 };
+use crate::storage_provider::{DocumentFileMetadata, DocumentProvider, LocalDocumentProvider};
 
 /// mirror 差量应用统计。
 ///
@@ -172,5 +173,76 @@ fn tombstone(event: &ChangedRemoteFile) -> RemoteSessionFile {
         hash: None,
         indexed_hash: None,
         deleted: true,
+    }
+}
+
+/// 只对 BI 清单中有确切内容摘要的活动页与表做比对。未列出的本地扩展仍由扫描器处理。
+/// 在扫描阶段第一次读文件时核对字节，避免两次读到不同版本，也避免每次刷新重读整个镜像。
+pub(super) struct MirrorReader<'a> {
+    pending: std::cell::RefCell<BTreeMap<std::path::PathBuf, &'a RemoteSessionFile>>,
+}
+
+impl<'a> MirrorReader<'a> {
+    pub(super) fn new(root: &Path, manifest: &'a SessionManifest) -> Result<Self> {
+        let mut pending = BTreeMap::new();
+        for f in &manifest.files {
+            if !f.deleted
+                && f.hash.is_some()
+                && (f.source_path.ends_with(".spg") || f.source_path.ends_with(".tbl"))
+            {
+                pending.insert(root.join(checked_relative_path(&f.source_path)?), f);
+            }
+        }
+        Ok(Self {
+            pending: pending.into(),
+        })
+    }
+
+    pub(super) fn complete(&self) -> bool {
+        self.pending.borrow().is_empty()
+    }
+
+    /// 恢复丢失、截断或被本地编辑过的缓存。只接受本轮清单已确认的版本，
+    /// 若服务器已变化则交回下一轮重新拉取事件，不让候选图越过水位。
+    pub(super) fn repair(self, project: &str, provider: &dyn RemoteSessionProvider) -> Result<()> {
+        let mut writes = Vec::new();
+        for (path, file) in self.pending.into_inner() {
+            let file_ref = RemoteFileRef::try_new(project, &file.source_path, file.file_id.clone())
+                .map_err(|e| anyhow!("invalid session mirror path: {e}"))?;
+            let content = provider
+                .fetch_metafile_content(&file_ref)
+                .with_context(|| format!("failed to restore mirror file {}", file.source_path))?;
+            anyhow::ensure!(
+                Some(hash_text(&content.raw_text)) == file.hash,
+                "DIFF_REFRESH_MIRROR_CHANGED: {}",
+                file.source_path
+            );
+            writes.push(StagedText::new(&path, &content.raw_text)?);
+        }
+        for write in writes {
+            write.install()?;
+        }
+        Ok(())
+    }
+}
+
+impl DocumentProvider for MirrorReader<'_> {
+    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>> {
+        let content = LocalDocumentProvider.read_bytes(path)?;
+        let mut pending = self.pending.borrow_mut();
+        if let Some(file) = pending.get(path) {
+            let text = std::str::from_utf8(&content)?;
+            anyhow::ensure!(
+                Some(hash_text(text)) == file.hash,
+                "DIFF_REFRESH_MIRROR_CHANGED: {}",
+                file.source_path
+            );
+            pending.remove(path);
+        }
+        Ok(content)
+    }
+
+    fn metadata(&self, path: &Path) -> Result<DocumentFileMetadata> {
+        LocalDocumentProvider.metadata(path)
     }
 }

@@ -3027,7 +3027,7 @@ impl ProjectIndexer {
     /// M58.3 复核返修：调用方须先把它们挂到 commit 的 scanner 载荷上
     /// （可与 pending 累积合并），再 persist，保证与图同事务落库。
     pub fn prepare(project_dir: &Path, db_path: &Path) -> Result<PreparedIndexUpdate> {
-        Self::prepare_internal(project_dir, db_path, None)
+        Self::prepare_internal(project_dir, db_path, None, &LocalStorageProvider, |_| false)
     }
 
     /// 按稳定项目绑定准备 ownership 候选图，供 session/diff-refresh 生产路径使用。
@@ -3036,13 +3036,22 @@ impl ProjectIndexer {
         db_path: &Path,
         project_binding: &ProjectBinding,
     ) -> Result<PreparedIndexUpdate> {
-        Self::prepare_internal(project_dir, db_path, Some(project_binding))
+        Self::prepare_internal(
+            project_dir,
+            db_path,
+            Some(project_binding),
+            &LocalStorageProvider,
+            |_| false,
+        )
     }
 
-    fn prepare_internal(
+    /// 会话刷新在同一次文件读取上核对远端镜像摘要，不另读一份可能已经变动的源文件。
+    pub(crate) fn prepare_internal(
         project_dir: &Path,
         db_path: &Path,
         project_binding: Option<&ProjectBinding>,
+        provider: &dyn DocumentProvider,
+        confirm_empty: impl FnOnce(&HashMap<String, FileState>) -> bool,
     ) -> Result<PreparedIndexUpdate> {
         // M59-3 C2：diff-refresh 候选 prepare 还没接线 grafeo（PreparedIndexUpdate
         // 内嵌 GraphDB 候选图，属 diff-refresh 通路范围，不是 C2）。
@@ -3070,9 +3079,21 @@ impl ProjectIndexer {
 
         let DiscoveredFiles { files, unusable } =
             Self::discover_sources(project_dir, ownership_enabled)?;
-        let provider = LocalStorageProvider;
+        // 与普通扫描一样，不能因为挂载暂时消失就准备删除整图。会话同步可根据清单
+        // 确认真正的全量删除，或先丢弃这一候选并修复缺失文件。
+        if ownership_enabled
+            && files.is_empty()
+            && !prev_states.is_empty()
+            && !confirm_empty(&prev_states)
+        {
+            anyhow::bail!(
+                "GRAPH_PROJECT_EMPTY: no metadata files found in {} for {} indexed files",
+                project_dir.display(),
+                prev_states.len()
+            );
+        }
         let (mut plan, unreadable) =
-            Self::diff_sources(&files, &prev_states, project_dir, &provider)?;
+            Self::diff_sources(&files, &prev_states, project_dir, provider)?;
 
         let discovered: HashSet<String> = files
             .iter()
@@ -3112,20 +3133,14 @@ impl ProjectIndexer {
             ledgers: contributions,
             failures: parse_failures,
             scanner_entries,
-        } = ScanSources::new(
-            project_dir,
-            &provider,
-            &prev_states,
-            &plan.dirty,
-            unreadable,
-        )?
-        .contributions(
-            &files,
-            unusable,
-            project_binding,
-            &catalog,
-            &scanner_entries_before,
-        )?;
+        } = ScanSources::new(project_dir, provider, &prev_states, &plan.dirty, unreadable)?
+            .contributions(
+                &files,
+                unusable,
+                project_binding,
+                &catalog,
+                &scanner_entries_before,
+            )?;
         let mut prepare_conflicts: Vec<crate::ownership::OwnershipConflict> = Vec::new();
         let (parsed_nodes, removed_edge_keys, dirty_edges) = if ownership_enabled {
             // 与 `scan_store_body` 同一道判据：ownership 开启而没有账本是状态

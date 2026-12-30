@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 
-use super::mirror::apply_changeset_to_mirror;
+use super::mirror::{MirrorReader, apply_changeset_to_mirror};
 use super::source::MetaFilesChangeSource;
 use super::tick::run_tick_loop_with_hooks;
 use super::types::{DiffRefreshCheckpoint, MetaFilesWatermark, SourceCursor};
@@ -291,7 +291,11 @@ impl DiffRefreshOrchestrator {
 
         // 2. 空 ChangeSet：不写 graph，但首次 bootstrap 需落 checkpoint
         //    以避免下次 tick 重新全量 bootstrap（P2 修复）
-        if changeset.change_count == 0 {
+        // 无持久化水位时，清单可能已登记改名或删除，图却在上次提交前中断。
+        // 只有镜像和图也相符才走空轮捷径。已有水位的普通空轮仍然不读源文件。
+        if changeset.change_count == 0
+            && (current_checkpoint.is_some() || !self.bootstrap_needs_rebuild()?)
+        {
             let coverage = self
                 .runtime
                 .read_model
@@ -411,12 +415,47 @@ impl DiffRefreshOrchestrator {
         // 4. prepare candidate graph（不写盘）
         let stage = Instant::now();
         let prepared = if let Some(project_binding) = self.runtime.project_binding.as_ref() {
-            ProjectIndexer::prepare_for_project(
-                &project_mirror_root(&self.session_dir),
-                &self.graph_db_path,
-                project_binding,
-            )
-            .context("prepare candidate ownership graph")?
+            let root = project_mirror_root(&self.session_dir);
+            let prepare = |reader: &MirrorReader<'_>| {
+                ProjectIndexer::prepare_internal(
+                    &root,
+                    &self.graph_db_path,
+                    Some(project_binding),
+                    reader,
+                    |previous| {
+                        // 若活动文件仍待核验，下面必须丢弃候选并重取。真正的空图
+                        // 只有每个旧文件都收到删除记录时才允许提交。
+                        if !reader.complete() {
+                            return true;
+                        }
+                        let deleted: HashSet<_> = self
+                            .manifest
+                            .files
+                            .iter()
+                            .filter(|file| file.deleted)
+                            .map(|file| file.source_path.as_str())
+                            .collect();
+                        previous.keys().all(|path| deleted.contains(path.as_str()))
+                    },
+                )
+                .context("prepare candidate ownership graph")
+            };
+            let reader = MirrorReader::new(&root, &self.manifest)?;
+            let candidate = prepare(&reader)?;
+            if reader.complete() {
+                candidate
+            } else {
+                // 只允许恢复一次。第一份候选尚未发布，连同它的删除和诊断一并丢弃。
+                drop(candidate);
+                reader.repair(&self.manifest.project_ref, self.provider.as_ref())?;
+                let retry = MirrorReader::new(&root, &self.manifest)?;
+                let repaired = prepare(&retry)?;
+                anyhow::ensure!(
+                    retry.complete(),
+                    "DIFF_REFRESH_MIRROR_CHANGED: retry did not match the session manifest"
+                );
+                repaired
+            }
         } else {
             // legacy runtime 仅保留给旧低层测试/迁移前调用；生产 session runtime 必须绑定。
             ProjectIndexer::prepare(&project_mirror_root(&self.session_dir), &self.graph_db_path)
@@ -607,6 +646,22 @@ impl DiffRefreshOrchestrator {
             (Some(pending), Some(durable)) => Some(max_checkpoint(pending, durable)),
             (None, None) => None,
         }
+    }
+
+    /// 首次 bootstrap 即使没有远端事件，也可能还欠一次本地图提交。
+    fn bootstrap_needs_rebuild(&self) -> Result<bool> {
+        if self.runtime.project_binding.is_none() {
+            return Ok(false);
+        }
+        let root = project_mirror_root(&self.session_dir);
+        let states = self.runtime.graph.load_file_states()?;
+        let reader = MirrorReader::new(&root, &self.manifest)?;
+        if !root.exists() {
+            return Ok(!reader.complete() || !states.is_empty());
+        }
+        let files = ProjectIndexer::discover_files(&root)?;
+        let plan = ProjectIndexer::diff_file_states(&files, &states, &root, &reader)?;
+        Ok(!reader.complete() || !plan.dirty.is_empty() || !plan.deleted.is_empty())
     }
 
     /// 清理 pending 状态。
