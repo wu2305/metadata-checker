@@ -50,11 +50,18 @@ fn action_settings(object: &mut Map<String, Value>) {
         kind,
         Some("resetData" | "submitData" | "newData" | "loadData" | "validateData")
     );
+    let row_action = matches!(kind, Some("copyDataTo" | "updateData" | "deleteData"));
+    let deleting = kind == Some("deleteData");
     let draft_submit = kind == Some("submitData") && On::Checked.matches(object.get("saveDraft"));
     let draft_copy =
         kind == Some("copyDataTo") && object.get("saveDraft") == Some(&Value::Bool(true));
     let range = object.get(if submit { "submitRange" } else { "dataRange" });
     let by_key = On::Is("primaryKey").matches(range);
+    let unused_selector = row_action
+        && matches!(
+            range.and_then(Value::as_str),
+            None | Some("currentRow" | "resultset" | "primaryKey" | "all")
+        );
     if submit {
         match range.and_then(Value::as_str) {
             // BI 暂存只对选中的组件调用 collectDraft；按数据集提交时组件集合为空。
@@ -74,6 +81,14 @@ fn action_settings(object: &mut Map<String, Value>) {
             }
             _ => {}
         }
+    }
+    // 脱离勾选/高亮范围后，旧的行组件不再参与取数。删除只针对行，不对列赋值。
+    if unused_selector {
+        object.remove("dataComponent");
+    }
+    if deleting {
+        object.remove("fieldValues");
+        object.remove("insertFieldValues");
     }
     if !by_key {
         object.remove("primaryKeyFieldValues");

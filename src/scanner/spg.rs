@@ -386,7 +386,8 @@ impl<'a> SubmitFields<'a> {
     fn of_action(&self, host: &SpgComponent, action: &SpgAction) -> Vec<&str> {
         let dialog = || {
             let mut around = self.with_ancestors(&host.id);
-            around.find(|component| component.component_type == "dialog")
+            let found = around.find(|component| component.component_type == "dialog")?;
+            self.names.registered_dialog(&found.id)
         };
         let submitting = action.action_type == "submitData";
         let roots: Option<Vec<&str>> = match action.submit_range.as_deref() {
@@ -408,13 +409,8 @@ impl<'a> SubmitFields<'a> {
                     .filter_map(|id| self.names.component(id))
                     .collect(),
             ),
-            Some("dialog") => Some(
-                dialog()
-                    .map(|found| found.id.as_str())
-                    .into_iter()
-                    .collect(),
-            ),
-            _ => dialog().map(|found| vec![found.id.as_str()]),
+            Some("dialog") => Some(dialog().into_iter().collect()),
+            _ => dialog().map(|id| vec![id]),
         };
         if roots.is_none() && (!submitting || self.blocked.is_empty()) {
             return self.all();
@@ -2144,6 +2140,9 @@ pub(super) fn process_parsed_page(
                     }
                 }
                 "updateData" | "insertData" | "deleteData" => {
+                    if references.missing_rows(&comp.id, &action.id) {
+                        continue;
+                    }
                     if let Some(ref data_set) = action.data_set {
                         for (field_name, field_value, value_type) in &action.field_values {
                             let ud_meta = serde_json::json!({

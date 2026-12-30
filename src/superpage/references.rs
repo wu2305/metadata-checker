@@ -16,7 +16,7 @@ use super::page_names::PageNames;
 use super::{ActionEnabled, NON_COMPONENT_CONTAINER_KEYS, SuperPageMetadata};
 use crate::ui_sources::expression;
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// 整个值是数据源 id 的属性。
 const SOURCE_KEYS: [&str; 6] = [
@@ -188,6 +188,8 @@ pub struct PageReferences {
     pub found: Vec<PageReference>,
     /// 要等表的列清单可用才能展开的同名复制。
     copies: Vec<SameFieldCopy>,
+    /// 行组件确定不存在时，平台在取字段和写入前结束。按组件和动作实例分别记录。
+    missing_rows: HashMap<String, HashSet<String>>,
     pub unresolved: Vec<UnresolvedName>,
     /// 读过的全部文字的位置。
     read: HashSet<String>,
@@ -203,6 +205,12 @@ struct SameFieldCopy {
 }
 
 impl PageReferences {
+    pub(crate) fn missing_rows(&self, host: &str, action: &str) -> bool {
+        self.missing_rows
+            .get(host)
+            .is_some_and(|ids| ids.contains(action))
+    }
+
     pub(crate) fn expand_copies<'a>(
         &mut self,
         fields: impl Fn(&str) -> Option<&'a crate::ui_sources::ModelFields>,
@@ -579,6 +587,7 @@ impl<'v> Collector<'v> {
         {
             return;
         }
+        let mut missing_rows = false;
         if key == "actions"
             && let (Some(owner), Some(action)) = (&outer.owner, text("id"))
         {
@@ -587,8 +596,39 @@ impl<'v> Collector<'v> {
                 action: action.to_string(),
             });
             scope.action = Some(object);
-            self.field_writes(object, path, &scope);
-            self.key_reads(object, path, &scope);
+            if matches!(
+                scope.action_type(),
+                "copyDataTo" | "updateData" | "deleteData"
+            ) && matches!(text("dataRange"), Some("checked" | "highlight"))
+            {
+                let id = text("dataComponent").unwrap_or_default();
+                // 表达式或非常规配置没有静态结论。未填、空串和已删除组件才是确定的空范围。
+                let literal = object
+                    .get("dataComponent")
+                    .is_none_or(|v| v.is_null() || v.is_string())
+                    && !id.starts_with('=')
+                    && !id.contains("${");
+                missing_rows = literal && (id.is_empty() || self.names.component(id).is_none());
+                if missing_rows {
+                    self.result
+                        .missing_rows
+                        .entry(owner.component().to_owned())
+                        .or_default()
+                        .insert(action.to_owned());
+                    // 非空 id 会走下面的普通组件诊断。
+                    if id.is_empty() {
+                        self.unresolved(
+                            &format!("{path}.dataComponent"),
+                            "a checked or highlighted row needs a dataComponent".into(),
+                            &scope,
+                        );
+                    }
+                }
+            }
+            if !missing_rows {
+                self.field_writes(object, path, &scope);
+                self.key_reads(object, path, &scope);
+            }
         } else if !NON_COMPONENT_CONTAINER_KEYS.contains(&key)
             && let (Some(id), Some(_)) = (text("id"), text("type"))
             && self.names.has_instance(id)
@@ -612,6 +652,15 @@ impl<'v> Collector<'v> {
             }
         }
         for (name, child) in object {
+            // 目标模型和字段赋值都不能成为写入证据。动作本身、条件及缺失的组件诊断仍保留。
+            if missing_rows
+                && matches!(
+                    name.as_str(),
+                    "dataSet" | "targetDataSetId" | "fieldValues" | "insertFieldValues"
+                )
+            {
+                continue;
+            }
             // `value` 装的是不是表达式由并列的 `valueType` 说明；动作链接的 `data`、条件样式的
             // 规则和条形图标的取值恒为表达式。
             let is_expression = match name.as_str() {

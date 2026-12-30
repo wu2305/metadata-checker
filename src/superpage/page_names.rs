@@ -4,7 +4,7 @@
 //! `list.column`）在平台里的完整 id 是 `<所属组件>.<id>`，表达式写 `list1.column1.value`；
 //! 不同列表可以各有一个 `column1`，只有连同所属组件才认得出是哪一个。
 
-use super::{SuperPageMetadata, references::ReferenceTarget};
+use super::{SpgComponent, SuperPageMetadata, references::ReferenceTarget};
 use std::collections::{HashMap, HashSet};
 
 /// 类型不带点的部分：移动列表的字段与按钮、宫格的格子。
@@ -20,7 +20,43 @@ pub(crate) fn is_part(component_type: &str) -> bool {
     component_type.contains('.') || PART_TYPES.contains(&component_type)
 }
 
+/// addToComponentsMap 先递归普通子组件，再递归部件。同一层两类混排时，
+/// 直接按 JSON 顺序登记会让相同的完整名称指向错误实例。
+fn register<'a>(
+    components: &'a [SpgComponent],
+    unique: bool,
+    mut visit: impl FnMut(&'a SpgComponent),
+) {
+    // 未编号的旧页面可能出现父子同名，不能按这个 id 反查后代。
+    if !unique || !components.iter().any(|c| is_part(&c.component_type)) {
+        components.iter().for_each(visit);
+        return;
+    }
+    let mut stack = Vec::new();
+    let mut children = HashMap::<&str, Vec<&SpgComponent>>::new();
+    for component in components.iter().rev() {
+        if let Some(owner) = component.parent_id.as_deref() {
+            children.entry(owner).or_default().push(component);
+        } else {
+            stack.push(component);
+        }
+    }
+    while let Some(component) = stack.pop() {
+        visit(component);
+        if let Some(kids) = children.remove(component.id.as_str()) {
+            for part in [true, false] {
+                stack.extend(
+                    kids.iter()
+                        .copied()
+                        .filter(|c| is_part(&c.component_type) == part),
+                );
+            }
+        }
+    }
+}
+
 pub(crate) struct PageNames<'v> {
+    originals: &'v HashMap<String, String>,
     sources: Declared<'v>,
     components: HashMap<String, &'v str>,
     instances: HashSet<&'v str>,
@@ -68,29 +104,41 @@ impl<'v> PageNames<'v> {
     pub(crate) fn new(meta: &'v SuperPageMetadata) -> Self {
         let mut parts = HashMap::new();
         let mut components = HashMap::new();
-        let mut instances = HashSet::new();
-        // 加载已保存页面走 addToComponentsMap(canvas)，不传设计器复制时的 checkId。
-        // 普通组件按大写 id 后登记者覆盖前者；部件只在所属组件下解析。
-        for component in &meta.components {
-            let id = component.id.as_str();
-            instances.insert(id);
-            let written = meta
-                .original_component_ids
-                .get(id)
-                .map_or(id, String::as_str);
-            if let Some(owner) = &component.parent_id
-                && is_part(&component.component_type)
-            {
-                parts.insert((owner.as_str(), written.to_lowercase()), id);
-            } else {
-                components.insert(written.to_uppercase(), id);
-            }
-        }
+        let instances: HashSet<_> = meta.components.iter().map(|c| c.id.as_str()).collect();
+        let originals = &meta.original_component_ids;
+        let raw = |id: &'v str| originals.get(id).map_or(id, String::as_str);
+        // 加载已保存页面不传设计器的 checkId。相同的完整 id 后登记覆盖前者。
+        // 所属组件同名时，先前登记的其他列仍在表中；表达式逐层取部件则看实际所属实例。
+        let mut qualified = HashMap::<&str, String>::new();
+        register(
+            &meta.components,
+            instances.len() == meta.components.len(),
+            |component| {
+                let id = component.id.as_str();
+                let written = raw(id);
+                let full = if let Some(owner) = component.parent_id.as_deref()
+                    && is_part(&component.component_type)
+                {
+                    parts.insert((owner, written.to_lowercase()), id);
+                    let parent = qualified
+                        .get(owner)
+                        .map_or_else(|| raw(owner), String::as_str);
+                    let path = format!("{parent}.{written}");
+                    let upper = path.to_uppercase();
+                    qualified.insert(id, path);
+                    upper
+                } else {
+                    written.to_uppercase()
+                };
+                components.insert(full, id);
+            },
+        );
         let mut param_names = Declared::default();
         for param in meta.params.iter().filter(|param| !param.name.is_empty()) {
             param_names.add(&param.name, &param.id);
         }
         Self {
+            originals,
             sources: meta.sources.iter().map(|s| s.id.as_str()).collect(),
             components,
             instances,
@@ -136,13 +184,12 @@ impl<'v> PageNames<'v> {
 
     /// 整个文字是一个组件的 id，可以带上所属组件。
     pub(crate) fn component(&self, written: &str) -> Option<&'v str> {
-        // 动作属性存的是完整 id。文件中确实有带点的 id 时不再拆成部件路径。
-        if let Some(id) = self.components.get(&written.to_uppercase()).copied() {
-            return Some(id);
-        }
-        let chain: Vec<&str> = written.split('.').collect();
-        let (id, rest) = self.component_of(&chain)?;
-        rest.is_empty().then_some(id)
+        self.components.get(&written.to_uppercase()).copied()
+    }
+
+    /// 提交和校验会把最近对话框的原始 id 再交给 builder.getComponent。
+    pub(crate) fn registered_dialog(&self, id: &str) -> Option<&'v str> {
+        self.component(self.originals.get(id).map_or(id, String::as_str))
     }
 
     /// `owner` 里名为 `part` 的部分。

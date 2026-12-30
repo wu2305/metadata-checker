@@ -1495,3 +1495,165 @@ fn controlled_components_and_resets_never_fall_back_to_generated_ids() {
             .any(|s| s.starts_with("ActionReads "))
     );
 }
+
+/// 平台先取勾选行或高亮行。即使另一个动作写同一列，也不能替找不到行的动作补写入边。
+#[test]
+fn row_actions_need_a_real_selector_and_delete_never_assigns_fields() {
+    let project = Project::new("row-selector");
+    let mut content = page(json!([
+        {"id":"grid","type":"list","dataSet":"model1"},
+        {"id":"grid","type":"list","dataSet":"model1"},
+        button(json!([
+            {"id":"update","actionType":"updateData","saveDraft":true,"dataSet":"model2",
+             "dataRange":"checked","dataComponent":"GRID","insertOrUpdate":true,
+             "fieldValues":[{"name":"total","value":11,"valueType":"constant"}],
+             "insertFieldValues":[{"name":"owner","value":22,"valueType":"constant"}]},
+            {"id":"copy","actionType":"copyDataTo","saveDraft":true,"sourceDataSetId":"model1",
+             "targetDataSetId":"model2","dataRange":"highlight","dataComponent":"GRID",
+             "importSameFields":true,"moreFields":true,
+             "fieldValues":[{"name":"total","value":"amount","valueType":"sourceDatasetField"}]},
+            {"id":"delete","actionType":"deleteData","saveDraft":true,"dataSet":"model2",
+             "dataRange":"highlight","dataComponent":"GRID",
+             "fieldValues":[{"name":"total","value":"param1","valueType":"exp"}]},
+            {"id":"independent","actionType":"updateData","dataSet":"model2",
+             "dataComponent":"grid","fieldValues":[{"name":"total","value":1,"valueType":"constant"}]},
+            {"id":"absent","actionType":"deleteData","dataSet":"model2","dataRange":"checked"}
+        ]))
+    ]));
+    let active = |id: &str| {
+        project
+            .links(&action(id))
+            .into_iter()
+            .filter(|s| {
+                s.starts_with("ActionWrites ")
+                    || s.starts_with("FieldWrite ")
+                    || s.starts_with("ActionReads comp:")
+                    || s.starts_with("ActionReads field:")
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    for target in ["GRID", "grid@2", "missing", "", "grid", "grid@2"] {
+        for a in content["canvas"]["components"][2]["actions"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .take(3)
+        {
+            a["dataComponent"] = json!(target);
+        }
+        project.write(PAGE, &content);
+        project.scan();
+        for id in ["update", "copy", "delete"] {
+            let links = active(id);
+            if target.eq_ignore_ascii_case("grid") {
+                assert!(links.contains("ActionReads comp:grid@2"), "{id} {links:?}");
+                assert!(links.contains("ActionWrites model:model2"));
+                assert!(links.contains("ActionWrites model:data/tables/archive.tbl"));
+                assert_eq!(
+                    links.contains("FieldWrite field:model2.total"),
+                    id != "delete"
+                );
+                assert_eq!(
+                    links.contains("FieldWrite field:data/tables/archive.tbl|total"),
+                    id != "delete"
+                );
+                assert_eq!(links.contains("FieldWrite field:model2.id"), id == "copy");
+                assert_eq!(
+                    links.contains("ActionReads field:model1.amount"),
+                    id == "copy"
+                );
+                assert_eq!(
+                    links.contains("FieldWrite field:model2.owner"),
+                    id == "update"
+                );
+                assert!(!links.contains("ActionReads field:param1"));
+            } else {
+                assert!(links.is_empty(), "{id} {target} {links:?}");
+                assert!(
+                    project
+                        .diagnostics()
+                        .iter()
+                        .any(|(_, d)| d.contains("dataComponent"))
+                );
+            }
+        }
+        assert!(active("absent").is_empty());
+        assert!(active("independent").contains("FieldWrite field:model2.total"));
+        assert!(
+            !active("independent")
+                .iter()
+                .any(|s| s.starts_with("ActionReads comp:"))
+        );
+    }
+}
+
+/// 加载已保存的组件树时，平台按完整 id 登记部件；重复的所属组件只覆盖自己的完整 id。
+#[test]
+fn qualified_targets_survive_replacing_the_owner_and_literal_collisions() {
+    let project = Project::new("qualified-parts");
+    let mut content = page(json!([
+        {"id":"rows","type":"list","components":[{"type":"list.column","id":"col"}]},
+        {"id":"rows","type":"list","components":[{"type":"list.column","id":"other"}]},
+        button(json!([{"id":"go","actionType":"showComponent","targetComponent":["ROWS.COL"]}]))
+    ]));
+    let check = |page: &Value, target: &str| {
+        project.write(PAGE, page);
+        project.scan();
+        assert_eq!(
+            project.links(&action("go")),
+            set(&[&format!("ActionControlsComponent comp:{target}")])
+        );
+    };
+    check(&content, "col");
+    let literal = json!({"id":"rows.col","type":"label"});
+    content["canvas"]["components"]
+        .as_array_mut()
+        .unwrap()
+        .push(literal.clone());
+    check(&content, "rows.col");
+    let items = content["canvas"]["components"].as_array_mut().unwrap();
+    items.pop();
+    items.insert(0, literal);
+    check(&content, "col");
+    content["canvas"]["components"][2]["components"][0]["id"] = json!("col");
+    check(&content, "col@2");
+}
+
+/// 最近的对话框来自按钮所在位置，收集字段前平台用对话框的原 id 再查一次组件表。
+#[test]
+fn implicit_dialog_uses_the_last_registration_of_its_original_name() {
+    let project = Project::new("dialog-reregister");
+    let dialog = |name: &str, field: &str, host: &str| {
+        json!({
+            "id":name,"type":"dialog","components":[
+                {"id":"x","type":"input","submitField":field},
+                {"type":"button","id":host,"actions":[
+                    {"id":"default","actionType":"submitData","saveDraft":true},
+                    {"id":"explicit","actionType":"submitData","submitRange":"dialog","saveDraft":true}
+                ]}
+            ]
+        })
+    };
+    let a = dialog("edit", "model1.amount", "a");
+    let b = dialog("EDIT", "model2.total", "b");
+    let c = dialog("edit@2", "model1.id", "c");
+    for (nodes, expected) in [
+        (json!([a, b, c]), "model2.total"),
+        (json!([b, a, c]), "model1.amount"),
+        (json!([a, a, b, c]), "model2.total"),
+    ] {
+        project.write(PAGE, &page(nodes));
+        project.scan();
+        for (host, field) in [("a", expected), ("b", expected), ("c", "model1.id")] {
+            for id in ["default", "explicit"] {
+                let owner = format!("action:{PAGE}|{host}|{id}");
+                let cols: BTreeSet<_> = project
+                    .links(&owner)
+                    .into_iter()
+                    .filter(|s| s.starts_with("FieldWrite field:model"))
+                    .collect();
+                assert_eq!(cols, set(&[&format!("FieldWrite field:{field}")]));
+            }
+        }
+    }
+}
