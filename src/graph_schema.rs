@@ -964,7 +964,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         producers: &[
             producer(
                 SPG,
-                "A component with properties.submitField of the form model.field: Component -> Model through add_model_write_with_scope (which also adds the field-level FieldWrite edge).",
+                "A submitField names model.field or a column of the nearest component dataSet. The model id is case sensitive. The column is checked against the available field list. A disabled or unresolved binding produces no write. A valid binding also adds a FieldWrite edge.",
             ),
             producer(
                 SPG_REFERENCES,

@@ -1845,3 +1845,93 @@ fn form_validation_and_draft_collection_have_independent_gates() {
         assert!(project.action_fields(id, "ActionWrites").is_empty(), "{id}");
     }
 }
+
+/// 短列名从自身/最近的已声明数据集编译，列名不分大小写。改动表列也要撤销已经不能编译的绑定。
+#[test]
+fn short_submit_fields_bind_to_the_closest_dataset_and_follow_column_edits() {
+    let project = Project::new("short-submit");
+    let mut content = page(json!([
+        {"id":"left","type":"panel","dataSet":"model1","components":[
+            {"id":"inner","type":"panel","components":[
+                {"id":"x","type":"input","submitField":"ID"},
+                {"id":"absolute","type":"input","submitField":"model1.AMOUNT"}]}]},
+        {"id":"right","type":"panel","dataSet":"model2","components":[
+            {"id":"x","type":"input","submitField":"id"}]},
+        {"id":"orphan","type":"input","submitField":"id"},
+        {"id":"case","type":"input","submitField":"MODEL1.id"},
+        {"id":"no","type":"input","submitData":false,"submitField":"model1.status"},
+        button(json!([
+            {"id":"save","actionType":"submitData","submitRange":"component","submitComponent":["left"]},
+            {"id":"other","actionType":"submitData","submitRange":"component","submitComponent":["x"]},
+            {"id":"invalid","actionType":"submitData","submitRange":"component","submitComponent":["case","orphan","no"]}
+        ]))
+    ]));
+    let ids = |model: &str, table: &str| {
+        set(&[
+            &format!("field:{model}.id"),
+            &format!("field:data/tables/{table}.tbl|id"),
+        ])
+    };
+    let amount = set(&["field:model1.amount", "field:data/tables/orders.tbl|amount"]);
+    let check = |model: &str, table: &str, has_amount: bool| {
+        let expected = if has_amount {
+            ids(model, table).union(&amount).cloned().collect()
+        } else {
+            ids(model, table)
+        };
+        for op in ["ActionWrites", "ActionValidates"] {
+            assert_eq!(project.action_fields("save", op), expected, "{op}");
+            assert_eq!(project.action_fields("other", op), ids("model2", "archive"));
+            assert!(project.action_fields("invalid", op).is_empty());
+        }
+        assert_eq!(
+            project
+                .links(&component("x"))
+                .into_iter()
+                .filter_map(|s| s.strip_prefix("FieldWrite ").map(String::from))
+                .collect::<BTreeSet<_>>(),
+            ids(model, table)
+        );
+        assert_eq!(
+            project
+                .links(&component("absolute"))
+                .contains("FieldWrite field:model1.amount"),
+            has_amount
+        );
+        for id in ["case", "orphan", "no"] {
+            assert!(
+                !project
+                    .links(&component(id))
+                    .iter()
+                    .any(|s| s.starts_with("FieldWrite ")),
+                "{id}"
+            );
+        }
+    };
+    project.write(PAGE, &content);
+    project.scan();
+    check("model1", "orders", true);
+    content["canvas"]["components"][0]["components"][0]["dataSet"] = json!("model2");
+    project.write(PAGE, &content);
+    project.scan();
+    check("model2", "archive", true);
+    for present in [false, true] {
+        let mut dimensions = vec![json!({"name":"id","dbfield":"id"})];
+        if present {
+            dimensions.push(json!({"name":"amount","dbfield":"amount"}));
+        }
+        project.write(
+            "data/tables/orders.tbl",
+            &json!({"dimensions":dimensions,"properties":{}}),
+        );
+        project.scan();
+        check("model2", "archive", present);
+        assert_eq!(
+            project
+                .diagnostics()
+                .iter()
+                .any(|(_, d)| d.contains("has no column AMOUNT")),
+            !present
+        );
+    }
+}

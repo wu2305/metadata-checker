@@ -261,7 +261,7 @@ impl PageReferences {
 }
 
 impl PageReferences {
-    /// 组件除 `submitField` 之外写入的 `(组件 id, 数据源, 列)`。
+    /// 组件写入的 `(组件 id, 数据源, 列)`。
     pub fn component_writes(&self) -> impl Iterator<Item = (&str, &str, &str)> {
         self.found.iter().filter_map(|reference| {
             match (&reference.owner, &reference.target, reference.usage) {
@@ -535,6 +535,8 @@ struct Scope<'v> {
     owner: Option<ReferenceOwner>,
     /// 外层最近的、声明了数据集的组件所用的数据源；裸名称是它的字段。
     data_set: Option<&'v str>,
+    /// compileSubmitField 只从组件的 dataSet 及其上层继承，不读取 source、dimension。
+    submit_model: Option<&'v str>,
     /// 所在的动作；组件属性里为空。
     action: Option<&'v Map<String, Value>>,
     /// 正在读 `itemFilter` 时，选项的来源。
@@ -647,6 +649,32 @@ impl<'v> Collector<'v> {
                     None
                 }
             });
+            // getModel 按完整 id 精确匹配；getField 才在模型内部忽略大小写。
+            let model = |id: &str| self.names.source(id).filter(|&found| found == id);
+            scope.submit_model = text("dataSet").and_then(model).or(outer.submit_model);
+            if let Some(field) = text("submitField").filter(|f| !f.is_empty())
+                && object.get("submitData") != Some(&Value::Bool(false))
+            {
+                let (source, column) = match field.split_once('.') {
+                    Some((name, column)) => (model(name), column),
+                    None => (scope.submit_model, field),
+                };
+                let path = format!("{path}.submitField");
+                if let Some(source) = source.filter(|_| !column.is_empty()) {
+                    self.push(
+                        model_field(source, column),
+                        ReferenceUse::Write,
+                        ("submitField", field, &path),
+                        &scope,
+                    );
+                } else {
+                    self.unresolved(
+                        &path,
+                        format!("no declared data set for submitField '{field}'"),
+                        &scope,
+                    );
+                }
+            }
             if let Some(source) = own_data_set {
                 self.component_writes(object, source, path, &scope);
             }
@@ -865,7 +893,7 @@ impl<'v> Collector<'v> {
 
     fn text(&mut self, text: &str, key: &str, path: &str, scope: &Scope<'v>) {
         self.result.read.insert(path.to_string());
-        if self.written.contains(path) {
+        if key == "submitField" || self.written.contains(path) {
             return;
         }
         let place = (key, text, path);
@@ -894,8 +922,8 @@ impl<'v> Collector<'v> {
             let detail = format!("data source of '{text}' is not declared on this page");
             return self.unresolved(path, detail, scope);
         }
-        // 表单提交到的字段是写入，刷新的数据源是加载，都由主流程连边。
-        if key == "submitField" || (key == "models" && scope.action_type() == "refreshModels") {
+        // 刷新的数据源是加载，由主流程连边。
+        if key == "models" && scope.action_type() == "refreshModels" {
             return;
         }
         if key == "responseToVarName" && self.names.param(text).is_none() {
@@ -962,7 +990,6 @@ impl<'v> Collector<'v> {
     /// 必须指向数据源的属性，却写了本页没有声明的 id。
     fn names_undeclared_source(&self, key: &str, text: &str) -> bool {
         let source = match key {
-            "submitField" => text.split('.').next().unwrap_or(text),
             // `dimension` 也可以装别的内容；刷新动作用 `all` 表示全部数据源
             _ if SOURCE_KEYS.contains(&key) && key != "dimension" && text != "all" => text,
             _ => return false,

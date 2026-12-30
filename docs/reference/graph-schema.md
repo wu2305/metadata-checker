@@ -317,7 +317,7 @@ A component writes a model field: the one its submitField names, or one of the c
   - `source_field` (string): The property that names the column, on the columns of upload, signature and rich-text components.
   - `json_path` (string): Where in the page JSON that property is.
 - produced by:
-  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A component with properties.submitField of the form model.field: Component -> Model through add_model_write_with_scope (which also adds the field-level FieldWrite edge).
+  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A submitField names model.field or a column of the nearest component dataSet. The model id is case sensitive. The column is checked against the available field list. A disabled or unresolved binding produces no write. A valid binding also adds a FieldWrite edge.
   - `scanner/spg/references.rs::link_references`: The columns of its dataSet that an upload component writes (fileId, fileName, fileSize, modifyTime, fileContent and each moreFields[].name), a richtextinput with attachUploadEnable (the same properties, for its attachments) or a signinput (contentField, modifyTimeField): one edge per property. source_field says which property names the column.
 - when absent: Only components with a submitField, and upload, richtextinput and signinput components with a dataSet, produce it.
 

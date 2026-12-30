@@ -243,6 +243,15 @@ fn link_reference(
 ) -> Result<()> {
     let page = scope.page;
     let from = reference.owner.node_id(page);
+    if reference.key == "submitField"
+        && let ReferenceOwner::Component(id) = &reference.owner
+        && let ReferenceTarget::Model {
+            source,
+            field: Some(column),
+        } = &reference.target
+    {
+        return super::link_submit_field(graph, &from, id, source, column, scope);
+    }
     let is_action = matches!(reference.owner, ReferenceOwner::Action { .. });
     let writes = reference.usage == ReferenceUse::Write;
     let edge_type = match (&reference.target, is_action) {

@@ -373,7 +373,9 @@ impl<'a> SubmitFields<'a> {
                 skipped_parts.insert(id);
             }
             if component.submit_data != Some(false) {
-                if let Some(field) = component.properties.get("submitField") {
+                if settings.is_none()
+                    && let Some(field) = component.properties.get("submitField")
+                {
                     fields.push((id, Cow::Borrowed(field.as_str())));
                 }
                 let columns = columns.remove(id).unwrap_or_default();
@@ -1418,6 +1420,27 @@ fn add_model_read_with_scope(
     link_model_reference(graph, from_id, model, field, edge_types, &edge_meta, scope)
 }
 
+/// 普通输入的列绑定和旧全局图沿用相同的元数据契约。
+fn link_submit_field(
+    graph: &mut dyn GraphWriteStore,
+    owner: &str,
+    component: &str,
+    model: &str,
+    field: &str,
+    scope: &PageScope<'_>,
+) -> Result<()> {
+    let meta = serde_json::json!({
+        "reason": format!("Component '{component}' binds submitField to model '{model}'"),
+        "actor_kind": "component",
+        "actor_id": component,
+        "operation": "Writes",
+        "target_model": model,
+        "target_field": field,
+        "source_expr": format!("{model}.{field}"),
+    });
+    add_model_write_with_scope(graph, owner, model, field, EdgeType::Writes, meta, scope)
+}
+
 /// 添加从 from_id 写入 model.field 的关系边。
 fn add_model_write_with_scope(
     graph: &mut dyn GraphWriteStore,
@@ -1616,13 +1639,28 @@ pub(super) fn process_parsed_page(
             counts,
         )?;
     }
+    let custom_fields = custom_fields(&meta.raw);
+    // 有权威列清单且编译失败时，诊断仍保留，组件及动作都不再对这列产生写入。
+    // 暂时取不到清单的外部表仍保留逻辑绑定。
+    references.found.retain(|reference| {
+        if reference.key == "submitField"
+            && let crate::superpage::references::ReferenceTarget::Model {
+                source,
+                field: Some(field),
+            } = &reference.target
+            && sources.column(source, field) == Column::Missing
+        {
+            return custom_fields.contains(&format!("{source}.{field}"));
+        }
+        true
+    });
     references.expand_copies(|id| sources.fields_of(id));
     let scope = PageScope {
         page: &page_key,
         local_models: &local_models,
         sources: &sources,
         source_paths: &source_path_map,
-        custom_fields: custom_fields(&meta.raw),
+        custom_fields,
         params: meta.params.iter().map(|p| (p.id.as_str(), p)).collect(),
         enabled: identity_mode.page_local(),
     };
@@ -2061,35 +2099,14 @@ pub(super) fn process_parsed_page(
         }
     }
 
-    // Process submitField writes (implicit writes from component bindings)
-    for comp in &meta.components {
-        let comp_id = format!("comp:{}|{}", rel_path.replace("\\", "/"), comp.id);
-
-        if let Some(submit_field) = comp.properties.get("submitField") {
-            let parts: Vec<&str> = submit_field.split('.').collect();
-            if parts.len() >= 2 {
-                let model = parts[0];
-                let field = parts[1..].join(".");
-
-                let submit_meta = serde_json::json!({
-                    "reason": format!("Component '{}' binds submitField to model '{}'", comp.id, model),
-                    "actor_kind": "component",
-                    "actor_id": comp.id,
-                    "operation": "Writes",
-                    "target_model": model,
-                    "target_field": field,
-                                    "source_expr": format!("{}.{}", model, field),
-                    "source_expr": format!("{}.{}", model, field),
-                });
-                add_model_write_with_scope(
-                    graph,
-                    &comp_id,
-                    model,
-                    &field,
-                    EdgeType::Writes,
-                    submit_meta,
-                    &scope,
-                )?;
+    // 项目图的表单绑定和其他组件写入统一从引用表取。旧全局图仍读取原有完整字段名。
+    if !scope.enabled {
+        for comp in &meta.components {
+            if let Some(field) = comp.properties.get("submitField")
+                && let Some((model, column)) = field.split_once('.')
+            {
+                let id = format!("comp:{}|{}", scope.page, comp.id);
+                link_submit_field(graph, &id, &comp.id, model, column, &scope)?;
             }
         }
     }
