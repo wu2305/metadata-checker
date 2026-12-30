@@ -171,6 +171,18 @@ fn seed_file(
     .expect("seed mirror file");
 }
 
+fn scan_baseline(session_dir: &Path, db_path: &Path, manifest: &mut SessionManifest) {
+    // 先确认基线全部解析成功。只同步镜像不再代表已提交到图。
+    let scan = ProjectIndexer::scan_with_diagnostics(&project_mirror_root(session_dir), db_path)
+        .expect("initial scan");
+    assert!(scan.parse_failures.is_empty());
+    assert_eq!(scan.report.indexed, manifest.files.len());
+    for file in &mut manifest.files {
+        file.indexed_hash.clone_from(&file.hash);
+    }
+    manifest.graph_db_path = db_path.to_string_lossy().to_string();
+}
+
 /// 完整 session 初始状态：mirror 两页 + graph + manifest 落盘。
 fn setup_session(name: &str) -> (SessionManager, PathBuf, SessionManifest, PathBuf) {
     let root = test_root(name);
@@ -205,8 +217,7 @@ fn setup_session(name: &str) -> (SessionManager, PathBuf, SessionManifest, PathB
         TABLE1_V1,
     );
     let db_path = session_dir.join("graph.redb");
-    ProjectIndexer::scan(&project_mirror_root(&session_dir), &db_path).expect("initial scan");
-    manifest.graph_db_path = db_path.to_string_lossy().to_string();
+    scan_baseline(&session_dir, &db_path, &mut manifest);
     manager.write_manifest(&manifest).expect("write manifest");
     (manager, session_dir, manifest, db_path)
 }
@@ -522,8 +533,7 @@ fn m54_diff_refresh_orchestrator_bootstrap_empty_changeset_is_not_durable_persis
     );
 
     let db_path = session_dir.join("graph.redb");
-    ProjectIndexer::scan(&project_mirror_root(&session_dir), &db_path).expect("initial scan");
-    manifest.graph_db_path = db_path.to_string_lossy().to_string();
+    scan_baseline(&session_dir, &db_path, &mut manifest);
     manager.write_manifest(&manifest).expect("write manifest");
 
     let source = FixtureMetaFilesChangeSource::from_json_str(
@@ -605,8 +615,7 @@ fn m54_diff_refresh_orchestrator_bootstrap_initializes_checkpoint() {
         PAGE_A_V1,
     );
     let db_path = session_dir.join("graph.redb");
-    ProjectIndexer::scan(&project_mirror_root(&session_dir), &db_path).expect("initial scan");
-    manifest.graph_db_path = db_path.to_string_lossy().to_string();
+    scan_baseline(&session_dir, &db_path, &mut manifest);
     manager.write_manifest(&manifest).expect("write manifest");
 
     let mut provider = StubProvider::new();

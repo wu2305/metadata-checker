@@ -218,12 +218,20 @@ pub fn sync_project_from_remote_with_filter(
 )> {
     let session_dir = manager.session_dir(session_id);
     let mut manifest = manager.read_manifest(session_id)?;
+    anyhow::ensure!(
+        manifest.project_ref == project_ref,
+        "GRAPH_PROJECT_BINDING_MISMATCH: session belongs to a different project"
+    );
 
     let remote_files = provider
         .list_metafiles(project_ref)
         .with_context(|| format!("failed to list metafiles for project {}", project_ref))?;
 
     for entry in &remote_files {
+        anyhow::ensure!(
+            entry.project_ref == project_ref,
+            "GRAPH_PROJECT_BINDING_MISMATCH: file belongs to a different project"
+        );
         validate_remote_entry(entry)?;
     }
 
@@ -739,13 +747,22 @@ pub fn refresh_session_from_remote(
     // 读取或创建 session
     let _manifest = match manager.read_manifest(&session_id) {
         Ok(m) => m,
-        Err(_) if create_if_missing => manager.create_session(
-            &session_id,
-            &remote_server,
-            &project_ref,
-            &project_name,
-            "remote",
-        )?,
+        Err(err)
+            if create_if_missing
+                && err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                && fs::symlink_metadata(manager.manifest_path(&session_id))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            manager.create_session(
+                &session_id,
+                &remote_server,
+                &project_ref,
+                &project_name,
+                "remote",
+            )?
+        }
         Err(e) => return Err(e),
     };
 
@@ -859,6 +876,79 @@ mod tests {
         }
     }
 
+    /// 自动创建会话只能在没有清单时生效。解析失败、串号、串项目都不能动已有文件。
+    #[test]
+    fn session_bad_or_foreign_manifest_cannot_be_reinitialized_during_refresh() {
+        for condition in ["truncated", "session", "project"] {
+            let root = test_root(condition);
+            let manager = SessionManager::new(&root);
+            let mut initial = manager
+                .create_session("s1", "https://bi.test", "proj", "proj", "remote")
+                .unwrap();
+            let path = manager.manifest_path("s1");
+            match condition {
+                "truncated" => fs::write(&path, "{").unwrap(),
+                "session" => {
+                    initial.session_id = "s2".into();
+                    fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+                }
+                _ => {
+                    initial.project_ref = "different".into();
+                    manager.write_manifest(&initial).unwrap();
+                }
+            }
+            let before = fs::read(&path).unwrap();
+            let mut provider = InMemoryRemoteSessionProvider::new();
+            register_project(&mut provider);
+            add_page(&mut provider, "app/ok.spg", "a", "1", false, "{}");
+            let result = refresh_session_from_remote(
+                &provider,
+                &manager,
+                options_for_session(&root.join("live.redb")),
+            );
+            assert!(result.is_err(), "清单不对仍然重新同步 {condition}");
+            assert_eq!(fs::read(path).unwrap(), before);
+            assert!(!manager.manifest_path("s2").exists());
+            assert!(
+                !project_mirror_root(&manager.session_dir("s1"))
+                    .join("app/ok.spg")
+                    .exists()
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    /// 用户把镜像中的一个文件移走而局部同步只请求另一页，必须拒绝删除未同步页面。
+    #[test]
+    fn session_filtered_refresh_cannot_drop_a_missing_unsynced_page() {
+        let root = test_root("missing-unsynced");
+        let db = root.join("live.redb");
+        let manager = SessionManager::new(&root);
+        let mut provider = InMemoryRemoteSessionProvider::new();
+        register_project(&mut provider);
+        let good = r#"{"canvas":{"id":"root","type":"canvas"}}"#;
+        for path in ["app/a.spg", "app/b.spg"] {
+            add_page(&mut provider, path, path, "1", false, good);
+        }
+        refresh_session_from_remote(&provider, &manager, options_for_session(&db)).unwrap();
+        fs::remove_file(project_mirror_root(&manager.session_dir("s1")).join("app/b.spg")).unwrap();
+        let mut option = options_for_session(&db);
+        option.filter = Some(SessionRefreshFilter {
+            source_path: Some("app/a.spg".into()),
+            current_source_path: None,
+            module: None,
+            file_id: None,
+        });
+        let error = refresh_session_from_remote(&provider, &manager, option).unwrap_err();
+        assert!(format!("{error:#}").contains("DIFF_REFRESH_MIRROR_CHANGED"));
+        let graph = crate::graph::GraphDB::open_readonly_with_ownership(
+            &db,
+            &ProjectBinding::new("proj").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(graph.load_file_states().unwrap().len(), 2);
+        let _ = fs::remove_dir_all(root);
+    }
     /// 同时提交一好一坏两页。只有成功入图的版本可免于重试，下一轮修好即收敛。
     #[test]
     fn session_receipt_is_issued_only_for_files_in_the_published_graph() {

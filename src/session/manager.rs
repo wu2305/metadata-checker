@@ -74,8 +74,10 @@ impl SessionManager {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create manifest dir {}", parent.display()))?;
         }
-        let json = serde_json::to_vec_pretty(manifest)?;
-        fs::write(&path, json)
+        // 整份确认记录通过同目录替换发布。读者不会在写到一半时看到截断的 JSON。
+        let json = serde_json::to_string_pretty(manifest)?;
+        super::sync::StagedText::new(&path, &json)?
+            .install()
             .with_context(|| format!("failed to write session manifest {}", path.display()))?;
         Ok(())
     }
@@ -84,10 +86,14 @@ impl SessionManager {
     pub fn read_manifest(&self, session_id: &str) -> Result<SessionManifest> {
         validate_session_id(session_id)?;
         let path = self.manifest_path(session_id);
-        let bytes = fs::read(&path)
+        let bytes = crate::storage_provider::read_regular(&path)
             .with_context(|| format!("failed to read session manifest {}", path.display()))?;
-        let manifest = serde_json::from_slice(&bytes)
+        let manifest: SessionManifest = serde_json::from_slice(&bytes)
             .with_context(|| format!("failed to parse session manifest {}", path.display()))?;
+        anyhow::ensure!(
+            manifest.session_id == session_id,
+            "SESSION_ID_MISMATCH: manifest does not belong to session {session_id}"
+        );
         Ok(manifest)
     }
 
