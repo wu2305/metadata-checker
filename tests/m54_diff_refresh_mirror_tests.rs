@@ -546,3 +546,67 @@ fn a_different_file_cannot_supply_the_bytes_for_an_active_event() {
         let _ = fs::remove_dir_all(root);
     }
 }
+
+/// 穷举三个文件的所有路径排列、同毫秒事件的所有顺序、有无旧路径提示，随后重放。
+/// a 与 b 的内容相同，c 保持原内容。只看文件个数和摘要集合不足以判断改名归属。
+#[test]
+fn replaying_three_way_moves_is_independent_of_event_order() {
+    const PERMS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let paths = ["app/a.spg", "app/b.spg", "app/c.spg"];
+    let ids = ["one", "two", "three"];
+    let old = ["shared", "shared", "stable"];
+    let new = ["shared", "new", "stable"];
+    for targets in PERMS {
+        for order in PERMS {
+            for hint in [false, true] {
+                let root = test_root("permutations");
+                let mut manifest = make_manifest();
+                let mut provider = CountingProvider::new();
+                for i in 0..3 {
+                    seed_file(&root, &mut manifest, paths[i], ids[i], "1", old[i]);
+                    provider.register(paths[targets[i]], ids[i], "2", new[i]);
+                }
+                for file in &mut manifest.files {
+                    file.indexed_hash.clone_from(&file.hash);
+                }
+                let events = order.map(|i| {
+                    active_event(
+                        &format!("active:{}:2", ids[i]),
+                        ids[i],
+                        paths[targets[i]],
+                        hint.then_some(paths[i]),
+                        777,
+                    )
+                });
+                for pass in 0..2 {
+                    let report = apply(&root, &mut manifest, events.to_vec(), &provider).unwrap();
+                    if pass == 1 {
+                        assert_eq!(report.unchanged, 3);
+                    }
+                    assert_eq!(manifest.files.len(), 3);
+                    for i in 0..3 {
+                        let path = paths[targets[i]];
+                        let file = manifest_record(&manifest, path).unwrap();
+                        assert_eq!(file.file_id.as_deref(), Some(ids[i]));
+                        assert_eq!(file.revision.as_deref(), Some("2"));
+                        assert_eq!(mirror_read(&root, path), new[i]);
+                        assert!(!file.deleted);
+                        assert_eq!(
+                            file.needs_index_retry(),
+                            targets[i] != i || new[i] != old[i],
+                            "路径 {targets:?} 顺序 {order:?} 提示 {hint} 重放 {pass} 文件 {i}"
+                        );
+                    }
+                }
+                let _ = fs::remove_dir_all(root);
+            }
+        }
+    }
+}
