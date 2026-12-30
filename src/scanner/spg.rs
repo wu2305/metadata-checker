@@ -1378,9 +1378,13 @@ struct PhysicalNodes {
 fn ensure_referenced_nodes(
     graph: &mut dyn GraphWriteStore,
     model: &str,
-    column: &str,
+    field: &str,
+    writing: bool,
     scope: &PageScope<'_>,
 ) -> Result<ReferencedNodes> {
+    // 自定义公式、参数和筛选条件也从这里入图。统一解析原始写法，避免同时建立
+    // 以显示名命名的悬空列和以 dbfield 命名的真实列。
+    let column = scope.column(model, field, writing);
     let model_path = scope.model_path(model);
     let model_id = scope.model_id(model)?;
     let field_id = match column {
@@ -1451,8 +1455,8 @@ fn link_model_reference(
     if scope.rejects(model) {
         return Ok(());
     }
-    let column = scope.column(model, field, field_edge_type == EdgeType::FieldWrite);
-    let nodes = ensure_referenced_nodes(graph, model, column, scope)?;
+    let writing = field_edge_type == EdgeType::FieldWrite;
+    let nodes = ensure_referenced_nodes(graph, model, field, writing, scope)?;
     let mut link = |to: &str, edge_type: &EdgeType, name: &str| {
         add_edge_with_meta(
             graph,

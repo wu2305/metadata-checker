@@ -213,6 +213,34 @@ fn component_properties_link_to_the_fields_they_name() {
     );
 }
 
+/// 页面公式按显示名或大小写变体读列。只修改表时，页面也要跟着切换到新列。
+#[test]
+fn source_expressions_follow_the_declared_column_across_table_edits() {
+    let project = Project::new("source-column");
+    project.write(DETAIL, &detail_page(json!([])));
+    let condition = format!("cond:{DETAIL}|model1#customFields.CALC_1#0");
+    for column in ["AMOUNT", "ORDER_SUM", "AMOUNT"] {
+        let mut orders = table(&["amount", "customer", "status"]);
+        orders["dimensions"][0]["dbfield"] = json!(column);
+        project.write("data/tables/orders.tbl", &orders);
+        project.scan();
+        let local = format!("field:{DETAIL}|model1.{column}");
+        let physical = format!("field:data/tables/orders.tbl|{column}");
+        let rows = project.rows(&format!(
+            "MATCH (c:Node)-[:DependsOn]->(f:Node)-[:FieldAlias]->(t:Node) \
+             WHERE c.id = '{condition}' RETURN f.id, t.id"
+        ));
+        assert_eq!(rows, vec![vec![json!(local), json!(physical)]]);
+        let ids = project.node_ids("field:");
+        for invalid in ["amount", "AMOUNT", "ORDER_SUM"] {
+            if invalid != column {
+                assert!(!ids.contains(&format!("field:{DETAIL}|model1.{invalid}")));
+                assert!(!ids.contains(&format!("field:data/tables/orders.tbl|{invalid}")));
+            }
+        }
+    }
+}
+
 #[test]
 fn filter_conditions_link_to_fields() {
     let project = Project::new("filters");

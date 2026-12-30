@@ -144,12 +144,7 @@ pub(super) fn link_condition(
         let nodes = match target {
             ReferenceTarget::Model { source, field } => {
                 let field = field.as_deref().unwrap_or_default();
-                let nodes = ensure_referenced_nodes(
-                    graph,
-                    source,
-                    scope.column(source, field, false),
-                    scope,
-                )?;
+                let nodes = ensure_referenced_nodes(graph, source, field, false, scope)?;
                 let own = nodes.field_id.into_iter().chain([nodes.model_id]);
                 own.chain(dimension_column_nodes(graph, target, scope)?)
                     .collect()

@@ -46,7 +46,7 @@ fn write_expression(
         SourceRole::AutoSort(component) => ("AutoSort", "Sort", format!("autoSort.{component}")),
     };
     // 只为传参数或自定义字段声明的数据源，此前可能还没有节点
-    let owner = ensure_referenced_nodes(graph, source, "", scope)?.model_id;
+    let owner = ensure_referenced_nodes(graph, source, "", false, scope)?.model_id;
     let local = format!("{source}#{place}#0");
     let id = format!("cond:{}|{local}", scope.page);
     let symbols: Vec<&str> = expression
@@ -141,7 +141,7 @@ fn write_expression(
         nodes.push(match target {
             ReferenceTarget::Model { source, field } => match field {
                 Some(field) => {
-                    let nodes = ensure_referenced_nodes(graph, source, field, scope)?;
+                    let nodes = ensure_referenced_nodes(graph, source, field, false, scope)?;
                     nodes.field_id.unwrap_or(nodes.model_id)
                 }
                 None => scope.model_id(source)?,
