@@ -3,9 +3,6 @@
 use metadata_checker::output::AiOutput;
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-
-static CLI_LOCK: Mutex<()> = Mutex::new(());
 
 /// ============================================================
 /// ============================================================
@@ -38,13 +35,20 @@ struct SnapshotCase {
 }
 
 /// 运行 CLI 命令并返回 stdout
-fn run_cli(args: &[&str]) -> String {
-    let _guard = CLI_LOCK.lock().unwrap();
+fn run_cli(args: &[&str], db_path: &Path) -> String {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_metadata-checker"));
     let cmd_output = std::process::Command::new(&bin)
         .args(args)
+        .arg("--graph-db-path")
+        .arg(db_path)
         .output()
         .expect("Failed to run metadata-checker binary");
+    assert!(
+        cmd_output.status.success(),
+        "快照查询失败 {args:?}，{} {}",
+        String::from_utf8_lossy(&cmd_output.stdout),
+        String::from_utf8_lossy(&cmd_output.stderr)
+    );
     String::from_utf8(cmd_output.stdout).expect("Invalid UTF-8")
 }
 
@@ -182,7 +186,7 @@ fn normalize_ai_output(output: &AiOutput) -> serde_json::Value {
 }
 
 /// 执行一个 case 并返回规范化输出
-fn execute_case(case: &SnapshotCase) -> serde_json::Value {
+fn execute_case(case: &SnapshotCase, db_path: &Path) -> serde_json::Value {
     let project_dir = "tests/fixtures/test_project";
     let args: Vec<String> = match case.command_kind.as_str() {
         "query-page-logic" => vec![
@@ -219,36 +223,33 @@ fn execute_case(case: &SnapshotCase) -> serde_json::Value {
         _ => panic!("unknown command_kind: {}", case.command_kind),
     };
 
-    let raw_output = run_cli(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+    let raw_output = run_cli(
+        &args.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        db_path,
+    );
     let ai: AiOutput = serde_json::from_str(&raw_output).unwrap_or_else(|e| {
         panic!(
             "case {} output must be AiOutput: {}\nraw: {}",
             case.case_id,
             e,
-            &raw_output[..raw_output.len().min(200)]
+            raw_output.chars().take(200).collect::<String>()
         )
     });
+    assert!(
+        !ai.evidence.is_empty(),
+        "快照 {} 缺少查询证据，{:?}",
+        case.case_id,
+        ai.diagnostics
+    );
     normalize_ai_output(&ai)
 }
 
-/// 为每个 case 生成或验证 snapshot
-/// 删除残留的图数据库及其锁文件；只容忍“本来就不存在”，其余错误直接失败。
-fn remove_stale_graph_db(db_path: &Path) {
-    let lock_path = PathBuf::from(format!("{}.lock", db_path.display()));
-    for path in [db_path, lock_path.as_path()] {
-        let result = if path.is_dir() {
-            std::fs::remove_dir_all(path)
-        } else {
-            std::fs::remove_file(path)
-        };
-        match result {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => panic!(
-                "failed to remove stale graph db {}: {error}",
-                path.display()
-            ),
-        }
+/// 同时运行其他查询测试时，绝不能删除或覆盖它们正在使用的图或锁文件。
+struct SnapshotDir(PathBuf);
+
+impl Drop for SnapshotDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -258,12 +259,15 @@ fn test_snapshot_cases() {
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false);
 
-    // 每次都从零重建图数据库：.metadata-checker.graphdb 被 git 忽略，残留的本地库会被
-    // 增量扫描原样复用，快照因此随本地旧状态（例如旧的文件扫描序）漂移，
-    // 本地通过、干净环境失败（或反过来），重生成快照时还会把旧状态固化进去。
     let project_dir = PathBuf::from("tests/fixtures/test_project");
-    let db_path = PathBuf::from("tests/fixtures/test_project/.metadata-checker.graphdb");
-    remove_stale_graph_db(&db_path);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("mc-snapshot-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir).expect("创建独立快照目录");
+    let dir = SnapshotDir(dir);
+    let db_path = dir.0.join("snapshot.graphdb");
     metadata_checker::scanner::scan_project(&project_dir, &db_path)
         .expect("scan_project must succeed on test_project");
 
@@ -272,7 +276,7 @@ fn test_snapshot_cases() {
 
     let mut failures = Vec::new();
     for case in &cases {
-        let actual = execute_case(case);
+        let actual = execute_case(case, &db_path);
         let snapshot_path = PathBuf::from(&case.snapshot_path);
 
         if update_mode {

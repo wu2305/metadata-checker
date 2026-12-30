@@ -761,24 +761,19 @@ fn compute_rank_features(segments: &[PathSegment], query: &PathQuery) -> PathRan
             features.contains_model_read = true;
         }
 
-        if query.bridge_anchors.contains(&seg.from.node_id)
-            || query.bridge_anchors.contains(&seg.to.node_id)
-        {
-            features.contains_cross_page_writer = true;
-        }
-
-        // 字段级写入检测：含 FieldWrite 边即标记
-        if seg.edge.edge_type == "FieldWrite" {
-            features.contains_field_write = true;
-        }
-
-        // 跨页 writer 检测：边类型为写边，且目标节点路径不等于当前页面
+        // 遍历方向可能与写边相反。只有原始边的写入者属于其他页面时才构成跨页写入；
+        // 物理列的路径、仅在其他路径上写过数据的锚点都不能替代本段的写入证据。
         if matches!(
             seg.edge.edge_type.as_str(),
             "FieldWrite" | "ActionWrites" | "Writes"
-        ) && seg.to.path != query.page_path
-        {
-            features.contains_cross_page_writer = true;
+        ) {
+            features.contains_field_write |= seg.edge.edge_type == "FieldWrite";
+            features.contains_cross_page_writer |= [&seg.from, &seg.to].into_iter().any(|writer| {
+                writer.node_id == seg.edge.from
+                    && matches!(writer.node_type.as_str(), "Action" | "Component")
+                    && !writer.path.is_empty()
+                    && writer.path != query.page_path
+            });
         }
 
         if seg.to.node_type == "Condition" || seg.from.node_type == "Condition" {
@@ -809,6 +804,7 @@ fn compute_rank_features(segments: &[PathSegment], query: &PathQuery) -> PathRan
         }
     }
 
+    features.same_page &= !features.contains_cross_page_writer;
     features.source_file_count = seen_files.len();
     // 检测 FieldAlias 边
     features.contains_field_alias = edge_types.iter().any(|et| et == "FieldAlias");
@@ -882,7 +878,7 @@ fn classify_path(
     {
         return (
             PathClassification::PrimaryPath,
-            "字段级主链路：含目标组件、FieldAlias、物理字段和跨页 action writer".to_string(),
+            "目标组件经字段别名连到物理列和其他页面的写入者".to_string(),
         );
     }
 
@@ -1260,6 +1256,58 @@ impl PathSelector for DebugAllPathSelector {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cross_page_requires_an_actual_writer_on_another_page() {
+        use super::*;
+        let node = |id: &str, path: &str, node_type| Node {
+            id: id.into(),
+            node_type,
+            path: path.into(),
+            name: id.into(),
+            meta: None,
+            origin_file: None,
+        };
+        let field = node("field:t.tbl|n", "t.tbl", NodeType::Field);
+        let input = node("comp:p.spg|x", "p.spg", NodeType::Component);
+        let other = node("action:q.spg|x|a", "q.spg", NodeType::Action);
+        let query = PathQuery {
+            page_id: "page:p.spg".into(),
+            page_path: "p.spg".into(),
+            target_anchors: vec![input.id.clone()],
+            bridge_anchors: vec![other.id.clone()],
+            source_anchors: vec![],
+            sink_anchors: vec![],
+            excluded_anchors: vec![],
+            budget: "full".into(),
+        };
+        for (source, kind, cross) in [
+            (&input, EdgeType::FieldWrite, false),
+            (&other, EdgeType::ActionReads, false),
+            (&other, EdgeType::FieldWrite, true),
+        ] {
+            let edge = Edge {
+                from: source.id.clone(),
+                to: field.id.clone(),
+                edge_type: kind,
+                field_path: None,
+                meta: None,
+                origin_file: None,
+            };
+            for segment in [
+                field_segment(source, &field, &edge, false),
+                field_segment(&field, source, &edge, true),
+            ] {
+                let flags = compute_rank_features(&[segment], &query);
+                assert_eq!(flags.contains_cross_page_writer, cross, "{edge:?}");
+                assert_eq!(
+                    flags.contains_field_write,
+                    edge.edge_type == EdgeType::FieldWrite
+                );
+                assert!(flags.contains_physical_field);
+            }
+        }
+    }
+
     /// 重叠候选先满足写入保底；更换优先级会改为提升两条路径，因此精确约束集合和说明。
     #[test]
     fn overlapping_guarantees_promote_write_path_before_condition_path() {
