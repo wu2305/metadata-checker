@@ -1335,3 +1335,91 @@ fn broken_referrer_outlives_a_page_and_a_column_then_returns_byte_for_byte() {
         std::fs::remove_dir_all(dir.parent().unwrap()).expect("cleanup");
     }
 }
+
+/// 不能阻塞于命名管道或读取字符设备。有效文件变成管道时，旧图撤回与新诊断同轮发生。
+#[cfg(unix)]
+#[test]
+fn a_non_regular_source_is_reported_even_when_its_old_graph_is_deleted() {
+    use nix::sys::stat::Mode;
+    use nix::unistd::mkfifo;
+    let pair = Pair::new("irregular");
+    let path = "app/input.spg";
+    let form = page_embedding("child", "parent.spg");
+    pair.write("app/parent.spg", &page_embedding("parent", "input.spg"));
+    pair.write(path, &form);
+    scan_expect_changes(&pair, 2, 0);
+    let before = reopen_pair(&pair);
+    pair.remove(path);
+    pair.write("app/parent.spg", "{");
+    let fifo = pair.project.join(path);
+    mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).expect("fifo");
+    let link = pair.project.join("app/linked.spg");
+    std::os::unix::fs::symlink("input.spg", &link).expect("link");
+    // 先查清单，再实际扫描。将来发现逻辑退化时，测试应直接失败，不能卡死。
+    assert_eq!(
+        ProjectIndexer::discover_files(&pair.project).unwrap(),
+        vec![pair.project.join("app/parent.spg")]
+    );
+    for _ in 0..2 {
+        pair.scan_both();
+        pair.assert_identical_after_reopen("移除旧图的同一次扫描");
+        for graph in reopen_pair(&pair) {
+            for name in [path, "app/linked.spg"] {
+                assert!(has_persisted_parse_failure(&graph, name), "{name}");
+            }
+            assert!(!graph.nodes.iter().any(|n| n.contains("page:app/input.spg")));
+        }
+    }
+    pair.remove("app/linked.spg");
+    pair.write("app/parent.spg", &page_embedding("parent", "input.spg"));
+    pair.remove(path);
+    pair.write(path, &form);
+    pair.scan_both();
+    for (actual, expected) in reopen_pair(&pair).iter().zip(&before) {
+        assert_eq!(actual.nodes, expected.nodes);
+        assert_eq!(actual.edges, expected.edges);
+        assert_eq!(actual.scanner_entries, expected.scanner_entries);
+    }
+    std::fs::remove_dir_all(pair.project.parent().unwrap()).expect("cleanup");
+}
+
+/// 两个非法字节与一个真实的 U+FFFD 都会在有损转换后读成同一个路径。
+#[cfg(unix)]
+#[test]
+fn lossy_names_do_not_coalesce_with_a_valid_page_or_each_other() {
+    use std::os::unix::ffi::OsStrExt;
+    let pair = Pair::new("lossy");
+    let path = "app/\u{fffd}.spg";
+    pair.write(path, r#"{"canvas":{"id":"valid","type":"canvas"}}"#);
+    for name in [b"app/\xfe.spg", b"app/\xff.spg"] {
+        std::fs::write(
+            pair.project.join(std::ffi::OsStr::from_bytes(name)),
+            r#"{"canvas":{"id":"other","type":"canvas"}}"#,
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        pair.scan_both();
+        pair.assert_identical_after_reopen("不能使用相同的文件身份");
+        for graph in reopen_pair(&pair) {
+            assert_eq!(graph.file_states.len(), 1);
+            assert_eq!(
+                graph
+                    .scanner_entries
+                    .iter()
+                    .filter(|e| e.contains("not valid Unicode"))
+                    .count(),
+                2
+            );
+            assert!(!has_persisted_parse_failure(&graph, path));
+            assert!(
+                graph
+                    .nodes
+                    .iter()
+                    .any(|n| n.starts_with(&format!("N|comp:{path}|valid|")))
+            );
+            assert!(!graph.nodes.iter().any(|n| n.contains("|other|")));
+        }
+    }
+    std::fs::remove_dir_all(pair.project.parent().unwrap()).expect("cleanup");
+}

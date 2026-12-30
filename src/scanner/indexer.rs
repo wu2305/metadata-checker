@@ -317,7 +317,7 @@ fn apply_ownership_changes(
     mut ledgers: BTreeMap<String, FileContributionLedger>,
     contributions: Vec<FileContributionLedger>,
     updates: &[ParsedGraphUpdate],
-    failures: &[ParseFailure],
+    unreadable: &[&str],
     deleted: &[DeletedFile],
     states: &mut HashMap<String, FileState>,
 ) -> Result<(
@@ -330,16 +330,12 @@ fn apply_ownership_changes(
     for (logical_path, _) in deleted {
         ledgers.remove(logical_path);
     }
-    let unreadable: Vec<&str> = failures
-        .iter()
-        .map(|failure| failure.logical_path.as_str())
-        .collect();
     // 主文件写坏时仍保留它上次成功的定义。若此时又删掉了目标页或列，
     // 旧账本不能替目标文件延长寿命。仅撤回来自坏文件的失效引用和相连的边；
     // 不改上次成功的指纹，文件恢复后重新解析才有依据恢复这些引用。
-    let missing = crate::graph_invariants::obsolete_references(&ledgers, &unreadable);
+    let missing = crate::graph_invariants::obsolete_references(&ledgers, unreadable);
     if !missing.is_empty() {
-        for file in &unreadable {
+        for file in unreadable {
             let Some(ledger) = ledgers.get_mut(*file) else {
                 continue;
             };
@@ -354,7 +350,7 @@ fn apply_ownership_changes(
             }
         }
     }
-    crate::graph_invariants::check_ledgers(&ledgers, &unreadable)?;
+    crate::graph_invariants::check_ledgers(&ledgers, unreadable)?;
     let conflicts = crate::ownership::rebuild_graph_from_ledgers(store, &ledgers)?;
     let node_ids = updates
         .iter()
@@ -649,6 +645,19 @@ struct DiscoveredFiles {
     unusable: Vec<ParseFailure>,
 }
 
+/// 只有仍在本次项目清单里的坏文件，才允许被其他文件提到。名字不可用、变成管道
+/// 等情形只保留诊断，旧引用和文件一起撤回。
+fn unreadable_sources<'a>(
+    failures: &'a [ParseFailure],
+    discovered: &HashSet<String>,
+) -> Vec<&'a str> {
+    failures
+        .iter()
+        .map(|failure| failure.logical_path.as_str())
+        .filter(|path| discovered.contains(*path))
+        .collect()
+}
+
 /// 这个路径为什么不能进图；能进图时返回 `None`。
 ///
 /// 节点 id 用 `|` 分隔路径与局部名。Windows 以外的系统允许文件名里有反斜杠，但引用里的
@@ -678,17 +687,23 @@ fn paths_with_entries(discovered: &HashSet<String>, unusable: &[ParseFailure]) -
 
 /// 本次发现的、上次还没有报告过的不可用文件。已经报告过的不必为它重建图。
 fn has_new_unusable(unusable: &[ParseFailure], entries: &[ScannerEntry]) -> bool {
-    let reported: HashSet<&str> = entries
+    if unusable.is_empty() {
+        return false;
+    }
+    let reported: HashMap<_, _> = entries
         .iter()
-        .filter(|(_, bytes)| {
-            serde_json::from_slice::<FileScanDiagnostics>(bytes)
-                .is_ok_and(|entry| entry.parse_failed > 0)
+        .filter_map(|(path, bytes)| {
+            let entry = serde_json::from_slice::<FileScanDiagnostics>(bytes).ok()?;
+            Some((path.as_str(), entry.parse_failed_reason?))
         })
-        .map(|(path, _)| path.as_str())
         .collect();
-    unusable
-        .iter()
-        .any(|failure| !reported.contains(failure.logical_path.as_str()))
+    unusable.iter().any(|failure| {
+        let reason = crate::scanner::spg::ScanDiagnostics::parse_failure(
+            &failure.logical_path,
+            &failure.reason,
+        );
+        reported.get(failure.logical_path.as_str()) != reason.parse_failed_reason.as_ref()
+    })
 }
 
 /// 磁盘路径 → 诊断/`FileState` 使用的 logical_path。
@@ -1161,17 +1176,21 @@ fn remove_unreferenced_link_params(
 }
 
 /// 把本轮删除文件的路径与对账出的陈旧诊断路径合并去重。
-fn merge_scanner_deleted_paths(deleted: &[DeletedFile], stale: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
+fn merge_scanner_deleted_paths(
+    deleted: &[DeletedFile],
+    stale: &[String],
+    written: &[ScannerEntry],
+) -> Vec<String> {
+    if deleted.is_empty() && stale.is_empty() {
+        return Vec::new();
+    }
+    // 路径仍在但已不能扫描时，撤销的是旧文件的图和指纹。诊断是新的，
+    // 不得同时要求后端写入与删除它，否则结果随两次操作的顺序而变。
+    let mut seen: HashSet<&str> = written.iter().map(|(path, _)| path.as_str()).collect();
     let mut merged = Vec::new();
-    for path in deleted
-        .iter()
-        .map(|(rel, _)| rel)
-        .chain(stale.iter())
-        .cloned()
-    {
-        if seen.insert(path.clone()) {
-            merged.push(path);
+    for path in deleted.iter().map(|(rel, _)| rel).chain(stale.iter()) {
+        if seen.insert(path.as_str()) {
+            merged.push(path.clone());
         }
     }
     merged
@@ -1709,7 +1728,15 @@ impl ProjectIndexer {
             .collect::<std::io::Result<Vec<PathBuf>>>()?;
         paths.sort();
         for path in paths {
-            let logical_path = logical_path_of(&path, project_dir);
+            // 有损转换会把非法字节与真实的 U+FFFD 映成同一个文件。诊断用带转义的
+            // 路径，前置 ./ 使它不会覆盖任何有效的相对路径，文件本身不参与建图。
+            let relative = path.strip_prefix(project_dir).unwrap_or(&path);
+            let valid_name = relative.to_str().is_some();
+            let logical_path = if valid_name {
+                logical_path_of(&path, project_dir)
+            } else {
+                format!("./{relative:?}")
+            };
             let mut unusable = |reason: String| {
                 if project_bound {
                     found.unusable.push(ParseFailure {
@@ -1718,7 +1745,8 @@ impl ProjectIndexer {
                     });
                 }
             };
-            if path.is_dir() {
+            let metadata = path.metadata();
+            if metadata.as_ref().is_ok_and(|meta| meta.is_dir()) {
                 let real = path
                     .canonicalize()
                     .with_context(|| format!("Failed to resolve {}", path.display()))?;
@@ -1743,6 +1771,16 @@ impl ProjectIndexer {
                             .to_string(),
                     );
                 }
+                continue;
+            }
+            // read 会等管道的另一端打开，还可能无止境地读设备。普通文件的链接照常跟随；
+            // 取不到属性的路径交给后续读取阶段，按原来的方式报告断开的链接。
+            if metadata.is_ok_and(|meta| !meta.is_file()) {
+                unusable("the path is not a regular file".to_string());
+                continue;
+            }
+            if !valid_name {
+                unusable("the file path is not valid Unicode".to_string());
                 continue;
             }
             match unusable_name(&logical_path).filter(|_| project_bound) {
@@ -2470,7 +2508,7 @@ impl ProjectIndexer {
                     ledgers,
                     contributions,
                     &updates,
-                    &parse_failures,
+                    &unreadable_sources(&parse_failures, &discovered),
                     &plan.deleted,
                     &mut new_states,
                 )?;
@@ -2573,8 +2611,11 @@ impl ProjectIndexer {
             // M58.3 复核返修：本轮删除文件的 logical_path 随 commit 载荷落库，
             // 同事务移除其 scanner 诊断 entry；
             // M59 codex 复审返修：对账出的陈旧路径一并移除。
-            let scanner_deleted_paths =
-                merge_scanner_deleted_paths(&plan.deleted, &stale_diagnostic_paths);
+            let scanner_deleted_paths = merge_scanner_deleted_paths(
+                &plan.deleted,
+                &stale_diagnostic_paths,
+                &scanner_entries,
+            );
             let commit = IndexCommit {
                 file_states: new_states.clone(),
                 dirty_nodes: backend.store().pending_dirty_nodes(),
@@ -2977,7 +3018,7 @@ impl ProjectIndexer {
                 ledgers,
                 contributions,
                 &updates,
-                &parse_failures,
+                &unreadable_sources(&parse_failures, &discovered),
                 &plan.deleted,
                 &mut new_states,
             )?;
@@ -3050,7 +3091,7 @@ impl ProjectIndexer {
         // M58.3 PR2：本轮删除文件的 logical_path，落库时需移除其诊断 entry；
         // M59 codex 复审返修：并上对账出的陈旧路径。
         let scanner_deleted_paths =
-            merge_scanner_deleted_paths(&plan.deleted, &stale_diagnostic_paths);
+            merge_scanner_deleted_paths(&plan.deleted, &stale_diagnostic_paths, &scanner_entries);
 
         for update in &updates {
             let logical_path = update.logical_path.clone();
