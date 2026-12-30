@@ -50,6 +50,25 @@ impl MemoryGraphStore {
         }
     }
 
+    /// 消费建图用的临时图。顺序等同于 `iter_nodes` 后逐节点取出边，
+    /// 但不为每条边复制两端的节点和元数据，也不构造用不到的入边视图。
+    #[cfg(feature = "cli-local")]
+    pub(crate) fn into_ordered_facts(self) -> (Vec<Node>, Vec<Edge>) {
+        let mut nodes: Vec<_> = self.nodes.into_values().collect();
+        nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        let mut outgoing = self.outgoing;
+        let mut edges = Vec::with_capacity(self.seen_edges.len());
+        for node in &nodes {
+            if let Some(mut bucket) = outgoing.remove(&node.id) {
+                bucket.sort_by_cached_key(|edge| {
+                    std::cmp::Reverse(crate::graph_store::edge_storage_key(edge))
+                });
+                edges.append(&mut bucket);
+            }
+        }
+        (nodes, edges)
+    }
+
     /// 读取最近一次 persist_index 提交的 diff-refresh checkpoint。
     pub fn diff_refresh_checkpoint(&self) -> Option<&crate::diff_refresh::DiffRefreshCheckpoint> {
         self.checkpoint.as_ref()
@@ -163,20 +182,15 @@ impl GraphReadStore for MemoryGraphStore {
 }
 
 impl GraphWriteStore for MemoryGraphStore {
-    fn upsert_node(&mut self, node: Node) -> GraphStoreResult<()> {
+    fn upsert_node(&mut self, mut node: Node) -> GraphStoreResult<()> {
         // M59-B1：走共享的 meta 合并规则（占位节点不被降级、无 meta 的写入
         // 不抹掉既有 meta），与 redb 侧同一份实现。
-        let merged = crate::graph_store::merge_upsert_meta(
-            self.nodes.get(&node.id).and_then(|n| n.meta.clone()),
-            node.meta.clone(),
-        );
-        self.nodes.insert(
-            node.id.clone(),
-            Node {
-                meta: merged,
-                ..node
-            },
-        );
+        if let Some(existing) = self.nodes.get_mut(&node.id) {
+            node.meta = crate::graph_store::merge_upsert_meta(existing.meta.take(), node.meta);
+            *existing = node;
+        } else {
+            self.nodes.insert(node.id.clone(), node);
+        }
         Ok(())
     }
 
@@ -278,6 +292,48 @@ impl OwnershipStore for MemoryGraphStore {
             }
         }
         self.ownership_ledgers = ledgers;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "cli-local"))]
+mod tests {
+    use super::*;
+    use crate::graph::{EdgeType, NodeType};
+
+    /// 冷建图移交账本与公开读取顺序一致。保留不同来源、元数据和平行边，只合并完全相同的事实。
+    #[test]
+    fn consuming_facts_matches_sorted_node_and_outgoing_views() -> GraphStoreResult<()> {
+        let mut store = MemoryGraphStore::new();
+        for id in ["c", "b", "a", "unused"] {
+            store.add_test_node(id, id, NodeType::Model, "items.tbl");
+        }
+        for (from, to) in [("c", "a"), ("a", "a"), ("b", "c"), ("c", "b")] {
+            for k in [3, 2, 1, 3] {
+                store.add_edge(Edge {
+                    from: from.to_owned(),
+                    to: to.to_owned(),
+                    edge_type: EdgeType::Reads,
+                    meta: Some(serde_json::json!({"n":k})),
+                    field_path: None,
+                    origin_file: Some(format!("{}.spg", k % 2)),
+                })?;
+            }
+        }
+        let nodes: Vec<_> = store.iter_nodes()?.collect();
+        let mut edges = Vec::new();
+        for n in &nodes {
+            edges.extend(
+                store
+                    .get_node_edges(&n.id)?
+                    .unwrap()
+                    .outgoing
+                    .into_iter()
+                    .map(|e| e.edge),
+            );
+        }
+        assert_eq!(edges.len(), 12);
+        assert_eq!(store.into_ordered_facts(), (nodes, edges));
         Ok(())
     }
 }

@@ -66,6 +66,7 @@ impl GraphWriteStore for StrictFileGraph<'_> {
             return Err(self.violation(problem));
         }
         // 没有 `meta` 的写入只是引用，不是定义
+        let seen = earlier.is_some();
         let earlier = earlier.and_then(|(_, definition)| definition.as_ref());
         if let Some(earlier) = earlier
             && node.meta.is_some()
@@ -74,12 +75,12 @@ impl GraphWriteStore for StrictFileGraph<'_> {
             let problem = format!("two different definitions of {}", node.id);
             return Err(self.violation(problem));
         }
-        let definition = match &node.meta {
-            Some(_) => Some(node.clone()),
-            None => earlier.cloned(),
-        };
-        self.nodes
-            .insert(node.id.clone(), (node.node_type.clone(), definition));
+        // 后续的纯引用不改变定义，也不必为每次引用复制一整份表的元数据。
+        if !seen || node.meta.is_some() {
+            let definition = node.meta.as_ref().map(|_| node.clone());
+            self.nodes
+                .insert(node.id.clone(), (node.node_type.clone(), definition));
+        }
         self.graph.upsert_node(node)
     }
 

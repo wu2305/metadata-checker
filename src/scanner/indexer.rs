@@ -11,7 +11,7 @@ use super::{
     PageCatalog, process_script_file, process_script_links, process_spg_file_in_catalog,
     process_tbl_file_from_string, process_ui_document,
 };
-use crate::graph::{EdgeType, FileState, GraphDB, Node, NodeType};
+use crate::graph::{EdgeType, FileState, GraphDB, NodeType};
 use crate::graph_identity::NodeIdKind;
 use crate::graph_invariants::StrictFileGraph;
 use crate::graph_store::{
@@ -175,9 +175,10 @@ fn ledger_from_parsed_content(
         }
     }
     process_script_links(&mut temporary, logical_path, script_links)?;
-    let temporary = temporary.into_graph();
+    let (nodes, edges) = temporary.into_graph().into_ordered_facts();
     let mut ledger = FileContributionLedger::new(logical_path, "");
-    let nodes: Vec<Node> = temporary.iter_nodes()?.collect();
+    ledger.entities.reserve(nodes.len());
+    ledger.edges.reserve(edges.len());
 
     let is_spg = logical_path.ends_with(".spg");
     let is_tbl = logical_path.ends_with(".tbl");
@@ -261,27 +262,13 @@ fn ledger_from_parsed_content(
         });
     }
 
-    let mut edge_ids: Vec<String> = ledger
-        .entities
-        .iter()
-        .map(|contribution| contribution.node.id.clone())
-        .collect();
-    edge_ids.sort();
-    edge_ids.dedup();
-    for node_id in edge_ids {
-        let Some(neighbors) = temporary.get_node_edges(&node_id)? else {
-            continue;
-        };
-        for view in neighbors.outgoing {
-            let mut edge = view.edge;
-            // 端点 ID 在扫描侧已按归属构造完成（局部带页面段、物理恒全局），
-            // 这里保持原样——任何事后改写都会把两个不同实体并成一个。
-            edge.origin_file = Some(logical_path.to_string());
-            ledger.edges.push(EdgeContribution {
-                origin_file: logical_path.to_string(),
-                edge,
-            });
-        }
+    for mut edge in edges {
+        // 端点 ID 在扫描侧已按归属构造完成，不再按名字改写。
+        edge.origin_file = Some(logical_path.to_string());
+        ledger.edges.push(EdgeContribution {
+            origin_file: logical_path.to_string(),
+            edge,
+        });
     }
     Ok(ledger)
 }
@@ -839,41 +826,35 @@ fn extend_dirty_with_referrers(
     if changed_targets.is_empty() && changed_tables.is_empty() {
         return;
     }
-    // 不动点：被补进来的引用者本身也会被重解析，它的 Page 节点随旧节点一起被批删，
-    // 指向它的边（引用者的引用者所有）同样要靠重解析补回，所以要传递闭包。
-    //
-    // 表文件例外：引用者要重新对照它的列，但引用者的节点不变，不必再往外传。只有绑定项目
-    // 的图会记下查过的表，它由账本重建，不批删节点。
+    // 沿「目标 → 引用者」走传递闭包。每个目标只出队一次，环和反向长链都不需要
+    // 逐轮扫完整个项目。最终仍按文件发现顺序加入计划。
     let scheduled: HashSet<&str> = plan.dirty.iter().map(|(rel, _, _)| rel.as_str()).collect();
-    let mut referrers: HashSet<String> = candidates
-        .iter()
-        .filter(|(path, referenced)| {
-            !scheduled.contains(path.as_str())
-                && referenced.iter().any(|rel| changed_tables.contains(rel))
-        })
-        .map(|(path, _)| (*path).clone())
-        .collect();
-    loop {
-        let mut grew = false;
-        for (path, referenced) in &candidates {
-            let normalized = path.replace('\\', "/");
-            if changed_targets.contains(&normalized) {
-                continue;
+    let mut referrers = HashSet::new();
+    let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (path, referenced) in &candidates {
+        for target in referenced {
+            // 直接改表只重查直接引用它的列。若同一文件也在脚本或页面的引用链上，
+            // 仍按该链传播，不能因已在表的引用者里就提前停下。
+            if changed_tables.contains(target) && !scheduled.contains(path.as_str()) {
+                referrers.insert(path.as_str());
             }
-            if referenced
-                .iter()
-                .any(|target| changed_targets.contains(target))
-            {
-                changed_targets.insert(normalized);
-                // 看板等文档已经整批排入，继续传播引用变化，但不得重复解析和计数。
-                if !scheduled.contains(path.as_str()) {
-                    referrers.insert((*path).clone());
-                }
-                grew = true;
-            }
+            reverse.entry(target).or_default().push(path);
         }
-        if !grew {
-            break;
+    }
+    let mut pending: Vec<String> = changed_targets.iter().cloned().collect();
+    while let Some(target) = pending.pop() {
+        let Some(parents) = reverse.remove(target.as_str()) else {
+            continue;
+        };
+        for path in parents {
+            let normalized = path.replace('\\', "/");
+            if changed_targets.insert(normalized.clone()) {
+                pending.push(normalized);
+                // 看板等文档已在计划中，仍需继续传播，但不能重复解析和计数。
+                if !scheduled.contains(path) {
+                    referrers.insert(path);
+                }
+            }
         }
     }
     if referrers.is_empty() {
@@ -884,7 +865,9 @@ fn extend_dirty_with_referrers(
         .iter()
         .filter_map(|path| {
             let rel = logical_path_of(path, project_dir);
-            referrers.contains(&rel).then(|| (rel, path.clone(), None))
+            referrers
+                .contains(rel.as_str())
+                .then(|| (rel, path.clone(), None))
         })
         .collect();
     plan.dirty.extend(extra);
@@ -3192,7 +3175,47 @@ impl PreparedIndexUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::EdgeType;
+    use crate::graph::{EdgeType, Node};
+
+    /// 表的直接引用、被页引用链重新触及的表、环和重复记录同时出现。
+    /// 计划只加入一次，仍按文件发现顺序；仅由表变化补入的引用者不继续传递。
+    #[test]
+    fn referrer_closure_preserves_discovery_order_and_stops_at_table_only_changes() {
+        let root = Path::new("project");
+        let refs = [
+            ("never.spg", vec!["leaf.spg"]),
+            ("outer.spg", vec!["middle.spg"]),
+            ("leaf.spg", vec!["changed.tbl"]),
+            ("middle.spg", vec!["changed.tbl", "inner.spg", "inner.spg"]),
+            ("inner.spg", vec!["middle.spg", "gone.spg"]),
+            ("changed.tbl", vec![]),
+        ];
+        let files = refs.each_ref().map(|(file, _)| root.join(file));
+        let discovered = refs.iter().map(|(file, _)| file.to_string()).collect();
+        let entries = refs.map(|(path, targets)| {
+            let entry = FileScanDiagnostics {
+                referenced_files: targets.into_iter().map(str::to_owned).collect(),
+                ..Default::default()
+            };
+            (path.to_string(), serde_json::to_vec(&entry).unwrap())
+        });
+        let mut plan = IndexPlan {
+            discovered_count: files.len(),
+            dirty: vec![("changed.tbl".into(), files[5].clone(), None)],
+            deleted: vec![("gone.spg".into(), vec![])],
+        };
+        extend_dirty_with_referrers(&mut plan, &entries, &files, root, &discovered, true);
+        assert_eq!(
+            plan.dirty.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(),
+            [
+                "changed.tbl",
+                "outer.spg",
+                "leaf.spg",
+                "middle.spg",
+                "inner.spg"
+            ]
+        );
+    }
 
     #[test]
     fn a_dashboard_already_scheduled_is_not_added_again_as_a_page_referrer() {

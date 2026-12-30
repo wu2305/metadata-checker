@@ -31,14 +31,14 @@ pub(super) fn number_repeated_ids(page: &mut Value) -> HashMap<String, String> {
             occurrences.entry(id.to_string()).or_default().push(is_part);
         }
     });
-    let mut taken: HashSet<String> = occurrences.keys().cloned().collect();
-    // 每个重复 id：保留原 id 的是第几次出现，以及已经遇到几次
-    let mut repeated: HashMap<String, (usize, usize)> = occurrences
+    let taken: HashSet<String> = occurrences.keys().cloned().collect();
+    // 每个重复 id：保留原 id 的位置、已遇到几次、下一个可尝试的编号。
+    let mut repeated: HashMap<String, (usize, usize, usize)> = occurrences
         .into_iter()
         .filter(|(_, parts)| parts.len() > 1)
         .map(|(id, parts)| {
             let keeper = parts.iter().position(|is_part| !is_part).unwrap_or(0);
-            (id, (keeper, 0))
+            (id, (keeper, 0, 2))
         })
         .collect();
     if repeated.is_empty() {
@@ -48,16 +48,14 @@ pub(super) fn number_repeated_ids(page: &mut Value) -> HashMap<String, String> {
         let Some((id, _)) = identity(component) else {
             return;
         };
-        let Some((keeper, seen)) = repeated.get_mut(id) else {
+        let Some((keeper, seen, next)) = repeated.get_mut(id) else {
             return;
         };
         *seen += 1;
         if *seen != *keeper + 1 {
-            let unique = unused_id(id, &mut taken);
-            if let Some(assigned) = unique.as_str() {
-                originals.insert(assigned.to_owned(), id.to_owned());
-            }
-            component.insert("id".to_string(), unique);
+            let unique = unused_id(id, &taken, next);
+            originals.insert(unique.clone(), id.to_owned());
+            component.insert("id".to_string(), Value::String(unique));
         }
     });
     originals
@@ -72,13 +70,16 @@ fn identity(object: &Map<String, Value>) -> Option<(&str, &str)> {
     Some((text("id")?, text("type")?))
 }
 
-/// `id` 后面第一个没有用过的编号。
-fn unused_id(id: &str, taken: &mut HashSet<String>) -> Value {
-    let mut number = 2;
-    while !taken.insert(format!("{id}@{number}")) {
-        number += 1;
+/// 最后一个 @ 左侧是原名，右侧是该原名单调递增的编号，所以两个生成的名字绝不会
+/// 相同。只要避开原文已用的名字，不必存下新名字，也不必为每次重复从 2 重新试起。
+fn unused_id(id: &str, taken: &HashSet<String>, next: &mut usize) -> String {
+    loop {
+        let candidate = format!("{id}@{next}");
+        *next += 1;
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
     }
-    Value::String(format!("{id}@{number}"))
 }
 
 /// 给一个数组里重复的 id 编号，原 id 留给第一个。
@@ -86,16 +87,22 @@ fn number_repeated_in(list: Option<&mut Value>) {
     let Some(items) = list.and_then(Value::as_array_mut) else {
         return;
     };
+    if items.len() < 2 {
+        return;
+    }
     let ids = items.iter().filter_map(|item| item.get("id")?.as_str());
-    let mut taken: HashSet<String> = ids.map(str::to_string).collect();
-    let mut seen = HashSet::new();
+    let taken: HashSet<String> = ids.map(str::to_string).collect();
+    let mut next_numbers = HashMap::new();
     for item in items.iter_mut().filter_map(Value::as_object_mut) {
         let id = item.get("id").and_then(Value::as_str);
-        let Some(id) = id.filter(|id| !id.is_empty()).map(str::to_string) else {
+        let Some(id) = id.filter(|id| !id.is_empty()) else {
             continue;
         };
-        if !seen.insert(id.clone()) {
-            item.insert("id".to_string(), unused_id(&id, &mut taken));
+        if let Some(next) = next_numbers.get_mut(id) {
+            let unique = unused_id(id, &taken, next);
+            item.insert("id".to_string(), Value::String(unique));
+        } else {
+            next_numbers.insert(id.to_owned(), 2);
         }
     }
 }
@@ -248,6 +255,33 @@ mod tests {
                 ]}
             })
         );
+    }
+
+    /// 原文里的数字后缀也可以重复。每个原名独立编号，组件、动作和数据源规则相同。
+    #[test]
+    fn nested_suffixes_skip_only_reserved_numbers() {
+        let ids = ["x", "x", "x@2", "x@2", "x", "x@4", "x@2@2", "x"];
+        let items = ids.map(|id| json!({"id":id, "type":"input"}));
+        let mut page = json!({"sources":items, "canvas":{"actions":items, "components":items}});
+        let originals = number_repeated_ids(&mut page);
+        for list in [
+            &page["sources"],
+            &page["canvas"]["actions"],
+            &page["canvas"]["components"],
+        ] {
+            let numbered: Vec<_> = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                numbered,
+                ["x", "x@3", "x@2", "x@2@3", "x@5", "x@4", "x@2@2", "x@6"]
+            );
+        }
+        assert_eq!(originals["x@2@3"], "x@2");
+        assert_eq!(originals.len(), 4);
     }
 
     /// 目的：没有重复、没有画布，以及动作等非组件对象同名时都保持原样。

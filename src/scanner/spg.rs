@@ -304,6 +304,8 @@ struct SubmitFields<'a> {
     blocked: HashSet<&'a str>,
     /// `(组件 id, submitField)`，按页面顺序；上传、签名一类组件一个写几列，各占一项。
     fields: Vec<(&'a str, Cow<'a, str>)>,
+    /// 按先序提取组件，因此一个子树的全部字段连续。旧库的重复 id 无法唯一定位子树。
+    subtrees: Option<HashMap<&'a str, std::ops::Range<usize>>>,
     components: HashMap<&'a str, &'a SpgComponent>,
 }
 
@@ -331,16 +333,36 @@ impl<'a> SubmitFields<'a> {
             columns.entry(owner).or_default().push(column);
         }
         let mut fields = Vec::new();
-        for component in components.iter().filter(|c| c.submit_data != Some(false)) {
+        let mut subtrees =
+            (by_id.len() == components.len()).then(|| HashMap::with_capacity(components.len()));
+        for component in components {
+            let first = fields.len();
             let id = component.id.as_str();
-            if let Some(field) = component.properties.get("submitField") {
-                fields.push((id, Cow::Borrowed(field.as_str())));
+            if component.submit_data != Some(false) {
+                if let Some(field) = component.properties.get("submitField") {
+                    fields.push((id, Cow::Borrowed(field.as_str())));
+                }
+                let columns = columns.remove(id).unwrap_or_default();
+                fields.extend(columns.into_iter().map(|column| (id, Cow::Owned(column))));
             }
-            let columns = columns.remove(id).unwrap_or_default();
-            fields.extend(columns.into_iter().map(|column| (id, Cow::Owned(column))));
+            if let Some(spans) = &mut subtrees {
+                spans.insert(id, first..fields.len());
+            }
+        }
+        // 逆序合并：更新父节点时，当前组件的后代已经全部并入了它的区间。
+        if let Some(spans) = &mut subtrees {
+            for component in components.iter().rev() {
+                if let Some(parent) = component.parent_id.as_deref() {
+                    let end = spans[component.id.as_str()].end;
+                    if let Some(span) = spans.get_mut(parent) {
+                        span.end = span.end.max(end);
+                    }
+                }
+            }
         }
         Self {
             fields,
+            subtrees,
             blocked,
             components: by_id,
             names: crate::superpage::page_names::PageNames::new(meta),
@@ -348,8 +370,13 @@ impl<'a> SubmitFields<'a> {
     }
 
     fn of_component(&self, id: &str) -> Option<&str> {
-        let mut fields = self.fields.iter();
-        fields
+        if let Some(spans) = &self.subtrees {
+            // 子树可能只有后代有字段，重置单个组件时不能把后代的字段算给它。
+            let (owner, field) = self.fields.get(spans.get(id)?.start)?;
+            return (*owner == id).then_some(field.as_ref());
+        }
+        self.fields
+            .iter()
             .find(|(owner, _)| *owner == id)
             .map(|(_, field)| field.as_ref())
     }
@@ -389,26 +416,50 @@ impl<'a> SubmitFields<'a> {
             ),
             _ => dialog().map(|found| vec![found.id.as_str()]),
         };
-        self.fields
-            .iter()
-            .filter(|(id, _)| {
-                // BI 从每个被点名的根独立调用 saveDraft0。反向走到最近的根即止：
-                // 根自己可以拦截提交，根外层的条件不能拦截直接选中的子树。
-                for component in self.with_ancestors(id) {
-                    if submitting && self.blocked.contains(component.id.as_str()) {
-                        return false;
-                    }
-                    if roots
-                        .as_ref()
-                        .is_some_and(|ids| ids.contains(&component.id.as_str()))
-                    {
-                        return true;
-                    }
+        if roots.is_none() && (!submitting || self.blocked.is_empty()) {
+            return self.all();
+        }
+        let roots = roots.map(|ids| ids.into_iter().collect::<HashSet<_>>());
+        let mut ranges = Vec::new();
+        if let (Some(roots), Some(spans)) = (&roots, &self.subtrees) {
+            ranges.extend(roots.iter().filter_map(|root| spans.get(root).cloned()));
+            ranges.sort_unstable_by_key(|range| range.start);
+        } else {
+            ranges.push(0..self.fields.len());
+        }
+        let in_scope = |id: &str| {
+            if self.subtrees.is_some() && (!submitting || self.blocked.is_empty()) {
+                return true;
+            }
+            // BI 从每个被点名的根独立调用 saveDraft0。即使外层根被拦截，也要
+            // 保留点名的内层根。合并区间只给出候选，不影响判定时使用的原始根集合。
+            for component in self.with_ancestors(id) {
+                if submitting && self.blocked.contains(component.id.as_str()) {
+                    return false;
                 }
-                roots.is_none()
-            })
-            .map(|(_, field)| field.as_ref())
-            .collect()
+                if roots
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(component.id.as_str()))
+                {
+                    return true;
+                }
+            }
+            roots.is_none()
+        };
+        let mut result = Vec::new();
+        let mut covered = 0;
+        for span in ranges {
+            if span.end <= covered {
+                continue;
+            }
+            for (id, field) in &self.fields[span.start.max(covered)..span.end] {
+                if in_scope(id) {
+                    result.push(field.as_ref());
+                }
+            }
+            covered = span.end;
+        }
+        result
     }
 
     fn all(&self) -> Vec<&str> {
@@ -2888,5 +2939,86 @@ mod occurrence_tests {
         assert_eq!(acc.unrecognized_container_key, 2);
         assert_eq!(acc.duplicate_component_id, 2);
         assert_eq!(acc.occurrences.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod submit_scope_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 8 种选择位、4 个阻断条件的全部组合。按面板结构逐列写期望，不从扫描器取祖先或区间。
+    #[test]
+    fn overlapping_roots_match_the_nested_form_for_every_gate_and_selection() {
+        let names = [
+            "canvas", "left", "right", "inner", "x", "x@2", "missing", "empty",
+        ];
+        for gates in 0..16 {
+            let open = |gate| gates & gate == 0;
+            let meta = crate::superpage::parse_superpage_with_unique_ids(json!({
+                "sources":[{"id":"s"}],
+                "canvas":{"id":"canvas","type":"canvas","components":[
+                    {"id":"left","type":"panel","submitCondition":open(1),"components":[
+                        {"id":"x","type":"input","submitField":"s.left"}]},
+                    {"id":"right","type":"panel","submitCondition":open(2),"components":[
+                        {"id":"inner","type":"panel","submitCondition":open(4),"components":[
+                            {"id":"x","type":"input","submitField":"s.right","submitCondition":open(8)},
+                            {"id":"off","type":"input","submitField":"s.off","submitData":false}
+                        ]}]},
+                    {"id":"empty","type":"panel"},
+                    {"id":"x@2","type":"input","submitField":"s.literal"},
+                    {"id":"go","type":"button","actions":[{"id":"a","actionType":"submitData","submitRange":"component"}]}
+                ]}
+            })).unwrap();
+            let settings = settings::PageSettings::new(&meta.raw);
+            let references = crate::superpage::references::page_references(&meta);
+            let fields = SubmitFields::new(&meta, &references, Some(&settings));
+            assert_eq!(fields.of_component("left"), None);
+            assert_eq!(fields.of_component("empty"), None);
+            assert_eq!(fields.of_component("x@3"), Some("s.right"));
+            let host = meta.components.last().unwrap();
+            let mut action = host.actions[0].clone();
+            for mask in 0..256 {
+                let chosen = |bit| mask & (1 << bit) != 0;
+                let all = chosen(0);
+                action.submit_component = names
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(i, _)| chosen(*i))
+                    .map(|(_, id)| id.to_string())
+                    .collect();
+                if chosen(3) {
+                    action.submit_component.push("inner".into());
+                }
+                for submitting in [true, false] {
+                    action.action_type = if submitting {
+                        "submitData"
+                    } else {
+                        "validateData"
+                    }
+                    .into();
+                    let allowed = |gate| !submitting || open(gate);
+                    let left = (all || chosen(1)) && allowed(1);
+                    let right = (all || chosen(2)) && allowed(2);
+                    let inner = (right || chosen(3)) && allowed(4);
+                    let mut wanted = Vec::new();
+                    if left {
+                        wanted.push("s.left");
+                    }
+                    if (inner || chosen(4)) && allowed(8) {
+                        wanted.push("s.right");
+                    }
+                    if all || chosen(5) {
+                        wanted.push("s.literal");
+                    }
+                    assert_eq!(
+                        fields.of_action(host, &action),
+                        wanted,
+                        "mask={mask} gates={gates} submit={submitting}"
+                    );
+                }
+            }
+        }
     }
 }
