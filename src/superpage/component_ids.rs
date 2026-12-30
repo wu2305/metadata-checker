@@ -12,15 +12,16 @@ const CONTAINER_KEYS: [&str; 4] = ["components", "panels", "steps", "comps"];
 
 /// 让页面里每个组件的 id 唯一：重复的写作 `id@2`、`id@3`，与看板、报表的写法一致。
 ///
-/// 原 id 留给页面里按 id 引用时指的那一个。类型带点的组件（`list.column`、
+/// 节点编号只管存储，不能决定引用归属。返回改名节点的原始 id，供 PageNames 还原注册顺序。类型带点的组件（`list.column`、
 /// `floatpanel.panel`）在平台里的完整 id 是 `<所属组件>.<id>`，不会被单独的 id 引用到，
 /// 所以优先留给第一个类型不带点的组件；都带点时留给第一个。
 ///
 /// 页面的数据源、同一组件的动作若有重复 id，同样编号，原 id 留给第一个。
-pub(super) fn number_repeated_ids(page: &mut Value) {
+pub(super) fn number_repeated_ids(page: &mut Value) -> HashMap<String, String> {
+    let mut originals = HashMap::new();
     number_repeated_in(page.get_mut("sources"));
     let Some(canvas) = page.get_mut("canvas") else {
-        return;
+        return originals;
     };
     let mut occurrences: HashMap<String, Vec<bool>> = HashMap::new();
     visit_components(canvas, &mut |component| {
@@ -41,7 +42,7 @@ pub(super) fn number_repeated_ids(page: &mut Value) {
         })
         .collect();
     if repeated.is_empty() {
-        return;
+        return originals;
     }
     visit_components(canvas, &mut |component| {
         let Some((id, _)) = identity(component) else {
@@ -53,9 +54,13 @@ pub(super) fn number_repeated_ids(page: &mut Value) {
         *seen += 1;
         if *seen != *keeper + 1 {
             let unique = unused_id(id, &mut taken);
+            if let Some(assigned) = unique.as_str() {
+                originals.insert(assigned.to_owned(), id.to_owned());
+            }
             component.insert("id".to_string(), unique);
         }
     });
+    originals
 }
 
 /// 组件的 id 与类型；缺一个就不是组件。

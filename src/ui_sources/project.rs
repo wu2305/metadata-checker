@@ -81,6 +81,11 @@ impl ModelFields {
             .or_else(|| self.display_names.get(written).map(String::as_str))
     }
 
+    /// 可静态确认的输出列，按稳定顺序枚举，避免散列表顺序影响图。
+    pub(crate) fn column_ids(&self) -> BTreeSet<&str> {
+        self.columns.values().map(String::as_str).collect()
+    }
+
     pub fn declares_param(&self, name: &str) -> bool {
         self.params.iter().any(|param| param == name)
     }

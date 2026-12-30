@@ -1216,3 +1216,185 @@ fn a_dashboard_link_reads_the_components_it_passes_on() {
     );
     assert_eq!(rows, [[json!("comp:ana/a.dash|combobox1")]]);
 }
+
+/// 重排和删除会使重复输入重新编号。按容器提交应一直跟随那个容器，删除后不应转投同名输入。
+#[test]
+fn local_submit_follows_the_selected_instance_across_edits() {
+    let project = Project::new("submit-edits");
+    let left = json!({"id":"left","type":"panel","components":[
+        {"id":"x","type":"input","submitField":"model1.amount"}]});
+    let right = json!({"id":"right","type":"panel","components":[
+        {"id":"nested","type":"panel","components":[{"id":"x","type":"input","submitField":"model2.total"}]}]});
+    let literal = json!({"id":"right.x","type":"input","submitField":"model2.total"});
+    for (i, (nodes, selector, target)) in [
+        (vec![&left, &right], "RIGHT", Some("right")),
+        (vec![&right, &left], "RIGHT", Some("right")),
+        (vec![&left], "RIGHT", None),
+        (vec![&left, &right], "right.x", None),
+        (vec![&left, &literal], "right.x", Some("right.x")),
+        (vec![&right], "X", Some("x")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut components: Vec<_> = nodes.into_iter().cloned().collect();
+        components.push(button(json!([{"id":"go","actionType":"submitData","submitRange":"component","submitComponent":[selector]}])));
+        let content = page(json!(components));
+        project.write(PAGE, &content);
+        project.scan();
+        let fresh = Project::new("submit-edits-fresh");
+        fresh.write(PAGE, &content);
+        fresh.scan();
+        let links = project.links(&action("go"));
+        assert_eq!(links, fresh.links(&action("go")), "edit {i}");
+        let actual: BTreeSet<_> = links
+            .into_iter()
+            .filter(|s| s.starts_with("ActionReads comp:") || s.starts_with("FieldWrite field:"))
+            .collect();
+        let expected = target
+            .map(|id| {
+                set(&[
+                    &format!("ActionReads comp:{id}"),
+                    "FieldWrite field:model2.total",
+                    "FieldWrite field:data/tables/archive.tbl|total",
+                ])
+            })
+            .unwrap_or_default();
+        assert_eq!(actual, expected, "edit {i}");
+    }
+}
+
+#[test]
+fn automatic_filters_inherit_a_dataset_and_match_qualified_model_ids_exactly() {
+    let project = Project::with_page(
+        "filter-inherit",
+        json!([
+            {"id":"outer","type":"panel","dataSet":"model1","components":[
+                {"id":"inherited","type":"input","conditionField":"status","autoFilter":true},
+                {"id":"own","type":"input","dataSet":"model2","conditionField":"owner","autoFilter":true},
+                {"id":"unknown","type":"input","conditionField":"MODEL1.status","autoFilter":true}
+            ]}
+        ]),
+    );
+    let ids =
+        project.rows("MATCH (n:Node) WHERE n.id CONTAINS '#autoFilter.' RETURN n.id ORDER BY n.id");
+    assert_eq!(
+        ids,
+        vec![
+            vec![json!(format!("cond:{PAGE}|model1#autoFilter.inherited#0"))],
+            vec![json!(format!("cond:{PAGE}|model2#autoFilter.own#0"))]
+        ]
+    );
+}
+
+#[test]
+fn simultaneous_action_errors_cannot_cancel_at_page_level() {
+    let project = Project::with_page(
+        "compensating",
+        json!([button(json!([
+            {"id":"a","actionType":"updateData","saveDraft":true,"dataSet":"model2","dataRange":"resultset","submitRange":"primaryKey",
+             "primaryKeyFieldValues":[{"name":"id"}],"insertOrUpdate":true,
+             "fieldValues":[{"name":"total","valueType":"exp","value":"MODEL1.amount"}],
+             "insertFieldValues":[{"name":"owner","valueType":"constant","value":"me"}]},
+            {"id":"b","actionType":"copyDataTo","saveDraft":true,"sourceDataSetId":"model1","targetDataSetId":"model2",
+             "moreFields":false,"importSameFields":false,"fieldValues":[{"name":"owner","valueType":"sourceDatasetField","value":"amount"}]},
+            {"id":"c","actionType":"resetData","submitRange":"primaryKey","dataSet":["model1","model2"],"primaryKeyFieldValues":[{"name":"id"}]},
+            {"id":"d","actionType":"copyDataTo","saveDraft":true,"sourceDataSetId":"model1","targetDataSetId":"model2","importSameFields":true}
+        ]))]),
+    );
+    let facts = |id: &str| {
+        project
+            .links(&action(id))
+            .into_iter()
+            .filter(|s| {
+                s.starts_with("FieldWrite field:data/") || s.starts_with("ActionReads field:data/")
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        facts("a"),
+        set(&[
+            "FieldWrite field:data/tables/archive.tbl|total",
+            "FieldWrite field:data/tables/archive.tbl|owner",
+            "ActionReads field:data/tables/orders.tbl|amount"
+        ])
+    );
+    assert_eq!(facts("b"), set(&[]));
+    assert_eq!(
+        facts("c"),
+        set(&[
+            // 重置动作另有两条 operation=ActionLoadsData 的整表边。
+            "FieldWrite field:data/tables/orders.tbl|*",
+            "FieldWrite field:data/tables/archive.tbl|*",
+            "ActionReads field:data/tables/orders.tbl|id",
+            "ActionReads field:data/tables/archive.tbl|id"
+        ])
+    );
+    assert_eq!(
+        facts("d"),
+        set(&[
+            "ActionReads field:data/tables/orders.tbl|id",
+            "FieldWrite field:data/tables/archive.tbl|id"
+        ])
+    );
+}
+
+#[test]
+fn expression_prefers_parameter_then_component_over_a_model() {
+    let project = Project::new("shadow-model");
+    let mut content = page(json!([
+        {"id":"model1","type":"input"},
+        {"id":"label","type":"text","exp":"model1"}
+    ]));
+    content["sources"][0]["id"] = json!("MODEL1");
+    content["params"][0]["id"] = json!("model1");
+    project.write(PAGE, &content);
+    project.scan();
+    assert_eq!(
+        project.links(&component("label")),
+        set(&["DependsOn param:order_id"])
+    );
+    content["params"] = json!([]);
+    project.write(PAGE, &content);
+    project.scan();
+    assert_eq!(
+        project.links(&component("label")),
+        set(&["DependsOn comp:model1"])
+    );
+}
+
+/// 直接加载已保存页面时，注册表中的大写键最后一次登记生效。
+/// 组件编号只供图内部使用，不能把原文里的 x@2 误当作自动编号。
+#[test]
+fn bare_submit_follows_registration_while_literal_suffix_keeps_its_own_input() {
+    let project = Project::new("bare-edits");
+    let left = json!({"id":"x","type":"input","submitField":"model1.amount"});
+    let right = json!({"id":"x","type":"input","submitField":"model2.total"});
+    let upper = json!({"id":"X","type":"input","submitField":"model2.total"});
+    let literal = json!({"id":"x@2","type":"input","submitField":"model1.status"});
+    for (a, b, selector, root, column) in [
+        (&left, &right, "x", "x@3", "model2.total"),
+        (&right, &left, "X", "x@3", "model1.amount"),
+        (&left, &upper, "x", "X", "model2.total"),
+        (&left, &right, "x@2", "x@2", "model1.status"),
+    ] {
+        project.write(PAGE,&page(json!([a,b,literal,button(json!([
+            {"id":"save","actionType":"submitData","submitRange":"component","submitComponent":[selector]}
+        ]))])));
+        project.scan();
+        let actual = project
+            .links(&action("save"))
+            .into_iter()
+            .filter(|s| {
+                s.starts_with("ActionReads comp:") || s.starts_with("FieldWrite field:model")
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            actual,
+            set(&[
+                &format!("ActionReads comp:{root}"),
+                &format!("FieldWrite field:{column}")
+            ])
+        );
+    }
+}

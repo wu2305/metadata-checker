@@ -129,6 +129,8 @@ pub struct RawAction {
     pub data_range: Option<String>,
     #[serde(rename = "fieldValues", default, deserialize_with = "list")]
     pub field_values: Vec<RawFieldValue>,
+    #[serde(rename = "insertFieldValues", default, deserialize_with = "list")]
+    pub insert_field_values: Vec<RawFieldValue>,
     #[serde(default)]
     pub path: Option<Value>,
     #[serde(rename = "shortUrl", default, deserialize_with = "optional_text")]

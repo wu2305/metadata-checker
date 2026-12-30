@@ -77,6 +77,8 @@ pub struct SpgAction {
     pub trigger_type: String,
     pub submit_range: Option<String>,
     pub data_set: Option<String>,
+    /// 提交、重置可选择多个数据集。单目标动作仍用 data_set。
+    pub data_sets: Vec<String>,
     pub data_range: Option<String>,
     pub field_values: Vec<(String, String, String)>,
     pub submit_component: Vec<String>,
@@ -153,6 +155,8 @@ pub struct SuperPageMetadata {
     pub params: Vec<SpgParam>,
     pub sources: Vec<SpgSource>,
     pub components: Vec<SpgComponent>,
+    /// 仅记录编号时改变过的组件 id。不能从 @ 后缀反推，文件里也可以有这个字符。
+    pub original_component_ids: HashMap<String, String>,
     pub expressions: Vec<ComponentExpr>,
     pub reference_resources: Vec<String>,
     pub raw: serde_json::Value,

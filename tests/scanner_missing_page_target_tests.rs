@@ -521,6 +521,14 @@ fn link_params_are_scoped_to_target_paths_and_survive_independent_caller_changes
     }
 }
 
+/// 显式构造历史指纹，避免当前版本变化时字符串替换静默失效。
+fn legacy_fingerprint(current: &str, version: u32) -> String {
+    let (prefix, hash) = current.split_once('-').expect("带版本号的文件指纹");
+    let previous = format!("s{version}");
+    assert_ne!(prefix, previous);
+    format!("{previous}-{hash}")
+}
+
 /// s3 库同时带着有边的旧参数和早先残留的无边旧参数；两个目标页均仍实际存在。
 #[test]
 fn scanner_upgrade_retires_both_live_and_orphan_legacy_link_params() {
@@ -536,7 +544,7 @@ fn scanner_upgrade_retires_both_live_and_orphan_legacy_link_params() {
         let mut store = GraphDB::open(&db).expect("open");
         let mut states = store.load_file_states().expect("states");
         for state in states.values_mut() {
-            state.file_hash = state.file_hash.replacen("s19-", "s3-", 1);
+            state.file_hash = legacy_fingerprint(&state.file_hash, 3);
         }
         let canonical = "param:app/ghost.spg|order_id";
         let legacy = "param:ghost/order_id";
@@ -605,7 +613,7 @@ fn plant_legacy_stubs<S: GraphWriteStore + IndexStateStore>(store: &mut S) {
     let mut states: HashMap<String, FileState> =
         IndexStateStore::load_file_states(store).expect("states");
     for state in states.values_mut() {
-        state.file_hash = state.file_hash.replacen("s19-", "s2-", 1);
+        state.file_hash = legacy_fingerprint(&state.file_hash, 2);
     }
     let stub = |id: &str, node_type: NodeType, name: &str| Node {
         id: id.to_string(),

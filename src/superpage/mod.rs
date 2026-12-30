@@ -77,9 +77,11 @@ pub fn parse_superpage_from_value(raw_value: serde_json::Value) -> Result<SuperP
 pub fn parse_superpage_with_unique_ids(
     mut raw_value: serde_json::Value,
 ) -> Result<SuperPageMetadata> {
-    component_ids::number_repeated_ids(&mut raw_value);
+    let originals = component_ids::number_repeated_ids(&mut raw_value);
     switches::remove_switched_off(&mut raw_value);
-    parse_superpage_from_value(raw_value)
+    let mut meta = parse_superpage_from_value(raw_value)?;
+    meta.original_component_ids = originals;
+    Ok(meta)
 }
 
 /// 读取并解析 .spg 文件
@@ -612,21 +614,28 @@ fn extract_components(
             action_type: a.action_type.clone(),
             trigger_type: a.trigger_type.clone(),
             submit_range: a.submit_range.clone(),
-            data_set: a.data_set.as_ref().and_then(|v| {
-                if let Some(s) = v.as_str() {
-                    Some(s.to_string())
-                } else if let Some(arr) = v.as_array() {
-                    arr.first()
-                        .and_then(|item| item.as_str())
-                        .map(|s| s.to_string())
-                } else {
-                    None
-                }
-            }),
+            data_set: a
+                .data_set
+                .as_ref()
+                .and_then(|v| v.as_array().map_or(Some(v), |a| a.first()))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            data_sets: a
+                .data_set
+                .iter()
+                .flat_map(|v| v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice))
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect(),
             data_range: a.data_range.clone(),
             field_values: a
                 .field_values
                 .iter()
+                .chain(
+                    a.insert_field_values
+                        .iter()
+                        .filter(|_| a.action_type == "updateData"),
+                )
                 .map(|fv| {
                     (
                         fv.name.clone(),

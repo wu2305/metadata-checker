@@ -540,10 +540,10 @@ fn components_with_the_same_id_stay_apart() {
         let meta: Value = serde_json::from_str(meta[0][0].as_str().expect("meta")).expect("json");
         assert_eq!(meta["raw_expr"], json!(condition));
     }
-    has(
-        &project.links(&component("text1")),
-        &["DependsOn comp:button1"],
-    );
+    // 已保存页面按注册顺序解析裸 id，后一个按钮胜出。节点自身与动作归属仍按原编号隔离。
+    let links = project.links(&component("text1"));
+    has(&links, &["DependsOn comp:button1@2"]);
+    assert!(!links.contains("DependsOn comp:button1"), "{links:?}");
 }
 
 /// 目的：提交动作写入的正是提交范围里的输入：点名面板时包括面板里各层的输入，

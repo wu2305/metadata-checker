@@ -79,7 +79,9 @@ pub struct IndexPlan {
 /// - 19：按平台自己的页面编译结果补齐：自动过滤数据源的输入组件、经字段取到的维表列、
 ///   列表的列（`list1.column1.value`）、图片字段、条件样式的规则、看板跳转传的组件值；
 ///   画布、面板、列表、弹窗上残留的 `exp`/`value` 不再入图；组件名、参数名不分大小写。
-const SCANNER_SEMANTICS_VERSION: u32 = 19;
+/// - 20：页面表达式按参数、组件、模型的顺序解析，局部提交和根引用使用同一名称表；
+///   补齐自动过滤、按主键重置多表、暂存复制和更新插入分支的字段读写。
+const SCANNER_SEMANTICS_VERSION: u32 = 20;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];

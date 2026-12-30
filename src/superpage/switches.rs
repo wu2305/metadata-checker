@@ -31,21 +31,49 @@ const COMPONENT_SWITCHES: [(&str, &str, On); 9] = [
     ("maskCondition", "mask", On::Checked),
 ];
 
-const ACTION_SWITCHES: [(&str, &str, On); 7] = [
+const ACTION_SWITCHES: [(&str, &str, On); 6] = [
     ("conditionExp", "enabled", On::Condition),
     ("confirmMsg", "showConfirmDialog", On::Checked),
     ("insertFieldValues", "insertOrUpdate", On::Checked),
     ("responseToVarName", "setResponseToVar", On::Checked),
     ("responseToVarNames", "setResponseToVar", On::Checked),
     ("compValues", "setCompValue", On::Checked),
-    ("primaryKeyFieldValues", "dataRange", On::Is("primaryKey")),
 ];
 
 /// 没有值的组件：平台不编译它们的 `exp` 和 `value`。文件里有时留着，是组件由别的类型改来的。
 const WITHOUT_VALUE: [&str; 4] = ["canvas", "panel", "list", "dialog"];
 
-/// 按主键定位的提交动作用另一个开关，条件字段相同。
-const SUBMIT_BY_KEY: (&str, On) = ("submitRange", On::Is("primaryKey"));
+/// 每种动作只读自己的范围开关。切换动作类型时另一套旧设置可能还在。
+fn action_settings(object: &mut Map<String, Value>) {
+    let kind = object.get("actionType").and_then(Value::as_str);
+    let submit = matches!(kind, Some("resetData" | "submitData"));
+    let draft_copy =
+        kind == Some("copyDataTo") && object.get("saveDraft") == Some(&Value::Bool(true));
+    let range = object.get(if submit { "submitRange" } else { "dataRange" });
+    let by_key = On::Is("primaryKey").matches(range);
+    if submit {
+        match range.and_then(Value::as_str) {
+            Some("dataset" | "primaryKey") => {
+                object.remove("submitComponent");
+            }
+            Some("component") => {
+                object.remove("dataSet");
+            }
+            Some("page" | "dialog") => {
+                object.remove("submitComponent");
+                object.remove("dataSet");
+            }
+            _ => {}
+        }
+    }
+    if !by_key {
+        object.remove("primaryKeyFieldValues");
+    }
+    if draft_copy && object.get("moreFields") != Some(&Value::Bool(true)) {
+        object.remove("fieldValues");
+    }
+    retain_switched_on(object, &ACTION_SWITCHES);
+}
 
 impl On {
     fn matches(self, switch: Option<&Value>) -> bool {
@@ -75,14 +103,11 @@ fn visit(value: &mut Value, key: &str) {
         Value::Array(items) => items.iter_mut().for_each(|item| visit(item, key)),
         Value::Object(object) => {
             if key == "actions" {
-                let by_key = SUBMIT_BY_KEY.1.matches(object.get(SUBMIT_BY_KEY.0));
-                retain_switched_on(object, &ACTION_SWITCHES, |name| {
-                    by_key && name == "primaryKeyFieldValues"
-                });
+                action_settings(object);
             } else if object.get("id").is_some_and(Value::is_string)
                 && object.get("type").is_some_and(Value::is_string)
             {
-                retain_switched_on(object, &COMPONENT_SWITCHES, |_| false);
+                retain_switched_on(object, &COMPONENT_SWITCHES);
                 let kind = object.get("type").and_then(Value::as_str);
                 if kind.is_some_and(|kind| WITHOUT_VALUE.contains(&kind)) {
                     object.remove("exp");
@@ -97,13 +122,9 @@ fn visit(value: &mut Value, key: &str) {
     }
 }
 
-fn retain_switched_on(
-    object: &mut Map<String, Value>,
-    switches: &[(&str, &str, On)],
-    is_kept: impl Fn(&str) -> bool,
-) {
+fn retain_switched_on(object: &mut Map<String, Value>, switches: &[(&str, &str, On)]) {
     for (name, switch, on) in switches {
-        if object.contains_key(*name) && !on.matches(object.get(*switch)) && !is_kept(name) {
+        if object.contains_key(*name) && !on.matches(object.get(*switch)) {
             object.remove(*name);
         }
     }

@@ -186,9 +186,59 @@ pub struct UnresolvedName {
 #[derive(Debug, Default)]
 pub struct PageReferences {
     pub found: Vec<PageReference>,
+    /// 要等表的列清单可用才能展开的同名复制。
+    copies: Vec<SameFieldCopy>,
     pub unresolved: Vec<UnresolvedName>,
     /// 读过的全部文字的位置。
     read: HashSet<String>,
+}
+
+#[derive(Debug)]
+struct SameFieldCopy {
+    owner: ReferenceOwner,
+    path: String,
+    from: String,
+    to: String,
+    overridden: HashSet<String>,
+}
+
+impl PageReferences {
+    pub(crate) fn expand_copies<'a>(
+        &mut self,
+        fields: impl Fn(&str) -> Option<&'a crate::ui_sources::ModelFields>,
+    ) {
+        for copy in self.copies.drain(..) {
+            let (Some(source), Some(target)) = (fields(&copy.from), fields(&copy.to)) else {
+                continue;
+            };
+            for field in source.column_ids() {
+                let Some(dest) = target.column(field) else {
+                    continue;
+                };
+                // 显式设置最后覆盖同名列；保留源行实际读取的列。
+                for (model, column, usage) in [
+                    (&copy.from, field, ReferenceUse::Read),
+                    (&copy.to, dest, ReferenceUse::Write),
+                ] {
+                    if usage == ReferenceUse::Write
+                        && copy.overridden.contains(&dest.to_lowercase())
+                    {
+                        continue;
+                    }
+                    self.found.push(PageReference {
+                        owner: copy.owner.clone(),
+                        target: model_field(model, column),
+                        usage,
+                        key: "importSameFields".into(),
+                        json_path: copy.path.clone(),
+                        text: format!("{model}.{column}"),
+                        from_context: false,
+                        to_itself: false,
+                    });
+                }
+            }
+        }
+    }
 }
 
 impl PageReferences {
@@ -344,7 +394,7 @@ pub fn source_expressions(meta: &SuperPageMetadata) -> Vec<SourceExpression> {
         }
     }
     if let Some(canvas) = meta.raw.get("canvas") {
-        automatic_filters(canvas, "canvas", &page_names, &mut found);
+        automatic_filters(canvas, "canvas", &page_names, None, &mut found);
     }
     found
 }
@@ -357,13 +407,14 @@ fn automatic_filters(
     value: &Value,
     path: &str,
     names: &PageNames<'_>,
+    inherited: Option<&str>,
     found: &mut Vec<SourceExpression>,
 ) {
     let object = match value {
         Value::Object(object) => object,
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
-                automatic_filters(item, &format!("{path}[{index}]"), names, found);
+                automatic_filters(item, &format!("{path}[{index}]"), names, inherited, found);
             }
             return;
         }
@@ -372,13 +423,28 @@ fn automatic_filters(
     let text = |object: &Map<String, Value>, key: &str| {
         object.get(key).and_then(Value::as_str).map(str::to_string)
     };
-    let mut add = |id: &str, role: SourceRole, raw: String, json_path: String| {
-        let named = raw.trim().split_once('.');
-        let Some((source, field)) =
-            named.and_then(|(source, field)| Some((names.source(source)?, field)))
-        else {
-            return;
+    let dataset = object
+        .get("dataSet")
+        .and_then(Value::as_str)
+        .map(|id| names.source(id))
+        .unwrap_or(inherited);
+    let mut add = |id: &str, role: SourceRole, raw: String, json_path: String, input: bool| {
+        // 输入组件走 getFieldByExp，模型 id 必须精确匹配。过滤栏的 field 走另一条编译路径。
+        let (source, field) = match raw.trim().split_once('.') {
+            Some((model, field)) => {
+                let Some(source) = names.source(model).filter(|id| !input || *id == model) else {
+                    return;
+                };
+                (source, field)
+            }
+            None => {
+                let Some(source) = dataset else { return };
+                (source, raw.trim())
+            }
         };
+        if field.is_empty() {
+            return;
+        }
         let component = ReferenceTarget::Component {
             id: id.to_string(),
             property: None,
@@ -401,7 +467,7 @@ fn automatic_filters(
     {
         if let Some(raw) = text(object, "conditionField") {
             let role = SourceRole::AutoFilter(id.clone());
-            add(&id, role, raw, format!("{path}.conditionField"));
+            add(&id, role, raw, format!("{path}.conditionField"), true);
         }
         let parts = object.get("comps").and_then(Value::as_array);
         for (index, part) in parts.into_iter().flatten().enumerate() {
@@ -415,12 +481,18 @@ fn automatic_filters(
                     true => SourceRole::AutoSort(id.clone()),
                     false => SourceRole::AutoFilter(id.clone()),
                 };
-                add(&id, role, raw, format!("{path}.comps[{index}].field"));
+                add(
+                    &id,
+                    role,
+                    raw,
+                    format!("{path}.comps[{index}].field"),
+                    false,
+                );
             }
         }
     }
     for (key, child) in object {
-        automatic_filters(child, &format!("{path}.{key}"), names, found);
+        automatic_filters(child, &format!("{path}.{key}"), names, dataset, found);
     }
 }
 
@@ -519,7 +591,7 @@ impl<'v> Collector<'v> {
             self.key_reads(object, path, &scope);
         } else if !NON_COMPONENT_CONTAINER_KEYS.contains(&key)
             && let (Some(id), Some(_)) = (text("id"), text("type"))
-            && self.names.component(id) == Some(id)
+            && self.names.has_instance(id)
         {
             scope.owner = Some(ReferenceOwner::Component(id.to_string()));
             scope.action = None;
@@ -527,7 +599,14 @@ impl<'v> Collector<'v> {
                 .iter()
                 .filter_map(|name| object.get(*name))
                 .find_map(|value| self.first_source(value));
-            scope.data_set = own_data_set.or(outer.data_set);
+            scope.data_set = own_data_set.or(outer.data_set).or_else(|| {
+                // 输入表达式找不到宿主数据集时，还可以使用 dimension 指向的模型。
+                if text("type") == Some("input") {
+                    self.names.source(text("dimension")?)
+                } else {
+                    None
+                }
+            });
             if let Some(source) = own_data_set {
                 self.component_writes(object, source, path, &scope);
             }
@@ -552,6 +631,17 @@ impl<'v> Collector<'v> {
                 _ => false,
             };
             let child_path = format!("{path}.{name}");
+            // 常量即使写成 src.qty 也不读取这一列；复制源列由 field_writes 单独处理。
+            if name == "value"
+                && matches!(
+                    key,
+                    "fieldValues" | "insertFieldValues" | "primaryKeyFieldValues"
+                )
+                && matches!(text("valueType"), Some("constant" | "sourceDatasetField"))
+            {
+                self.result.read.insert(child_path);
+                continue;
+            }
             match child {
                 Value::String(filter) if name == "itemFilter" && !filter.is_empty() => {
                     let mut scope = scope.clone();
@@ -656,24 +746,29 @@ impl<'v> Collector<'v> {
     /// 按主键定位行的动作：主键列决定碰到哪些行。开关没有打开的已经去掉，
     /// 见 [`crate::superpage::switches`]。
     fn key_reads(&mut self, action: &'v Map<String, Value>, path: &str, scope: &Scope<'v>) {
-        let source = action.get("dataSet").and_then(|set| self.first_source(set));
+        let Some(data) = action.get("dataSet") else {
+            return;
+        };
         let keys = action
             .get("primaryKeyFieldValues")
             .and_then(Value::as_array);
-        let (Some(source), Some(keys)) = (source, keys) else {
-            return;
-        };
-        for (index, key) in keys.iter().enumerate() {
-            let column = key.get("name").and_then(Value::as_str).unwrap_or_default();
-            if !column.trim().is_empty() {
-                let path = format!("{path}.primaryKeyFieldValues[{index}].name");
-                let place = ("primaryKeyFieldValues", column, path.as_str());
-                self.push(
-                    model_field(source, column),
-                    ReferenceUse::Read,
-                    place,
-                    scope,
-                );
+        let Some(keys) = keys else { return };
+        let sets = data
+            .as_array()
+            .map_or(std::slice::from_ref(data), Vec::as_slice);
+        for source in self.names.data_sets(sets.iter().filter_map(Value::as_str)) {
+            for (index, key) in keys.iter().enumerate() {
+                let column = key.get("name").and_then(Value::as_str).unwrap_or_default();
+                if !column.trim().is_empty() {
+                    let path = format!("{path}.primaryKeyFieldValues[{index}].name");
+                    let place = ("primaryKeyFieldValues", column, path.as_str());
+                    self.push(
+                        model_field(source, column),
+                        ReferenceUse::Read,
+                        place,
+                        scope,
+                    );
+                }
             }
         }
     }
@@ -686,6 +781,23 @@ impl<'v> Collector<'v> {
         let source_of = |key: &str| action.get(key).and_then(|value| self.first_source(value));
         let (from, to) = (source_of("sourceDataSetId"), source_of("targetDataSetId"));
         let pairs = action.get("fieldValues").and_then(Value::as_array);
+        if scope.action_type() == "copyDataTo"
+            && action.get("saveDraft") == Some(&Value::Bool(true))
+            && action.get("importSameFields") == Some(&Value::Bool(true))
+            && let (Some(from), Some(to), Some(owner)) = (from, to, &scope.owner)
+        {
+            self.result.copies.push(SameFieldCopy {
+                owner: owner.clone(),
+                path: format!("{path}.importSameFields"),
+                from: from.into(),
+                to: to.into(),
+                overridden: pairs
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| Some(p.get("name")?.as_str()?.to_lowercase()))
+                    .collect(),
+            });
+        }
         for (index, pair) in pairs.into_iter().flatten().enumerate() {
             let path = format!("{path}.fieldValues[{index}]");
             let text = |name: &str| pair.get(name).and_then(Value::as_str);
@@ -741,6 +853,17 @@ impl<'v> Collector<'v> {
             let detail = format!("parameter '{text}' is not declared on this page");
             return self.unresolved(path, detail, scope);
         }
+        if let Some(usage) = component_use(key, scope.action.is_some()) {
+            let Some(id) = self.names.component(text) else {
+                let detail = format!("component '{text}' does not exist on this page");
+                return self.unresolved(path, detail, scope);
+            };
+            let target = ReferenceTarget::Component {
+                id: id.to_string(),
+                property: None,
+            };
+            return self.push(target, usage, place, scope);
+        }
         if let Some((source, field)) = text.trim().split_once('.')
             && let Some(source) = self.names.source(source)
             && is_plain_field(field)
@@ -755,17 +878,6 @@ impl<'v> Collector<'v> {
                 field: None,
             };
             return self.push(target, source_use(key, scope.action_type()), place, scope);
-        }
-        if let Some(usage) = component_use(key, scope.action.is_some()) {
-            let Some(id) = self.names.component(text) else {
-                let detail = format!("component '{text}' does not exist on this page");
-                return self.unresolved(path, detail, scope);
-            };
-            let target = ReferenceTarget::Component {
-                id: id.to_string(),
-                property: None,
-            };
-            return self.push(target, usage, place, scope);
         }
         if LOOSE_KEYS.contains(&key) {
             self.expression(text, Reading::Loose, place, scope);
@@ -827,14 +939,14 @@ impl<'v> Collector<'v> {
         };
         for name in names {
             let mut from_context = false;
-            let target = if let Some(target) = self.names.resolve(&name.chain) {
-                target
-            } else if let (true, Some(own)) = (is_self(&name.chain), &scope.owner) {
+            let target = if let (true, Some(own)) = (is_self(&name.chain), &scope.owner) {
                 // `self` 是条件样式所在的组件
                 ReferenceTarget::Component {
                     id: own.component().to_string(),
                     property: None,
                 }
+            } else if let Some(target) = self.names.resolve(&name.chain) {
+                target
             } else if reading == Reading::Loose {
                 continue;
             } else if let Some(items) = scope.items {

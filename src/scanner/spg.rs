@@ -300,6 +300,7 @@ pub fn scan_raw_occurrences(value: &serde_json::Value, logical_path: &str) -> Ve
 
 /// 页面里可提交的输入组件，以及它们写入的 `<数据源>.<字段>`。
 struct SubmitFields<'a> {
+    names: crate::superpage::page_names::PageNames<'a>,
     /// `(组件 id, submitField)`，按页面顺序；上传、签名一类组件一个写几列，各占一项。
     fields: Vec<(&'a str, Cow<'a, str>)>,
     components: HashMap<&'a str, &'a SpgComponent>,
@@ -307,9 +308,10 @@ struct SubmitFields<'a> {
 
 impl<'a> SubmitFields<'a> {
     fn new(
-        components: &'a [SpgComponent],
+        meta: &'a crate::superpage::SuperPageMetadata,
         references: &'a crate::superpage::references::PageReferences,
     ) -> Self {
+        let components = &meta.components;
         let mut by_id = HashMap::new();
         for component in components {
             by_id.entry(component.id.as_str()).or_insert(component);
@@ -331,6 +333,7 @@ impl<'a> SubmitFields<'a> {
         Self {
             fields,
             components: by_id,
+            names: crate::superpage::page_names::PageNames::new(meta),
         }
     }
 
@@ -351,11 +354,20 @@ impl<'a> SubmitFields<'a> {
         let roots: Vec<&str> = match action.submit_range.as_deref() {
             Some("page") => return self.all(),
             Some("dataset") => {
-                let source = action.data_set.as_deref();
-                let in_source = |field: &&str| field.split('.').next() == source;
+                let sources = self.names.data_sets(&action.data_sets);
+                let in_source = |field: &&str| {
+                    field
+                        .split_once('.')
+                        .and_then(|(id, _)| self.names.source(id))
+                        .is_some_and(|id| sources.contains(&id))
+                };
                 return self.all().into_iter().filter(in_source).collect();
             }
-            Some("component") => action.submit_component.iter().map(String::as_str).collect(),
+            Some("component") => action
+                .submit_component
+                .iter()
+                .filter_map(|id| self.names.component(id))
+                .collect(),
             Some("dialog") => dialog()
                 .map(|found| found.id.as_str())
                 .into_iter()
@@ -1436,12 +1448,13 @@ pub fn process_spg_file_in_catalog(
         .iter()
         .map(|source| source.id.clone())
         .collect();
-    let references = if identity_mode.page_local() {
+    let mut references = if identity_mode.page_local() {
         crate::superpage::references::page_references(&meta)
     } else {
         Default::default()
     };
     let sources = PageSources::resolve(&page_key, &meta, &references, identity_mode)?;
+    references.expand_copies(|id| sources.fields_of(id));
     let scope = PageScope {
         page: &page_key,
         local_models: &local_models,
@@ -1542,7 +1555,7 @@ pub fn process_spg_file_in_catalog(
         }
     }
 
-    let submit_fields = SubmitFields::new(&meta.components, &references);
+    let submit_fields = SubmitFields::new(&meta, &references);
     // 旧图保持原来的内容
     let settings = scope
         .enabled
@@ -1557,7 +1570,7 @@ pub fn process_spg_file_in_catalog(
         meta.components.iter().map(|c| c.id.as_str()).collect();
     // 项目图不为不存在的组件造节点，这类引用由扫描诊断报告；旧图保持原有行为
     let undeclared = |id: &str| scope.enabled && !component_id_set.contains(id);
-    let page_names = crate::superpage::page_names::PageNames::new(&meta);
+    let page_names = &submit_fields.names;
     let is_part = |id: &str, property: &str| {
         let part = property.split('.').next().unwrap_or(property);
         let owner = page_names.component(id);
@@ -2052,7 +2065,7 @@ pub fn process_spg_file_in_catalog(
                                 &scope,
                             )?;
                             // If value_type is "exp", parse expression refs for dependency analysis
-                            if value_type == "exp" {
+                            if !scope.enabled && value_type == "exp" {
                                 let refs = crate::superpage::parse_expression_refs(field_value);
                                 for ref_type in refs {
                                     if let crate::superpage::RefType::ModelField(model, field) =
@@ -2399,11 +2412,22 @@ pub fn process_spg_file_in_catalog(
                     }
                 }
                 "resetData" | "newData" | "refreshModels" | "refreshData" | "loadData" => {
-                    let mut targets: Vec<String> = Vec::new();
-                    if let Some(ref ds) = action.data_set {
-                        targets.push(ds.clone());
-                    }
-                    for sc in &action.submit_component {
+                    let mut targets: Vec<String> =
+                        if scope.enabled && action.action_type == "resetData" {
+                            submit_fields
+                                .names
+                                .data_sets(&action.data_sets)
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect()
+                        } else {
+                            action.data_set.iter().cloned().collect()
+                        };
+                    let selected = action
+                        .submit_component
+                        .iter()
+                        .map(|id| submit_fields.names.component(id).unwrap_or(id));
+                    for sc in selected.clone() {
                         if let Some(submit_field) = submit_fields.of_component(sc) {
                             let parts: Vec<&str> = submit_field.split('.').collect();
                             if !parts.is_empty() {
@@ -2414,7 +2438,7 @@ pub fn process_spg_file_in_catalog(
                     }
                     if action.data_set.is_none() {
                         // 不写任何列的组件没有数据源可连，直接连到组件；同一动作里其余组件写列与否不影响它
-                        let without_field = action.submit_component.iter().filter(|id| {
+                        let without_field = selected.filter(|id| {
                             !undeclared(id) && submit_fields.of_component(id).is_none()
                         });
                         for sc in without_field {
