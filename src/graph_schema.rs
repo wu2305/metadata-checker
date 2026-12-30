@@ -1295,7 +1295,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
     },
     EdgeTypeSchema {
         edge_type: EdgeType::ActionValidates,
-        summary: "A validateData action validates a model field.",
+        summary: "A form validation action or the validation step of submitData checks a model field.",
         emitted: true,
         endpoints: &[pair(NodeType::Action, NodeType::Model)],
         field_path: FieldPathUse::Always,
@@ -1312,9 +1312,9 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         ],
         producers: &[producer(
             SPG,
-            "validateData: for each component in the validate range that has a submitField, one edge per model.field (through add_model_write_with_scope, so a FieldWrite edge with operation ActionValidates comes with it).",
+            "validateForm, legacy validateData, and project submitData with validation enabled (default). Each selected, visible bound input contributes a model edge and a FieldWrite with operation ActionValidates. A nested dialog or canvas requires selection as a root. The draft submitCondition does not suppress validation.",
         )],
-        absent_when: "Only validateData actions over components with a submitField produce it.",
+        absent_when: "No selected bound inputs, disabled action, or validation explicitly disabled for a submission.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::ActionLoadsData,

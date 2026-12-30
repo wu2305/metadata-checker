@@ -485,7 +485,7 @@ An action controls a UI component: opens or closes a dialog, shows or hides a co
 
 ### ActionValidates
 
-A validateData action validates a model field.
+A form validation action or the validation step of submitData checks a model field.
 
 - endpoints: Action -> Model
 - field_path: always set (<model>.<field> that is validated.)
@@ -499,8 +499,8 @@ A validateData action validates a model field.
   - `target_model` (string): Model validated.
   - `target_field` (string): Field validated.
 - produced by:
-  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: validateData: for each component in the validate range that has a submitField, one edge per model.field (through add_model_write_with_scope, so a FieldWrite edge with operation ActionValidates comes with it).
-- when absent: Only validateData actions over components with a submitField produce it.
+  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: validateForm, legacy validateData, and project submitData with validation enabled (default). Each selected, visible bound input contributes a model edge and a FieldWrite with operation ActionValidates. A nested dialog or canvas requires selection as a root. The draft submitCondition does not suppress validation.
+- when absent: No selected bound inputs, disabled action, or validation explicitly disabled for a submission.
 
 ### ActionLoadsData
 

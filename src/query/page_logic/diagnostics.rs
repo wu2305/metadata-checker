@@ -257,7 +257,13 @@ pub(super) fn build_page_logic_diagnostics(
             .unwrap_or("unknown");
         let is_query_refresh_like = matches!(
             action_type,
-            "loadData" | "resetData" | "refreshData" | "refreshModels" | "newData" | "validateData"
+            "loadData"
+                | "resetData"
+                | "refreshData"
+                | "refreshModels"
+                | "newData"
+                | "validateData"
+                | "validateForm"
         ) || matches!(
             action_category,
             "data_read" | "data_refresh" | "data_initialization" | "validation"

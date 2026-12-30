@@ -59,6 +59,20 @@ impl<'v> PageSettings<'v> {
             == Some(&Value::Bool(false))
     }
 
+    /// collectInvalidMessage 对字面隐藏的组件和子树不校验。条件表达式可能在运行时为真。
+    pub(super) fn hides_from_validation(&self, id: &str) -> bool {
+        let visible = self.components.get(id).and_then(|c| c.get("visible"));
+        matches!(visible, Some(Value::Bool(false)))
+            || visible.and_then(Value::as_str) == Some("false")
+    }
+
+    /// SubmitDataActionHandler 默认先校验，明确关闭时才省略。
+    pub(super) fn validates_before_submit(&self, component: &str, index: usize) -> bool {
+        self.action(component, index)
+            .and_then(|a| a.get("validateData"))
+            != Some(&Value::Bool(false))
+    }
+
     /// 把组件原文里的设置补进节点的 `meta`。
     pub fn describe_component(&self, id: &str, meta: &mut Value) {
         let Some(component) = self.components.get(id) else {

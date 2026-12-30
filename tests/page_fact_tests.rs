@@ -129,6 +129,21 @@ impl Project {
             .collect()
     }
 
+    /// 同一动作对同一列可以先校验再写入，两条伴随边分别核对。
+    fn action_fields(&self, id: &str, operation: &str) -> BTreeSet<String> {
+        self.rows(&format!(
+            "MATCH (a:Node)-[r:FieldWrite]->(b:Node) WHERE a.id = '{}' RETURN r.meta, b.id",
+            action(id)
+        ))
+        .into_iter()
+        .filter_map(|row| {
+            let meta: Value = serde_json::from_str(row[0].as_str().unwrap()).unwrap();
+            (meta["operation"] == operation)
+                .then(|| row[1].as_str().unwrap().replace(&format!("{PAGE}|"), ""))
+        })
+        .collect()
+    }
+
     /// 读不成而被跳过的文件。
     fn skipped(&self) -> Vec<String> {
         let entries = self.diagnostics().into_iter();
@@ -1419,9 +1434,10 @@ fn draft_conditions_apply_only_between_the_selected_root_and_input() {
     ]));
     let writes = |id: &str| {
         project
-            .links(&action(id))
+            .action_fields(id, "ActionWrites")
             .into_iter()
-            .filter(|s| s.starts_with("FieldWrite field:model"))
+            .filter(|s| s.starts_with("field:model"))
+            .map(|s| format!("FieldWrite {s}"))
             .collect::<BTreeSet<_>>()
     };
     let amount = set(&["FieldWrite field:model1.amount"]);
@@ -1756,4 +1772,76 @@ fn writer_paths_follow_real_field_ids_and_skip_validation() {
             .any(|s| s.edge.edge_type == "FieldWrite"
                 && (s.to.node_id == validate || s.from.node_id == validate))
     );
+}
+
+/// 校验跳过不可见子树和未点名的对话框。提交条件只影响写入，两个操作必须能同时存在。
+#[test]
+fn form_validation_and_draft_collection_have_independent_gates() {
+    let project = Project::with_page(
+        "form-gates",
+        json!([
+            {"id":"hidden","type":"panel","visible":"false","components":[
+                {"id":"a","type":"input","submitField":"model1.id"}]},
+            {"id":"stopped","type":"panel","submitCondition":false,"components":[
+                {"id":"b","type":"input","submitField":"model1.amount"}]},
+            {"id":"both","type":"input","submitField":"model2.total"},
+            {"id":"d","type":"dialog","components":[
+                {"id":"c","type":"input","submitField":"model1.status"},
+                {"id":"off","type":"input","visible":false,"submitField":"model2.owner"}]},
+            button(json!([
+                {"id":"save","actionType":"submitData","saveDraft":true},
+                {"id":"only","actionType":"submitData","saveDraft":true,"validateData":false},
+                {"id":"page","actionType":"validateForm","submitComponent":["d"]},
+                {"id":"nested","actionType":"validateForm","submitRange":"component","submitComponent":["hidden","a","d"]},
+                {"id":"off","actionType":"validateForm","submitRange":"component","submitComponent":["off"]},
+                {"id":"models","actionType":"submitData","submitRange":"dataset","dataSet":["model1"]},
+                {"id":"disabled","actionType":"validateForm","enabled":false}
+            ]))
+        ]),
+    );
+    let validated = set(&[
+        "field:model1.amount",
+        "field:data/tables/orders.tbl|amount",
+        "field:model2.total",
+        "field:data/tables/archive.tbl|total",
+    ]);
+    let written = set(&[
+        "field:model1.id",
+        "field:data/tables/orders.tbl|id",
+        "field:model2.total",
+        "field:data/tables/archive.tbl|total",
+        "field:model1.status",
+        "field:data/tables/orders.tbl|status",
+        "field:model2.owner",
+        "field:data/tables/archive.tbl|owner",
+    ]);
+    for id in ["save", "only"] {
+        assert_eq!(project.action_fields(id, "ActionWrites"), written);
+    }
+    for id in ["save", "page"] {
+        assert_eq!(project.action_fields(id, "ActionValidates"), validated);
+    }
+    assert_eq!(
+        project.action_fields("nested", "ActionValidates"),
+        set(&[
+            "field:model1.id",
+            "field:data/tables/orders.tbl|id",
+            "field:model1.status",
+            "field:data/tables/orders.tbl|status"
+        ])
+    );
+    assert!(
+        !project
+            .links(&action("page"))
+            .contains("ActionReads comp:d")
+    );
+    for id in ["only", "off", "models", "disabled"] {
+        assert!(
+            project.action_fields(id, "ActionValidates").is_empty(),
+            "{id}"
+        );
+    }
+    for id in ["page", "nested", "off", "disabled"] {
+        assert!(project.action_fields(id, "ActionWrites").is_empty(), "{id}");
+    }
 }

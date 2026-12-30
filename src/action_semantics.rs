@@ -9,7 +9,7 @@ pub fn classify_action(action_type: &str) -> &'static str {
         "link" | "showDialog" => "navigation",
         "setParamValue" => "param_mutation",
         "showComponent" | "hideComponent" | "switchPanel" | "closeDialog" => "ui_control",
-        "validateData" => "validation",
+        "validateData" | "validateForm" => "validation",
         "newData" => "data_initialization",
         "resetData" | "refreshModels" | "refreshData" => "data_refresh",
         "script" => "script_execution",
@@ -134,7 +134,7 @@ pub fn build_semantic_summary(
         "hideComponent" => {
             format!("点击 {} 后隐藏组件", component_name)
         }
-        "validateData" => {
+        "validateData" | "validateForm" => {
             format!("点击 {} 后校验数据", component_name)
         }
         "newData" => {

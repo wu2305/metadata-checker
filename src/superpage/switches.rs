@@ -48,8 +48,9 @@ fn action_settings(object: &mut Map<String, Value>) {
     let kind = object.get("actionType").and_then(Value::as_str);
     let submit = matches!(
         kind,
-        Some("resetData" | "submitData" | "newData" | "loadData" | "validateData")
+        Some("resetData" | "submitData" | "newData" | "loadData" | "validateData" | "validateForm")
     );
+    let default_scope = matches!(kind, Some("submitData" | "validateForm"));
     let row_action = matches!(kind, Some("copyDataTo" | "updateData" | "deleteData"));
     let deleting = kind == Some("deleteData");
     let draft_submit = kind == Some("submitData") && On::Checked.matches(object.get("saveDraft"));
@@ -76,6 +77,10 @@ fn action_settings(object: &mut Map<String, Value>) {
                 object.remove("dataSet");
             }
             Some("page" | "dialog" | "default") => {
+                object.remove("submitComponent");
+                object.remove("dataSet");
+            }
+            None if default_scope => {
                 object.remove("submitComponent");
                 object.remove("dataSet");
             }

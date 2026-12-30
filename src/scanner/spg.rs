@@ -298,10 +298,20 @@ pub fn scan_raw_occurrences(value: &serde_json::Value, logical_path: &str) -> Ve
     occurrences
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormOperation {
+    Submit,
+    Validate,
+}
+
 /// 页面里可提交的输入组件，以及它们写入的 `<数据源>.<字段>`。
 struct SubmitFields<'a> {
     names: crate::superpage::page_names::PageNames<'a>,
     blocked: HashSet<&'a str>,
+    hidden: HashSet<&'a str>,
+    /// 只在从上层递归进入时生效，点名内部根不受影响。
+    nested_canvases: HashSet<&'a str>,
+    skipped_parts: HashSet<&'a str>,
     /// `(组件 id, submitField)`，按页面顺序；上传、签名一类组件一个写几列，各占一项。
     fields: Vec<(&'a str, Cow<'a, str>)>,
     /// 按先序提取组件，因此一个子树的全部字段连续。旧库的重复 id 无法唯一定位子树。
@@ -317,9 +327,25 @@ impl<'a> SubmitFields<'a> {
     ) -> Self {
         let components = &meta.components;
         let mut blocked = HashSet::new();
+        let mut hidden = HashSet::new();
+        let mut nested_canvases = HashSet::new();
+        let mut skipped_parts = HashSet::new();
+        // AnaNodeData.getChildren 有普通子组件时只返回普通子组件，否则才取部件。
+        let mut parents_with_children = HashSet::new();
         let mut by_id = HashMap::new();
         for component in components {
             by_id.entry(component.id.as_str()).or_insert(component);
+            if let Some(parent) = component.parent_id.as_deref() {
+                if !crate::superpage::page_names::is_part(&component.component_type) {
+                    parents_with_children.insert(parent);
+                }
+                if matches!(component.component_type.as_str(), "canvas" | "dialog") {
+                    nested_canvases.insert(component.id.as_str());
+                }
+            }
+            if settings.is_some_and(|s| s.hides_from_validation(&component.id)) {
+                hidden.insert(component.id.as_str());
+            }
             // canSaveDraft 对内部部件跳过提交条件。
             if settings.is_some_and(|s| s.blocks_draft(&component.id))
                 && !crate::superpage::page_names::is_part(&component.component_type)
@@ -338,6 +364,14 @@ impl<'a> SubmitFields<'a> {
         for component in components {
             let first = fields.len();
             let id = component.id.as_str();
+            if crate::superpage::page_names::is_part(&component.component_type)
+                && component
+                    .parent_id
+                    .as_deref()
+                    .is_some_and(|p| parents_with_children.contains(p))
+            {
+                skipped_parts.insert(id);
+            }
             if component.submit_data != Some(false) {
                 if let Some(field) = component.properties.get("submitField") {
                     fields.push((id, Cow::Borrowed(field.as_str())));
@@ -364,6 +398,9 @@ impl<'a> SubmitFields<'a> {
             fields,
             subtrees,
             blocked,
+            hidden,
+            nested_canvases,
+            skipped_parts,
             components: by_id,
             names: crate::superpage::page_names::PageNames::new(meta),
         }
@@ -383,15 +420,34 @@ impl<'a> SubmitFields<'a> {
 
     /// 提交、校验动作包括的字段。范围的含义与平台执行时一致：点名容器时包括里面的全部输入；
     /// 没设范围时是按钮所在的对话框，不在对话框里才是整页。
-    fn of_action(&self, host: &SpgComponent, action: &SpgAction) -> Vec<&str> {
+    fn of_action(
+        &self,
+        host: &SpgComponent,
+        action: &SpgAction,
+        operation: FormOperation,
+    ) -> Vec<&str> {
         let dialog = || {
             let mut around = self.with_ancestors(&host.id);
             let found = around.find(|component| component.component_type == "dialog")?;
             self.names.registered_dialog(&found.id)
         };
-        let submitting = action.action_type == "submitData";
+        let submitting = operation == FormOperation::Submit;
+        // 平台按固定的 canvas id 查找整页。若同名组件覆盖了它，按实际登记的子树算。
+        let page = || {
+            self.names
+                .component("canvas")
+                .filter(|id| {
+                    self.components
+                        .get(id)
+                        .is_some_and(|c| c.parent_id.is_some())
+                })
+                .map(|id| vec![id])
+        };
         let roots: Option<Vec<&str>> = match action.submit_range.as_deref() {
-            Some("page") => None,
+            Some("page") => page(),
+            Some("dataset") if !submitting && action.action_type != "validateData" => {
+                return Vec::new();
+            }
             Some("dataset") => {
                 let sources = self.names.data_sets(&action.data_sets);
                 let in_source = |field: &&str| {
@@ -410,9 +466,17 @@ impl<'a> SubmitFields<'a> {
                     .collect(),
             ),
             Some("dialog") => Some(dialog().into_iter().collect()),
-            _ => dialog().map(|id| vec![id]),
+            _ => dialog().map(|id| vec![id]).or_else(page),
         };
-        if roots.is_none() && (!submitting || self.blocked.is_empty()) {
+        let blocked = if submitting {
+            &self.blocked
+        } else {
+            &self.hidden
+        };
+        let unrestricted = blocked.is_empty()
+            && self.skipped_parts.is_empty()
+            && (submitting || self.nested_canvases.is_empty());
+        if roots.is_none() && unrestricted {
             return self.all();
         }
         let roots = roots.map(|ids| ids.into_iter().collect::<HashSet<_>>());
@@ -424,13 +488,13 @@ impl<'a> SubmitFields<'a> {
             ranges.push(0..self.fields.len());
         }
         let in_scope = |id: &str| {
-            if self.subtrees.is_some() && (!submitting || self.blocked.is_empty()) {
+            if self.subtrees.is_some() && unrestricted {
                 return true;
             }
             // BI 从每个被点名的根独立调用 saveDraft0。即使外层根被拦截，也要
             // 保留点名的内层根。合并区间只给出候选，不影响判定时使用的原始根集合。
             for component in self.with_ancestors(id) {
-                if submitting && self.blocked.contains(component.id.as_str()) {
+                if blocked.contains(component.id.as_str()) {
                     return false;
                 }
                 if roots
@@ -438,6 +502,12 @@ impl<'a> SubmitFields<'a> {
                     .is_some_and(|ids| ids.contains(component.id.as_str()))
                 {
                     return true;
+                }
+                // 校验不会从外层递归进入对话框或嵌套画布。直接点名时已在上面命中。
+                if (!submitting && self.nested_canvases.contains(component.id.as_str()))
+                    || self.skipped_parts.contains(component.id.as_str())
+                {
+                    return false;
                 }
             }
             roots.is_none()
@@ -2111,28 +2181,49 @@ pub(super) fn process_parsed_page(
             }
 
             match action.action_type.as_str() {
-                "submitData" => {
-                    for submit_field in submit_fields.of_action(comp, action) {
-                        let parts: Vec<&str> = submit_field.split('.').collect();
-                        if parts.len() >= 2 {
-                            let model = parts[0];
-                            let field = parts[1..].join(".");
+                "submitData" | "validateData" | "validateForm" => {
+                    let submits = action.action_type == "submitData";
+                    let validates = !submits
+                        || settings
+                            .as_ref()
+                            .is_some_and(|s| s.validates_before_submit(&comp.id, index));
+                    for (enabled, operation, edge, verb) in [
+                        (
+                            validates,
+                            FormOperation::Validate,
+                            EdgeType::ActionValidates,
+                            "validates",
+                        ),
+                        (
+                            submits,
+                            FormOperation::Submit,
+                            EdgeType::ActionWrites,
+                            "writes to",
+                        ),
+                    ] {
+                        if !enabled {
+                            continue;
+                        }
+                        for submit_field in submit_fields.of_action(comp, action, operation) {
+                            let Some((model, field)) = submit_field.split_once('.') else {
+                                continue;
+                            };
                             let action_meta = serde_json::json!({
-                                "reason": format!("Action 'submitData' writes to field '{}'", field),
+                                "reason": format!("Action '{}' {verb} field '{field}'", action.action_type),
                                 "actor_kind": "action",
                                 "actor_id": action_id,
-                                "operation": "ActionWrites",
+                                "operation": format!("{edge:?}"),
                                 "trigger": action.trigger_type,
                                 "target_model": model,
                                 "target_field": field,
-                                "source_expr": format!("{}.{}", model, field),
+                                "source_expr": submit_field,
                             });
                             add_model_write_with_scope(
                                 graph,
                                 &action_id,
                                 model,
-                                &field,
-                                EdgeType::ActionWrites,
+                                field,
+                                edge.clone(),
                                 action_meta,
                                 &scope,
                             )?;
@@ -2456,34 +2547,6 @@ pub(super) fn process_parsed_page(
                             None,
                             Some(ctrl_meta),
                         )?;
-                    }
-                }
-                "validateData" => {
-                    for submit_field in submit_fields.of_action(comp, action) {
-                        let parts: Vec<&str> = submit_field.split('.').collect();
-                        if parts.len() >= 2 {
-                            let model = parts[0];
-                            let field = parts[1..].join(".");
-                            let val_meta = serde_json::json!({
-                                "reason": format!("Action 'validateData' validates field '{}'", field),
-                                "actor_kind": "action",
-                                "actor_id": action_id,
-                                "operation": "ActionValidates",
-                                "trigger": action.trigger_type,
-                                "target_model": model,
-                                "target_field": field,
-                                "source_expr": format!("{}.{}", model, field),
-                            });
-                            add_model_write_with_scope(
-                                graph,
-                                &action_id,
-                                model,
-                                &field,
-                                EdgeType::ActionValidates,
-                                val_meta,
-                                &scope,
-                            )?;
-                        }
                     }
                 }
                 "refreshModels" if let Some(settings) = &settings => {
@@ -3033,7 +3096,15 @@ mod submit_scope_tests {
                         wanted.push("s.literal");
                     }
                     assert_eq!(
-                        fields.of_action(host, &action),
+                        fields.of_action(
+                            host,
+                            &action,
+                            if submitting {
+                                FormOperation::Submit
+                            } else {
+                                FormOperation::Validate
+                            }
+                        ),
                         wanted,
                         "mask={mask} gates={gates} submit={submitting}"
                     );
