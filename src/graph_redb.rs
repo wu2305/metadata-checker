@@ -3,7 +3,7 @@
 //! M40.1：从 graph.rs 拆出，只在 cli-local feature 下编译。
 //! 包含 GraphDB struct、redb table 定义、lock file、open/load/persist/check。
 
-use crate::graph::{Edge, EdgeType, FileState, Node};
+use crate::graph::{Edge, EdgeSet, EdgeType, FileState, Node};
 use crate::graph_store::{
     GraphEdgeView, GraphNeighbors, GraphReadStore, GraphStoreError, GraphStoreResult,
     GraphWriteStore, IndexCommit, IndexReport, IndexStateStore,
@@ -273,7 +273,7 @@ pub struct GraphDB {
     /// 本轮账本是否发生变化，需要与图状态一同提交。
     ownership_dirty: bool,
     is_dirty: bool,
-    seen_edges: HashSet<crate::graph_store::EdgeFactKey>,
+    seen_edges: EdgeSet<Edge>,
     dirty_nodes: HashSet<String>,
     removed_nodes: HashSet<String>,
     topology_dirty: bool,
@@ -667,11 +667,7 @@ impl GraphDB {
         node_indices: HashMap<String, NodeIndex>,
         db_path: String,
     ) -> Self {
-        let mut seen_edges = HashSet::new();
-        for edge_ref in graph.edge_references() {
-            let edge = edge_ref.weight();
-            seen_edges.insert(crate::graph_store::edge_dedup_key(&edge));
-        }
+        let seen_edges = graph.edge_weights().cloned().collect();
         Self {
             graph,
             node_indices,
@@ -829,7 +825,7 @@ impl GraphDB {
             }
         }
 
-        let mut seen_edges: HashSet<crate::graph_store::EdgeFactKey> = HashSet::new();
+        let mut seen_edges = EdgeSet::default();
         let edges_table = read_txn.open_table(EDGES_TABLE)?;
         for item in edges_table.iter()? {
             let (key, value) = item?;
@@ -840,7 +836,7 @@ impl GraphDB {
                         (node_indices.get(&edge.from), node_indices.get(&edge.to))
                     {
                         graph.add_edge(from_idx, to_idx, edge.clone());
-                        seen_edges.insert(crate::graph_store::edge_dedup_key(&edge));
+                        seen_edges.insert(edge);
                     } else {
                         hydrate_diagnostics.dangling_edge += 1;
                         if hydrate_diagnostics.sample_dangling_location.is_none() {
@@ -1359,7 +1355,7 @@ impl GraphDB {
             }
         }
 
-        let mut seen_edges: HashSet<crate::graph_store::EdgeFactKey> = HashSet::new();
+        let mut seen_edges = EdgeSet::default();
         let edges_table = read_txn.open_table(EDGES_TABLE)?;
         for item in edges_table.iter()? {
             let (key, value) = item?;
@@ -1370,7 +1366,7 @@ impl GraphDB {
                         (node_indices.get(&edge.from), node_indices.get(&edge.to))
                     {
                         graph.add_edge(from_idx, to_idx, edge.clone());
-                        seen_edges.insert(crate::graph_store::edge_dedup_key(&edge));
+                        seen_edges.insert(edge);
                     } else {
                         hydrate_diagnostics.dangling_edge += 1;
                         if hydrate_diagnostics.sample_dangling_location.is_none() {
@@ -1488,10 +1484,7 @@ impl GraphDB {
             self.node_indices.get(&edge.from),
             self.node_indices.get(&edge.to),
         ) {
-            if !self
-                .seen_edges
-                .insert(crate::graph_store::edge_dedup_key(&edge))
-            {
+            if !self.seen_edges.insert(edge.clone()) {
                 return;
             }
             self.is_dirty = true;
@@ -1500,45 +1493,44 @@ impl GraphDB {
         }
     }
 
-    /// 批量删除节点（in-place，不重建整图）
-    ///
-    /// 使用 petgraph 的 `remove_node` 逐个删除（swap_remove 语义），
-    /// 同时维护 `node_indices` 和 `seen_edges`。每次删除后更新被 swap
-    /// 的节点的索引映射。O(k * avg_degree) 其中 k 为待删节点数，
-    /// 不随全图规模放大。
+    /// 整图重建时一次清空，局部编辑只撤销与被删节点相连的完整边。
     pub fn remove_nodes_by_ids(&mut self, node_ids: &[String]) {
         if node_ids.is_empty() {
             return;
         }
         self.is_dirty = true;
         self.topology_dirty = true;
+        self.removed_nodes.extend(node_ids.iter().cloned());
 
+        // 删除清单可能有重复或不存在的 id，长度相等不足以证明覆盖整个图。
+        if node_ids.len() >= self.node_indices.len()
+            && self
+                .node_indices
+                .keys()
+                .all(|id| self.removed_nodes.contains(id))
+        {
+            self.graph.clear();
+            self.node_indices.clear();
+            self.dirty_nodes.clear();
+            self.seen_edges.clear();
+            return;
+        }
         for id in node_ids {
-            self.removed_nodes.insert(id.clone());
             self.dirty_nodes.remove(id);
-
-            // 从 seen_edges 移除涉及该节点的所有边
-            self.seen_edges
-                .retain(|(from, to, _, _, _, _)| from != id && to != id);
-
-            // 从内存图删除节点（petgraph swap_remove 自动移除关联边，
-            // 但会把末尾节点 swap 到被删位置，需更新其索引）
-            if let Some(&idx) = self.node_indices.get(id) {
-                // petgraph 的 remove_node 用 swap_remove：末尾节点被移到 idx 位置。
-                // 删除前记录末尾节点 ID，删除后更新其索引。
-                let last_node_id = self.graph.node_weights().last().map(|n| n.id.clone());
-                self.graph.remove_node(idx);
-
-                // 末尾节点被 swap 到 idx 位置，更新其索引映射
-                // （被删节点本身是末尾时 last_node_id 为 None，无需更新）
-                if let Some(swap_id) = last_node_id {
-                    // swap_id 不应等于被删 id（删除前它还存在于图中）
-                    if swap_id != *id {
-                        self.node_indices.insert(swap_id, idx);
-                    }
+            let Some(idx) = self.node_indices.remove(id) else {
+                continue;
+            };
+            // 每条边只在首次移除它的端点时撤销。自环在两个方向均可见，重复撤销无影响。
+            for direction in [petgraph::Incoming, petgraph::Outgoing] {
+                for edge in self.graph.edges_directed(idx, direction) {
+                    self.seen_edges.remove(edge.weight());
                 }
             }
-            self.node_indices.remove(id);
+            self.graph.remove_node(idx);
+            // petgraph 用末尾节点补位。删除的若正是末尾，原位置不再有节点。
+            if let Some(swapped) = self.graph.node_weight(idx) {
+                self.node_indices.insert(swapped.id.clone(), idx);
+            }
         }
     }
 
@@ -2293,7 +2285,7 @@ impl GraphWriteStore for GraphDB {
     }
 
     fn remove_nodes_by_ids(&mut self, node_ids: &[String]) -> GraphStoreResult<()> {
-        GraphDB::remove_nodes_by_ids(self, &node_ids.to_vec());
+        GraphDB::remove_nodes_by_ids(self, node_ids);
         Ok(())
     }
 

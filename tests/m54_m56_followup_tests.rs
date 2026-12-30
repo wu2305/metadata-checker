@@ -559,3 +559,92 @@ fn followup_v2_threshold_below_1024_stays_stale() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// 图中包含双向、自环和只在来源或元数据上不同的边。对每个删除子集，
+/// 用外部集合逐条核验剩余事实，再尝试重加全部边检验去重索引。
+#[test]
+fn batch_delete_matches_all_subsets_with_loops_parallel_edges_and_duplicate_ids() -> Result<()> {
+    let root = test_root("all-delete-subsets");
+    let db = root.join("graph.redb");
+    let mut graph = GraphDB::open(&db)?;
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let nodes: Vec<_> = names
+        .iter()
+        .map(|&id| Node {
+            id: id.into(),
+            node_type: NodeType::Component,
+            path: "a.spg".into(),
+            name: id.into(),
+            meta: None,
+            origin_file: None,
+        })
+        .collect();
+    let mut facts = std::collections::HashSet::new();
+    for &from in &names {
+        for &to in &names {
+            for (origin, pos) in [("a.spg", 1), ("a.spg", 2), ("b.spg", 1)] {
+                facts.insert(Edge {
+                    from: from.into(),
+                    to: to.into(),
+                    edge_type: EdgeType::Reads,
+                    field_path: Some("value".into()),
+                    meta: Some(serde_json::json!({"pos":pos})),
+                    origin_file: Some(origin.into()),
+                });
+            }
+        }
+    }
+    let restore = |graph: &mut GraphDB| -> Result<()> {
+        for node in &nodes {
+            GraphWriteStore::upsert_node(graph, node.clone())?;
+        }
+        for edge in &facts {
+            GraphWriteStore::add_edge(graph, edge.clone())?;
+        }
+        Ok(())
+    };
+    let check = |graph: &GraphDB, removed: &[String]| -> Result<()> {
+        let mut found = std::collections::HashSet::new();
+        for id in &names {
+            let neighbors = GraphReadStore::get_node_edges(graph, id)?;
+            assert_eq!(neighbors.is_none(), removed.iter().any(|x| x == id));
+            if let Some(views) = neighbors {
+                for view in views.outgoing {
+                    assert_eq!(&view.edge.from, id);
+                    assert_eq!(view.edge.to, view.node.id);
+                    assert!(found.insert(view.edge), "同一事实重复出现");
+                }
+            }
+        }
+        let expected: std::collections::HashSet<_> = facts
+            .iter()
+            .filter(|edge| !removed.contains(&edge.from) && !removed.contains(&edge.to))
+            .cloned()
+            .collect();
+        assert_eq!(found.len(), GraphReadStore::edge_count(graph)?);
+        assert_eq!(found, expected);
+        Ok(())
+    };
+    restore(&mut graph)?;
+    for mask in 0..(1u32 << names.len()) {
+        let mut removed: Vec<_> = names
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, id)| id.to_string())
+            .collect();
+        removed.extend_from_within(..);
+        removed.push("missing".to_string());
+        graph.remove_nodes_by_ids(&removed);
+        check(&graph, &removed)?;
+        restore(&mut graph)?;
+        check(&graph, &[])?;
+    }
+    graph.persist(&HashMap::new())?;
+    drop(graph);
+    let reopened = GraphDB::open(&db)?;
+    check(&reopened, &[])?;
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
