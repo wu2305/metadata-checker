@@ -350,8 +350,7 @@ pub(crate) fn write_v2_shadow_tables(
         table.insert(V2_SINGLE_KEY, bytes)?;
     }
     {
-        let mut table = write_txn.open_table(V2_FILE_STATES_TABLE)?;
-        table.retain(|_, _| false)?;
+        let mut table = crate::graph_redb::replacement_table(write_txn, V2_FILE_STATES_TABLE)?;
         for (path, state) in &layout.file_states {
             let bytes = serde_json::to_vec(state)
                 .with_context(|| format!("serialize v2 file state {}", path))?;

@@ -38,6 +38,21 @@ const NODES_TABLE: TableDefinition<&str, Vec<u8>> = TableDefinition::new("nodes"
 const EDGES_TABLE: TableDefinition<&str, Vec<u8>> = TableDefinition::new("edges");
 const FILE_STATES_TABLE: TableDefinition<&str, Vec<u8>> = TableDefinition::new("file_states");
 const META_TABLE: TableDefinition<&str, Vec<u8>> = TableDefinition::new("meta");
+/// 只用于本事务会完整重写的表。redb 4.1 的 retain 必须一边遍历旧树一边
+/// 逐键删除，直到遍历结束才回收中间页。直接替换表根可避免这部分开销。
+/// 先用预期类型打开表，不能按名字把类型不兼容的表删掉。中途失败随事务回滚。
+pub(crate) fn replacement_table<'txn>(
+    txn: &'txn redb::WriteTransaction,
+    definition: TableDefinition<'_, &'static str, Vec<u8>>,
+) -> Result<redb::Table<'txn, &'static str, Vec<u8>>> {
+    let previous = txn.open_table(definition)?;
+    if previous.is_empty()? {
+        return Ok(previous);
+    }
+    txn.delete_table(previous)?;
+    Ok(txn.open_table(definition)?)
+}
+
 /// 完整事实键版本；独立于 M59-2 的页面身份与归属版本。
 const FACT_SCHEMA_VERSION_KEY: &str = "fact_schema_version";
 const FACT_SCHEMA_VERSION: &[u8] = b"2";
@@ -1819,8 +1834,7 @@ impl GraphDB {
             }
             None => {
                 {
-                    let mut edges_table = write_txn.open_table(EDGES_TABLE)?;
-                    edges_table.retain(|_, _| false)?;
+                    let mut edges_table = replacement_table(&write_txn, EDGES_TABLE)?;
                     for edge_ref in self.graph.edge_references() {
                         let edge = edge_ref.weight();
                         let key = edge_storage_key(edge);
@@ -1833,8 +1847,7 @@ impl GraphDB {
                 }
 
                 {
-                    let mut states_table = write_txn.open_table(FILE_STATES_TABLE)?;
-                    states_table.retain(|_, _| false)?;
+                    let mut states_table = replacement_table(&write_txn, FILE_STATES_TABLE)?;
                     for (path, state) in file_states {
                         let bytes = serde_json::to_vec(state)
                             .with_context(|| format!("Failed to serialize file state {}", path))?;
@@ -1869,8 +1882,7 @@ impl GraphDB {
                 .as_ref()
                 .context("ownership graph missing project binding")?;
             OwnershipLedgerSnapshot::validate_files(&self.ownership_ledgers)?;
-            let mut ledger_table = write_txn.open_table(OWNERSHIP_LEDGER_TABLE)?;
-            ledger_table.retain(|_, _| false)?;
+            let mut ledger_table = replacement_table(&write_txn, OWNERSHIP_LEDGER_TABLE)?;
             for (path, ledger) in &self.ownership_ledgers {
                 let bytes = serde_json::to_vec(ledger)
                     .with_context(|| format!("Failed to serialize ownership ledger {path}"))?;
@@ -2365,5 +2377,78 @@ impl crate::scanner::indexer::IndexScanStore for GraphDB {
     /// redb 需要 M56 delta（edge-key 快照供 v2 shadow 置 Stale）。
     fn wants_index_delta(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::*;
+
+    #[test]
+    fn replacing_full_tables_keeps_the_transaction_boundary_and_read_snapshots() -> Result<()> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let first = db.begin_write()?;
+        for definition in [EDGES_TABLE, FILE_STATES_TABLE, OWNERSHIP_LEDGER_TABLE] {
+            replacement_table(&first, definition)?.insert("old", vec![1])?;
+        }
+        first
+            .open_table(META_TABLE)?
+            .insert("checkpoint", vec![1])?;
+        first.commit()?;
+        let old = db.begin_read()?;
+
+        for commit in [false, true] {
+            let txn = db.begin_write()?;
+            for definition in [EDGES_TABLE, FILE_STATES_TABLE, OWNERSHIP_LEDGER_TABLE] {
+                let mut table = replacement_table(&txn, definition)?;
+                assert!(table.is_empty()?);
+                table.insert("new", vec![2])?;
+            }
+            txn.open_table(META_TABLE)?.insert("checkpoint", vec![2])?;
+            if commit {
+                txn.commit()?;
+            } else {
+                txn.abort()?;
+            }
+            let live = db.begin_read()?;
+            for (view, fresh) in [(&old, false), (&live, commit)] {
+                let (kept, dropped, version) = if fresh {
+                    ("new", "old", 2)
+                } else {
+                    ("old", "new", 1)
+                };
+                for definition in [EDGES_TABLE, FILE_STATES_TABLE, OWNERSHIP_LEDGER_TABLE] {
+                    let table = view.open_table(definition)?;
+                    assert_eq!(table.len()?, 1);
+                    assert_eq!(table.get(kept)?.unwrap().value(), vec![version]);
+                    assert!(table.get(dropped)?.is_none());
+                }
+                assert_eq!(
+                    view.open_table(META_TABLE)?
+                        .get("checkpoint")?
+                        .unwrap()
+                        .value(),
+                    vec![version]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_checks_the_existing_type_before_removing_a_table() -> Result<()> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let alien: TableDefinition<u64, u64> = TableDefinition::new("edges");
+        let first = db.begin_write()?;
+        first.open_table(alien)?.insert(1, 2)?;
+        first.commit()?;
+        let txn = db.begin_write()?;
+        assert!(replacement_table(&txn, EDGES_TABLE).is_err());
+        txn.commit()?;
+        assert_eq!(
+            db.begin_read()?.open_table(alien)?.get(1)?.unwrap().value(),
+            2
+        );
+        Ok(())
     }
 }
