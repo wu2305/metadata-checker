@@ -447,7 +447,9 @@ impl<'a> SubmitFields<'a> {
         };
         let roots: Option<Vec<&str>> = match action.submit_range.as_deref() {
             Some("page") => page(),
-            Some("dataset") if !submitting && action.action_type != "validateData" => {
+            // 正式提交按数据集调用 makeDataPackage，只收集已修改的行，不遍历输入。
+            // 数据集本身的写入由 dataSet 引用连边。此处保留旧 validateData 的字段语义。
+            Some("dataset") if action.action_type != "validateData" => {
                 return Vec::new();
             }
             Some("dataset") => {
@@ -2251,7 +2253,13 @@ pub(super) fn process_parsed_page(
                     if references.missing_rows(&comp.id, &action.id) {
                         continue;
                     }
-                    if let Some(ref data_set) = action.data_set {
+                    if let Some(data_set) = action.data_set.as_deref().and_then(|id| {
+                        if scope.enabled {
+                            submit_fields.names.dataset(id)
+                        } else {
+                            Some(id)
+                        }
+                    }) {
                         for (field_name, field_value, value_type) in &action.field_values {
                             let ud_meta = serde_json::json!({
                                 "reason": format!("Action '{}' writes to field '{}'", action.action_type, field_name),

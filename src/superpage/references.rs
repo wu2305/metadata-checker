@@ -590,6 +590,7 @@ impl<'v> Collector<'v> {
             return;
         }
         let mut missing_rows = false;
+        let mut missing_copy_endpoint = false;
         if key == "actions"
             && let (Some(owner), Some(action)) = (&outer.owner, text("id"))
         {
@@ -627,7 +628,25 @@ impl<'v> Collector<'v> {
                     }
                 }
             }
-            if !missing_rows {
+            if scope.action_type() == "copyDataTo" {
+                // 先查来源和目标，任一缺失，平台在获取行和计算映射前就返回。
+                for key in ["sourceDataSetId", "targetDataSetId"] {
+                    let written = text(key).unwrap_or_default();
+                    if object.get(key).is_none_or(|v| v.is_null() || v.is_string())
+                        && !written.starts_with('=')
+                        && !written.contains("${")
+                        && self.names.dataset(written).is_none()
+                    {
+                        missing_copy_endpoint = true;
+                        self.unresolved(
+                            &format!("{path}.{key}"),
+                            format!("data set '{written}' for {key} is not declared on this page"),
+                            &scope,
+                        );
+                    }
+                }
+            }
+            if !missing_rows && !missing_copy_endpoint {
                 self.field_writes(object, path, &scope);
                 self.key_reads(object, path, &scope);
             }
@@ -681,6 +700,18 @@ impl<'v> Collector<'v> {
         }
         for (name, child) in object {
             // 目标模型和字段赋值都不能成为写入证据。动作本身、条件及缺失的组件诊断仍保留。
+            if missing_copy_endpoint
+                && matches!(
+                    name.as_str(),
+                    "sourceDataSetId"
+                        | "targetDataSetId"
+                        | "dataComponent"
+                        | "fieldValues"
+                        | "insertFieldValues"
+                )
+            {
+                continue;
+            }
             if missing_rows
                 && matches!(
                     name.as_str(),
@@ -833,7 +864,13 @@ impl<'v> Collector<'v> {
         let sets = data
             .as_array()
             .map_or(std::slice::from_ref(data), Vec::as_slice);
-        for source in self.names.data_sets(sets.iter().filter_map(Value::as_str)) {
+        let names = sets.iter().filter_map(Value::as_str);
+        let sources = if scope.action_type() == "resetData" {
+            self.names.data_sets(names)
+        } else {
+            names.filter_map(|name| self.names.dataset(name)).collect()
+        };
+        for source in sources {
             for (index, key) in keys.iter().enumerate() {
                 let column = key.get("name").and_then(Value::as_str).unwrap_or_default();
                 if !column.trim().is_empty() {
@@ -855,7 +892,14 @@ impl<'v> Collector<'v> {
         if !matches!(scope.action_type(), "copyDataTo" | "importData") {
             return;
         }
-        let source_of = |key: &str| action.get(key).and_then(|value| self.first_source(value));
+        let source_of = |key: &str| {
+            let value = action.get(key)?;
+            if scope.action_type() == "copyDataTo" {
+                self.names.dataset(value.as_str()?)
+            } else {
+                self.first_source(value)
+            }
+        };
         let (from, to) = (source_of("sourceDataSetId"), source_of("targetDataSetId"));
         let pairs = action.get("fieldValues").and_then(Value::as_array);
         if scope.action_type() == "copyDataTo"
@@ -917,6 +961,43 @@ impl<'v> Collector<'v> {
         }
         if key == "image" {
             return self.image(place, scope);
+        }
+        // getDataset 的参数是一个完整名称，Sales.2 不拆成数据源和字段。
+        if matches!(
+            (key, scope.action_type()),
+            (
+                "dataSet",
+                "submitData" | "resetData" | "insertData" | "updateData" | "deleteData"
+            ) | ("sourceDataSetId" | "targetDataSetId", "copyDataTo")
+        ) {
+            if scope.action_type() == "resetData"
+                && scope.action.and_then(|a| a.get(key)).is_some_and(|sets| {
+                    sets.as_array()
+                        .map_or(Some(sets), |v| v.first())
+                        .and_then(Value::as_str)
+                        == Some("all")
+                })
+            {
+                // 重置全部时直接访问已加载集合，忽略后续残留选择。
+                return;
+            }
+            let Some(source) = self.names.dataset(text) else {
+                return self.unresolved(
+                    path,
+                    format!("data source of '{text}' is not declared on this page"),
+                    scope,
+                );
+            };
+            if let Some(other) = self.names.cold_dataset_alternative(text) {
+                self.unresolved(path, format!(
+                    "dataset id '{text}' is also the name of '{other}'; before it is loaded the action may use '{other}'"
+                ), scope);
+            }
+            let target = ReferenceTarget::Model {
+                source: source.to_owned(),
+                field: None,
+            };
+            return self.push(target, source_use(key, scope.action_type()), place, scope);
         }
         if self.names_undeclared_source(key, text) {
             let detail = format!("data source of '{text}' is not declared on this page");
@@ -1139,7 +1220,8 @@ fn holds_expression(key: &str) -> bool {
 /// 动作对它指定的数据集是写还是读；组件（`action_type` 为空）只读。
 fn source_use(key: &str, action_type: &str) -> ReferenceUse {
     match (key, action_type) {
-        ("targetDataSetId", _) | ("dataSet", "insertData" | "updateData" | "deleteData") => {
+        ("targetDataSetId", _)
+        | ("dataSet", "insertData" | "updateData" | "deleteData" | "submitData") => {
             ReferenceUse::Write
         }
         _ => ReferenceUse::Read,

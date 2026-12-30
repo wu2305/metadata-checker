@@ -1,6 +1,6 @@
 //! 页面表达式里的名称指向本页声明的哪个数据源、组件或参数。
 //!
-//! 平台比较这些名称时不区分大小写。列表列、弹出面板的页等「组件的一部分」（如列表列
+//! 表达式通常忽略大小写，动作直接取得数据集时按原文匹配。列表列、弹出面板的页等「组件的一部分」（如列表列
 //! `list.column`）在平台里的完整 id 是 `<所属组件>.<id>`，表达式写 `list1.column1.value`；
 //! 不同列表可以各有一个 `column1`，只有连同所属组件才认得出是哪一个。
 
@@ -58,6 +58,8 @@ fn register<'a>(
 pub(crate) struct PageNames<'v> {
     originals: &'v HashMap<String, String>,
     sources: Declared<'v>,
+    /// 直接调用 getDataset 的动作可以写模型显示名；不加入表达式或 submitField 的名称表。
+    dataset_names: HashMap<&'v str, &'v str>,
     components: HashMap<String, &'v str>,
     instances: HashSet<&'v str>,
     params: Declared<'v>,
@@ -137,8 +139,22 @@ impl<'v> PageNames<'v> {
         for param in meta.params.iter().filter(|param| !param.name.is_empty()) {
             param_names.add(&param.name, &param.id);
         }
+        let mut dataset_names = HashMap::new();
+        if let Some(sources) = meta.raw.get("sources").and_then(|v| v.as_array()) {
+            for source in sources {
+                if let (Some(id), Some(name)) = (
+                    source.get("id").and_then(|v| v.as_str()),
+                    source.get("name").and_then(|v| v.as_str()),
+                ) && !name.is_empty()
+                {
+                    // getModels().find 取先声明的那个。
+                    dataset_names.entry(name).or_insert(id);
+                }
+            }
+        }
         Self {
             originals,
+            dataset_names,
             sources: meta.sources.iter().map(|s| s.id.as_str()).collect(),
             components,
             instances,
@@ -152,16 +168,35 @@ impl<'v> PageNames<'v> {
         self.sources.find(name)
     }
 
-    /// resetData 和 submitData 可以同时选多个数据集，all 代表已声明的集合。
+    /// 运行时 getDataset 先查已加载的 id，再按显示名找首个模型，最后按 id 创建。
+    /// 名称撞 id 时静态图保留声明的 id，由引用收集同时报告另一种可能。
+    pub(crate) fn dataset(&self, name: &str) -> Option<&'v str> {
+        self.sources
+            .exact
+            .get(name)
+            .or_else(|| self.dataset_names.get(name))
+            .copied()
+    }
+
+    pub(crate) fn cold_dataset_alternative(&self, name: &str) -> Option<&'v str> {
+        let id = *self.sources.exact.get(name)?;
+        self.dataset_names
+            .get(name)
+            .copied()
+            .filter(|other| *other != id)
+    }
+
+    /// 重置动作仅在首项是 all 时取全部已加载数据集。加载状态未知时保留静态范围。
     pub(crate) fn data_sets(
         &self,
         names: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Vec<&'v str> {
         let mut ids = std::collections::BTreeSet::new();
-        for name in names {
-            if name.as_ref() == "all" {
+        for (i, name) in names.into_iter().enumerate() {
+            if i == 0 && name.as_ref() == "all" {
                 ids.extend(self.sources.exact.values().copied());
-            } else if let Some(id) = self.source(name.as_ref()) {
+                break;
+            } else if let Some(id) = self.dataset(name.as_ref()) {
                 ids.insert(id);
             }
         }

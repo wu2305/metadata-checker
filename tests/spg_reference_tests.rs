@@ -592,7 +592,15 @@ fn a_submit_writes_the_inputs_in_its_range() {
     for button in ["button1", "button2"] {
         assert_eq!(written(button, "named"), vec!["orders.tbl|AMOUNT"]);
         assert_eq!(written(button, "page"), everything);
-        assert_eq!(written(button, "data"), vec!["archive.tbl|TOTAL"]);
+        // 数据集分支只打包该数据集已有的修改，输入组件即便绑定它也不会在这里被收集。
+        assert_eq!(written(button, "data"), Vec::<String>::new());
+        assert_eq!(
+            project.links(&format!("action:{DETAIL}|{button}|data")),
+            BTreeSet::from([
+                "ActionWrites model:archive.tbl".to_string(),
+                "ActionWrites model:model2".to_string(),
+            ]),
+        );
     }
     assert_eq!(written("button1", "unset"), everything);
     assert_eq!(written("button1", "dialog"), Vec::<String>::new());

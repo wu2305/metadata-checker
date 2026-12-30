@@ -1935,3 +1935,132 @@ fn short_submit_fields_bind_to_the_closest_dataset_and_follow_column_edits() {
         );
     }
 }
+
+/// 数据集提交只收集已有变动；显示名按 getDataset 匹配，不能把它当表达式或未声明模型。
+/// 即使删除最后一个输入，数据集仍可带着别处写入的草稿。
+#[test]
+fn submitting_a_dataset_names_the_model_and_never_guesses_modified_columns() {
+    let project = Project::new("submit-dataset");
+    let mut data = page(json!([
+        {"id":"p","type":"panel","components":[{"id":"x","type":"input","submitField":"model1.id"}]},
+        {"id":"q","type":"panel","components":[{"id":"x","type":"input","submitField":"model2.owner"}]},
+        button(json!([
+            {"id":"save","actionType":"submitData","submitRange":"dataset","dataSet":["Sales","History.2"]},
+            {"id":"keep","actionType":"submitData","submitRange":"dataset","dataSet":"model1","saveDraft":true},
+            {"id":"all","actionType":"submitData","submitRange":"dataset","dataSet":"all"},
+            {"id":"bad","actionType":"submitData","submitRange":"dataset","dataSet":"MODEL1"},
+            {"id":"add","actionType":"insertData","dataSet":"Sales","fieldValues":[{"name":"id","value":3}]},
+            {"id":"undo","actionType":"resetData","submitRange":"primaryKey","dataSet":["History.2"],
+                "primaryKeyFieldValues":[{"name":"id","value":7}]},
+            {"id":"copy","actionType":"copyDataTo","dataRange":"resultset","sourceDataSetId":"Sales",
+                "targetDataSetId":"History.2","saveDraft":true,"moreFields":true,
+                "fieldValues":[{"name":"total","valueType":"sourceDatasetField","value":"amount"}]}
+        ]))
+    ]));
+    data["sources"][0]["name"] = json!("Sales");
+    data["sources"][1]["name"] = json!("History.2");
+    for drop_inputs in [false, true] {
+        if drop_inputs {
+            data["canvas"]["components"]
+                .as_array_mut()
+                .unwrap()
+                .drain(0..2);
+        }
+        project.write(PAGE, &data);
+        project.scan();
+        assert_eq!(
+            project.links(&action("save")),
+            set(&[
+                "ActionWrites model:model1",
+                "ActionWrites model:model2",
+                "ActionWrites model:data/tables/orders.tbl",
+                "ActionWrites model:data/tables/archive.tbl"
+            ])
+        );
+        for inactive in ["keep", "all", "bad"] {
+            assert_eq!(project.links(&action(inactive)), set(&[]));
+        }
+        assert_eq!(
+            project.action_fields("add", "ActionWrites"),
+            set(&["field:model1.id", "field:data/tables/orders.tbl|id"])
+        );
+        let undo = project.links(&action("undo"));
+        assert!(undo.contains("ActionLoadsData model:model2"), "{undo:#?}");
+        assert!(
+            undo.contains("ActionReads field:data/tables/archive.tbl|id"),
+            "{undo:#?}"
+        );
+        assert_eq!(
+            project.action_fields("copy", "ActionWrites"),
+            set(&["field:model2.total", "field:data/tables/archive.tbl|total"])
+        );
+        assert!(
+            project
+                .links(&action("copy"))
+                .contains("ActionReads field:model1.amount")
+        );
+    }
+}
+
+/// 复制先查两个数据集。任一确定不存在就直接返回，不会执行字段映射。
+#[test]
+fn a_missing_copy_endpoint_suppresses_both_sides_of_the_mapping() {
+    let project = Project::new("missing-dataset");
+    for (source, target) in [
+        ("gone", "model2"),
+        ("model1", "gone"),
+        ("MODEL1", "model2"),
+        ("", "model2"),
+    ] {
+        project.write(PAGE,&page(json!([button(json!([{
+            "id":"copy","actionType":"copyDataTo","dataRange":"resultset","sourceDataSetId":source,
+            "targetDataSetId":target,"saveDraft":true,"moreFields":true,
+            "fieldValues":[{"name":"total","valueType":"sourceDatasetField","value":"amount"}]
+        }]))])));
+        project.scan();
+        let links = project.links(&action("copy"));
+        assert!(
+            !links
+                .iter()
+                .any(|link| link.starts_with("ActionWrites ") || link.contains(" field:")),
+            "{links:?}"
+        );
+        assert!(
+            project
+                .diagnostics()
+                .iter()
+                .any(|(_, msg)| msg.contains("SCANNER_UNRESOLVED_REFERENCE"))
+        );
+    }
+}
+
+/// 显示名与另一模型 id 相等时，已加载集合按 id 返回；冷缓存还可能经名称取到前者。
+/// 静态图要明确报告歧义，改名后诊断清除，不能凭显示名改写组件的 submitField。
+#[test]
+fn dataset_name_collision_is_reported_without_redirecting_bound_inputs() {
+    let project = Project::new("dataset-collision");
+    let mut data = page(json!([
+        {"id":"x","type":"input","submitField":"model2.id"},
+        button(json!([
+            {"id":"add","actionType":"insertData","dataSet":"model2","fieldValues":[{"name":"id","value":2}]},
+            {"id":"form","actionType":"submitData","submitRange":"page"}
+        ]))
+    ]));
+    for name in ["model2", "Sales", "model2"] {
+        data["sources"][0]["name"] = json!(name);
+        project.write(PAGE, &data);
+        project.scan();
+        let expected = set(&["field:model2.id", "field:data/tables/archive.tbl|id"]);
+        for id in ["add", "form"] {
+            assert_eq!(project.action_fields(id, "ActionWrites"), expected);
+        }
+        let entries = project.diagnostics();
+        assert_eq!(
+            entries
+                .iter()
+                .any(|(_, text)| text.contains("is also the name of 'model1'")),
+            name == "model2",
+            "{entries:#?}"
+        );
+    }
+}
