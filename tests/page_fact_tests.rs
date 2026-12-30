@@ -2220,3 +2220,52 @@ fn load_and_new_data_use_form_scope_independently_of_row_selection() {
             .any(|(_, d)| d.contains("deleted"))
     );
 }
+
+/// 数字后缀可以由作者显式声明。存储时才分配的同形名称不能让悬空引用意外生效。
+#[test]
+fn only_declared_source_ids_can_be_selected_and_duplicate_warnings_follow_provenance() {
+    let project = Project::new("declared-dataset-id");
+    let mut doc = page(json!([
+        {"id":"x","type":"input","submitField":"model1@2.total"},
+        button(json!([
+            {"id":"save","actionType":"submitData","saveDraft":true,"submitRange":"component","submitComponent":"x"},
+            {"id":"send","actionType":"submitData","submitRange":"dataset","dataSet":"model1@2"},
+            {"id":"undo","actionType":"resetData","submitRange":"dataset","dataSet":"model1@2"}
+        ]))
+    ]));
+    for declared in [false, true, false] {
+        doc["sources"][1]["id"] = json!(if declared { "model1@2" } else { "model1" });
+        project.write(PAGE, &doc);
+        project.scan();
+        let field = project.action_fields("save", "ActionWrites");
+        let submit = project.links(&action("send"));
+        let reset = project.links(&action("undo"));
+        let warnings = project.diagnostics();
+        let repeated = warnings
+            .iter()
+            .any(|(_, s)| s.contains("another data source is also called model1"));
+        if declared {
+            assert_eq!(
+                field,
+                set(&[
+                    "field:model1@2.total",
+                    "field:data/tables/archive.tbl|total"
+                ])
+            );
+            assert!(
+                submit.contains("ActionWrites model:data/tables/archive.tbl"),
+                "{submit:?}"
+            );
+            assert!(
+                reset.contains("ActionLoadsData model:data/tables/archive.tbl"),
+                "{reset:?}"
+            );
+            assert!(!repeated, "{warnings:?}");
+        } else {
+            assert!(field.is_empty(), "{field:?}");
+            assert!(submit.is_empty(), "{submit:?}");
+            assert!(reset.is_empty(), "{reset:?}");
+            assert!(repeated && warnings.iter().any(|(_, s)| s.contains("model1@2.total")));
+        }
+    }
+}

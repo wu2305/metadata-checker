@@ -80,7 +80,8 @@ pub fn parse_superpage_with_unique_ids(
     let originals = component_ids::number_repeated_ids(&mut raw_value);
     switches::remove_switched_off(&mut raw_value);
     let mut meta = parse_superpage_from_value(raw_value)?;
-    meta.original_component_ids = originals;
+    meta.original_component_ids = originals.components;
+    meta.original_source_ids = originals.sources;
     Ok(meta)
 }
 

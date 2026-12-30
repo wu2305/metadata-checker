@@ -1012,9 +1012,16 @@ impl<'v> Collector<'v> {
                 );
             };
             if let Some(other) = self.names.cold_dataset_alternative(text) {
-                self.unresolved(path, format!(
-                    "dataset id '{text}' is also the name of '{other}'; before it is loaded the action may use '{other}'"
-                ), scope);
+                let detail = if source == text {
+                    format!(
+                        "dataset id '{text}' is also the name of '{other}'; before it is loaded the action may use '{other}'"
+                    )
+                } else {
+                    format!(
+                        "dataset name '{text}' shares id '{source}' with another source; before it is loaded the action may use '{other}'"
+                    )
+                };
+                self.unresolved(path, detail, scope);
             }
             let target = ReferenceTarget::Model {
                 source: source.to_owned(),

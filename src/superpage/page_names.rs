@@ -58,6 +58,7 @@ fn register<'a>(
 pub(crate) struct PageNames<'v> {
     originals: &'v HashMap<String, String>,
     sources: Declared<'v>,
+    original_sources: &'v HashMap<String, String>,
     /// 直接调用 getDataset 的动作可以写模型显示名；不加入表达式或 submitField 的名称表。
     dataset_names: HashMap<&'v str, &'v str>,
     components: HashMap<String, &'v str>,
@@ -155,7 +156,13 @@ impl<'v> PageNames<'v> {
         Self {
             originals,
             dataset_names,
-            sources: meta.sources.iter().map(|s| s.id.as_str()).collect(),
+            sources: meta
+                .sources
+                .iter()
+                .filter(|s| !meta.original_source_ids.contains_key(&s.id))
+                .map(|s| s.id.as_str())
+                .collect(),
+            original_sources: &meta.original_source_ids,
             components,
             instances,
             params: meta.params.iter().map(|p| p.id.as_str()).collect(),
@@ -171,15 +178,19 @@ impl<'v> PageNames<'v> {
     /// 运行时 getDataset 先查已加载的 id，再按显示名找首个模型，最后按 id 创建。
     /// 名称撞 id 时静态图保留声明的 id，由引用收集同时报告另一种可能。
     pub(crate) fn dataset(&self, name: &str) -> Option<&'v str> {
-        self.sources
-            .exact
-            .get(name)
-            .or_else(|| self.dataset_names.get(name))
-            .copied()
+        self.sources.exact.get(name).copied().or_else(|| {
+            let declared = *self.dataset_names.get(name)?;
+            // 同 id 的多个模型共用一个缓存槽。按声明 id 预加载后，槽中是第一个。
+            Some(
+                self.original_sources
+                    .get(declared)
+                    .map_or(declared, String::as_str),
+            )
+        })
     }
 
     pub(crate) fn cold_dataset_alternative(&self, name: &str) -> Option<&'v str> {
-        let id = *self.sources.exact.get(name)?;
+        let id = self.dataset(name)?;
         self.dataset_names
             .get(name)
             .copied()

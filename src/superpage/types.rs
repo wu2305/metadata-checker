@@ -157,6 +157,8 @@ pub struct SuperPageMetadata {
     pub components: Vec<SpgComponent>,
     /// 仅记录编号时改变过的组件 id。不能从 @ 后缀反推，文件里也可以有这个字符。
     pub original_component_ids: HashMap<String, String>,
+    /// 编号后的数据源节点必须保留，但外部引用只能按原始 id 查找。
+    pub original_source_ids: HashMap<String, String>,
     pub expressions: Vec<ComponentExpr>,
     pub reference_resources: Vec<String>,
     pub raw: serde_json::Value,

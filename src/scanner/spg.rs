@@ -712,15 +712,11 @@ fn report_tables(
         node_id: Some(node_id),
         json_path: Some(json_path.to_string()),
     };
-    for source in &meta.sources {
-        // 重复的 id 在解析时已编号为 `id@2`，见 `superpage::component_ids`
-        let repeated = source.id.rsplit_once('@').filter(|(id, number)| {
-            number.parse::<usize>().is_ok() && meta.sources.iter().any(|other| other.id == *id)
-        });
-        if let Some((id, _)) = repeated {
+    for (index, source) in meta.sources.iter().enumerate() {
+        if let Some(id) = meta.original_source_ids.get(&source.id) {
             let node = ModelTarget::embedded(page, &source.id, identity)?;
             diags.record_unresolved_reference(
-                location(node.node_id(), "sources"),
+                location(node.node_id(), &format!("sources[{index}].id")),
                 format!("another data source is also called {id}; names refer to the first one"),
             );
         }
@@ -2597,6 +2593,9 @@ pub(super) fn process_parsed_page(
                     let sources =
                         settings::refreshed_sources(settings, (comp.id.as_str(), index), all);
                     for source in sources {
+                        if meta.original_source_ids.contains_key(source) {
+                            continue;
+                        }
                         let load_meta = serde_json::json!({
                             "reason": format!("Action 'refreshModels' loads model '{source}' again"),
                             "actor_kind": "action",

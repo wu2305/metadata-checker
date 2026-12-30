@@ -10,6 +10,13 @@ use std::collections::{HashMap, HashSet};
 
 const CONTAINER_KEYS: [&str; 4] = ["components", "panels", "steps", "comps"];
 
+/// 存储编号到原始名称。组件与数据源属于不同的命名空间。
+#[derive(Default)]
+pub(super) struct OriginalIds {
+    pub components: HashMap<String, String>,
+    pub sources: HashMap<String, String>,
+}
+
 /// 让页面里每个组件的 id 唯一：重复的写作 `id@2`、`id@3`，与看板、报表的写法一致。
 ///
 /// 节点编号只管存储，不能决定引用归属。返回改名节点的原始 id，供 PageNames 还原注册顺序。类型带点的组件（`list.column`、
@@ -17,15 +24,17 @@ const CONTAINER_KEYS: [&str; 4] = ["components", "panels", "steps", "comps"];
 /// 所以优先留给第一个类型不带点的组件；都带点时留给第一个。
 ///
 /// 页面的数据源、同一组件的动作若有重复 id，同样编号，原 id 留给第一个。
-pub(super) fn number_repeated_ids(page: &mut Value) -> HashMap<String, String> {
-    let mut originals = HashMap::new();
-    number_repeated_in(page.get_mut("sources"));
+pub(super) fn number_repeated_ids(page: &mut Value) -> OriginalIds {
+    let mut originals = OriginalIds::default();
+    number_repeated_in(page.get_mut("sources"), |unique, id| {
+        originals.sources.insert(unique.to_owned(), id.to_owned());
+    });
     let Some(canvas) = page.get_mut("canvas") else {
         return originals;
     };
     let mut occurrences: HashMap<String, Vec<bool>> = HashMap::new();
     visit_components(canvas, &mut |component| {
-        number_repeated_in(component.get_mut("actions"));
+        number_repeated_in(component.get_mut("actions"), |_, _| {});
         if let Some((id, component_type)) = identity(component) {
             let is_part = component_type.contains('.');
             occurrences.entry(id.to_string()).or_default().push(is_part);
@@ -54,7 +63,7 @@ pub(super) fn number_repeated_ids(page: &mut Value) -> HashMap<String, String> {
         *seen += 1;
         if *seen != *keeper + 1 {
             let unique = unused_id(id, &taken, next);
-            originals.insert(unique.clone(), id.to_owned());
+            originals.components.insert(unique.clone(), id.to_owned());
             component.insert("id".to_string(), Value::String(unique));
         }
     });
@@ -83,7 +92,7 @@ fn unused_id(id: &str, taken: &HashSet<String>, next: &mut usize) -> String {
 }
 
 /// 给一个数组里重复的 id 编号，原 id 留给第一个。
-fn number_repeated_in(list: Option<&mut Value>) {
+fn number_repeated_in(list: Option<&mut Value>, mut renamed: impl FnMut(&str, &str)) {
     let Some(items) = list.and_then(Value::as_array_mut) else {
         return;
     };
@@ -100,6 +109,7 @@ fn number_repeated_in(list: Option<&mut Value>) {
         };
         if let Some(next) = next_numbers.get_mut(id) {
             let unique = unused_id(id, &taken, next);
+            renamed(&unique, id);
             item.insert("id".to_string(), Value::String(unique));
         } else {
             next_numbers.insert(id.to_owned(), 2);
@@ -280,8 +290,9 @@ mod tests {
                 ["x", "x@3", "x@2", "x@2@3", "x@5", "x@4", "x@2@2", "x@6"]
             );
         }
-        assert_eq!(originals["x@2@3"], "x@2");
-        assert_eq!(originals.len(), 4);
+        assert_eq!(originals.components["x@2@3"], "x@2");
+        assert_eq!(originals.components.len(), 4);
+        assert_eq!(originals.sources, originals.components);
     }
 
     /// 目的：没有重复、没有画布，以及动作等非组件对象同名时都保持原样。
