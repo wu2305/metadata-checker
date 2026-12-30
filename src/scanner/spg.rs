@@ -301,6 +301,7 @@ pub fn scan_raw_occurrences(value: &serde_json::Value, logical_path: &str) -> Ve
 /// 页面里可提交的输入组件，以及它们写入的 `<数据源>.<字段>`。
 struct SubmitFields<'a> {
     names: crate::superpage::page_names::PageNames<'a>,
+    blocked: HashSet<&'a str>,
     /// `(组件 id, submitField)`，按页面顺序；上传、签名一类组件一个写几列，各占一项。
     fields: Vec<(&'a str, Cow<'a, str>)>,
     components: HashMap<&'a str, &'a SpgComponent>,
@@ -310,11 +311,19 @@ impl<'a> SubmitFields<'a> {
     fn new(
         meta: &'a crate::superpage::SuperPageMetadata,
         references: &'a crate::superpage::references::PageReferences,
+        settings: Option<&settings::PageSettings<'_>>,
     ) -> Self {
         let components = &meta.components;
+        let mut blocked = HashSet::new();
         let mut by_id = HashMap::new();
         for component in components {
             by_id.entry(component.id.as_str()).or_insert(component);
+            // canSaveDraft 对内部部件跳过提交条件。
+            if settings.is_some_and(|s| s.blocks_draft(&component.id))
+                && !crate::superpage::page_names::is_part(&component.component_type)
+            {
+                blocked.insert(component.id.as_str());
+            }
         }
         let mut columns: HashMap<&str, Vec<String>> = HashMap::new();
         for (owner, source, column) in references.component_writes() {
@@ -332,6 +341,7 @@ impl<'a> SubmitFields<'a> {
         }
         Self {
             fields,
+            blocked,
             components: by_id,
             names: crate::superpage::page_names::PageNames::new(meta),
         }
@@ -351,8 +361,9 @@ impl<'a> SubmitFields<'a> {
             let mut around = self.with_ancestors(&host.id);
             around.find(|component| component.component_type == "dialog")
         };
-        let roots: Vec<&str> = match action.submit_range.as_deref() {
-            Some("page") => return self.all(),
+        let submitting = action.action_type == "submitData";
+        let roots: Option<Vec<&str>> = match action.submit_range.as_deref() {
+            Some("page") => None,
             Some("dataset") => {
                 let sources = self.names.data_sets(&action.data_sets);
                 let in_source = |field: &&str| {
@@ -363,25 +374,38 @@ impl<'a> SubmitFields<'a> {
                 };
                 return self.all().into_iter().filter(in_source).collect();
             }
-            Some("component") => action
-                .submit_component
-                .iter()
-                .filter_map(|id| self.names.component(id))
-                .collect(),
-            Some("dialog") => dialog()
-                .map(|found| found.id.as_str())
-                .into_iter()
-                .collect(),
-            _ => match dialog() {
-                Some(found) => vec![found.id.as_str()],
-                None => return self.all(),
-            },
+            Some("component") => Some(
+                action
+                    .submit_component
+                    .iter()
+                    .filter_map(|id| self.names.component(id))
+                    .collect(),
+            ),
+            Some("dialog") => Some(
+                dialog()
+                    .map(|found| found.id.as_str())
+                    .into_iter()
+                    .collect(),
+            ),
+            _ => dialog().map(|found| vec![found.id.as_str()]),
         };
         self.fields
             .iter()
             .filter(|(id, _)| {
-                self.with_ancestors(id)
-                    .any(|component| roots.contains(&component.id.as_str()))
+                // BI 从每个被点名的根独立调用 saveDraft0。反向走到最近的根即止：
+                // 根自己可以拦截提交，根外层的条件不能拦截直接选中的子树。
+                for component in self.with_ancestors(id) {
+                    if submitting && self.blocked.contains(component.id.as_str()) {
+                        return false;
+                    }
+                    if roots
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&component.id.as_str()))
+                    {
+                        return true;
+                    }
+                }
+                roots.is_none()
             })
             .map(|(_, field)| field.as_ref())
             .collect()
@@ -1555,22 +1579,27 @@ pub fn process_spg_file_in_catalog(
         }
     }
 
-    let submit_fields = SubmitFields::new(&meta, &references);
     // 旧图保持原来的内容
     let settings = scope
         .enabled
         .then(|| settings::PageSettings::new(&meta.raw));
+    let submit_fields = SubmitFields::new(&meta, &references, settings.as_ref());
 
     let mut expr_map: std::collections::HashMap<&str, Vec<&crate::superpage::ComponentExpr>> =
         std::collections::HashMap::new();
     for expr in &meta.expressions {
         expr_map.entry(&expr.component_id).or_default().push(expr);
     }
-    let component_id_set: std::collections::HashSet<&str> =
-        meta.components.iter().map(|c| c.id.as_str()).collect();
-    // 项目图不为不存在的组件造节点，这类引用由扫描诊断报告；旧图保持原有行为
-    let undeclared = |id: &str| scope.enabled && !component_id_set.contains(id);
     let page_names = &submit_fields.names;
+    // 显式动作与引用收集必须落在同一个实例。编号只用于存储，不能反向当作声明。
+    let action_target = |text| {
+        let id = String::as_str(text);
+        if scope.enabled {
+            page_names.component(id)
+        } else {
+            Some(id)
+        }
+    };
     let is_part = |id: &str, property: &str| {
         let part = property.split('.').next().unwrap_or(property);
         let owner = page_names.component(id);
@@ -1678,7 +1707,7 @@ pub fn process_spg_file_in_catalog(
                 if expr.field == "value"
                     && let Some(bare_symbol) = extract_single_bare_symbol(&expr.raw_expr)
                     && !source_path_map.contains_key(bare_symbol.as_str())
-                    && !component_id_set.contains(bare_symbol.as_str())
+                    && !page_names.has_instance(bare_symbol.as_str())
                     && !param_id_set.contains(bare_symbol.as_str())
                     && let Some(ctx) = ctx
                     && let Some(data_set) = &ctx.inherited_data_context_data_set
@@ -2253,7 +2282,7 @@ pub fn process_spg_file_in_catalog(
                 }
                 "showComponent" | "hideComponent" => {
                     let targets = action.target_component.iter();
-                    for target_comp in targets.filter(|id| !undeclared(id)) {
+                    for target_comp in targets.filter_map(action_target) {
                         let target_comp_id =
                             format!("comp:{}|{}", rel_path.replace(r"\", "/"), target_comp);
                         let ctrl_meta = serde_json::json!({
@@ -2275,7 +2304,7 @@ pub fn process_spg_file_in_catalog(
                     }
                 }
                 "showDialog" => {
-                    if let Some(dialog_id) = action.dialog.as_ref().filter(|id| !undeclared(id)) {
+                    if let Some(dialog_id) = action.dialog.as_ref().and_then(action_target) {
                         let dialog_comp_id =
                             format!("comp:{}|{}", rel_path.replace(r"\", "/"), dialog_id);
                         // 通过 upsert 确保目标节点存在；None meta 不覆盖已有节点 meta。
@@ -2284,7 +2313,7 @@ pub fn process_spg_file_in_catalog(
                             dialog_comp_id.clone(),
                             NodeType::Component,
                             rel_path.to_string(),
-                            dialog_id.clone(),
+                            dialog_id.to_string(),
                             None,
                         )?;
                         let dialog_meta = serde_json::json!({
@@ -2328,7 +2357,7 @@ pub fn process_spg_file_in_catalog(
                     )?;
                 }
                 "switchPanel" => {
-                    if let Some(pb) = action.panelbook.as_ref().filter(|id| !undeclared(id)) {
+                    if let Some(pb) = action.panelbook.as_ref().and_then(action_target) {
                         let panelbook_id = format!("comp:{}|{}", rel_path.replace(r"\", "/"), pb);
                         // 通过 upsert 确保目标节点存在；None meta 不覆盖已有节点 meta。
                         add_node(
@@ -2336,7 +2365,7 @@ pub fn process_spg_file_in_catalog(
                             panelbook_id.clone(),
                             NodeType::Component,
                             rel_path.to_string(),
-                            pb.clone(),
+                            pb.to_string(),
                             None,
                         )?;
                         let ctrl_meta = serde_json::json!({
@@ -2423,10 +2452,7 @@ pub fn process_spg_file_in_catalog(
                         } else {
                             action.data_set.iter().cloned().collect()
                         };
-                    let selected = action
-                        .submit_component
-                        .iter()
-                        .map(|id| submit_fields.names.component(id).unwrap_or(id));
+                    let selected = action.submit_component.iter().filter_map(action_target);
                     for sc in selected.clone() {
                         if let Some(submit_field) = submit_fields.of_component(sc) {
                             let parts: Vec<&str> = submit_field.split('.').collect();
@@ -2438,9 +2464,8 @@ pub fn process_spg_file_in_catalog(
                     }
                     if action.data_set.is_none() {
                         // 不写任何列的组件没有数据源可连，直接连到组件；同一动作里其余组件写列与否不影响它
-                        let without_field = selected.filter(|id| {
-                            !undeclared(id) && submit_fields.of_component(id).is_none()
-                        });
+                        let without_field =
+                            selected.filter(|id| submit_fields.of_component(id).is_none());
                         for sc in without_field {
                             let comp_full_id =
                                 format!("comp:{}|{}", rel_path.replace(r"\", "/"), sc);

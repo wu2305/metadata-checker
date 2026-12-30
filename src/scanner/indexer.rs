@@ -81,7 +81,8 @@ pub struct IndexPlan {
 ///   画布、面板、列表、弹窗上残留的 `exp`/`value` 不再入图；组件名、参数名不分大小写。
 /// - 20：页面表达式按参数、组件、模型的顺序解析，局部提交和根引用使用同一名称表；
 ///   补齐自动过滤、按主键重置多表、暂存复制和更新插入分支的字段读写。
-const SCANNER_SEMANTICS_VERSION: u32 = 20;
+/// - 21：统一控制、重置动作的组件实例，按选中根和提交条件收集草稿，清除失效范围。
+const SCANNER_SEMANTICS_VERSION: u32 = 21;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];

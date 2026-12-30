@@ -16,7 +16,7 @@ const PART_TYPES: [&str; 5] = [
     "griditem",
 ];
 
-fn is_part(component_type: &str) -> bool {
+pub(crate) fn is_part(component_type: &str) -> bool {
     component_type.contains('.') || PART_TYPES.contains(&component_type)
 }
 

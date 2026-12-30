@@ -51,6 +51,14 @@ impl<'v> PageSettings<'v> {
         }
     }
 
+    /// 只排除字面布尔 false。运行时才有值的表达式仍作为可能的提交路径。
+    pub(super) fn blocks_draft(&self, id: &str) -> bool {
+        self.components
+            .get(id)
+            .and_then(|node| node.get("submitCondition"))
+            == Some(&Value::Bool(false))
+    }
+
     /// 把组件原文里的设置补进节点的 `meta`。
     pub fn describe_component(&self, id: &str, meta: &mut Value) {
         let Some(component) = self.components.get(id) else {

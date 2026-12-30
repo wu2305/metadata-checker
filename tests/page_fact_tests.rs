@@ -1398,3 +1398,100 @@ fn bare_submit_follows_registration_while_literal_suffix_keeps_its_own_input() {
         );
     }
 }
+
+/// 同时点名内外层时，内层仍是独立入口。整页字段并集不变也要检查每一个动作。
+#[test]
+fn draft_conditions_apply_only_between_the_selected_root_and_input() {
+    let project = Project::new("draft-roots");
+    let mut content = page(json!([
+        {"id":"left","type":"panel","components":[
+            {"id":"x","type":"input","submitField":"model1.amount"}]},
+        {"id":"right","type":"panel","submitCondition":false,"components":[
+            {"id":"inner","type":"panel","components":[
+                {"id":"x","type":"input","submitField":"model2.total"}]}]},
+        button(json!([
+            {"id":"page","actionType":"submitData","saveDraft":true,"submitRange":"page"},
+            {"id":"outer","actionType":"submitData","saveDraft":true,"submitRange":"component","submitComponent":"RIGHT"},
+            {"id":"direct","actionType":"submitData","saveDraft":true,"submitRange":"component","submitComponent":"X"},
+            {"id":"both","actionType":"submitData","saveDraft":true,"submitRange":"component","submitComponent":["right","inner"]},
+            {"id":"dataset","actionType":"submitData","saveDraft":true,"submitRange":"dataset","dataSet":["model1"],"submitComponent":["left"]}
+        ]))
+    ]));
+    let writes = |id: &str| {
+        project
+            .links(&action(id))
+            .into_iter()
+            .filter(|s| s.starts_with("FieldWrite field:model"))
+            .collect::<BTreeSet<_>>()
+    };
+    let amount = set(&["FieldWrite field:model1.amount"]);
+    let total = set(&["FieldWrite field:model2.total"]);
+    for (gate, leaf) in [(false, true), (true, false), (true, true), (false, true)] {
+        let panel = &mut content["canvas"]["components"][1];
+        panel["submitCondition"] = json!(gate);
+        panel["components"][0]["components"][0]["submitCondition"] = json!(leaf);
+        project.write(PAGE, &content);
+        project.scan();
+        let selected = if gate && leaf {
+            total.clone()
+        } else {
+            set(&[])
+        };
+        assert_eq!(writes("outer"), selected);
+        assert_eq!(writes("page"), amount.union(&selected).cloned().collect());
+        for id in ["direct", "both"] {
+            assert_eq!(writes(id), if leaf { total.clone() } else { set(&[]) });
+        }
+        assert_eq!(writes("dataset"), set(&[]));
+    }
+}
+
+/// 重复 id 只命中一个实例；显式动作和引用补全不能各连一条不同的控制边。
+#[test]
+fn controlled_components_and_resets_never_fall_back_to_generated_ids() {
+    let project = Project::with_page(
+        "control-duplicates",
+        json!([
+            {"type":"input","id":"x","submitField":"model1.amount"},
+            {"type":"input","id":"x","submitField":"model2.total"},
+            {"type":"dialog","id":"d"},{"type":"dialog","id":"d"},
+            {"type":"panelbook","id":"p"},{"type":"panelbook","id":"p"},
+            button(json!([
+                {"actionType":"showComponent","id":"show","targetComponent":["x"]},
+                {"actionType":"hideComponent","id":"hide","targetComponent":"X"},
+                {"actionType":"showDialog","id":"dialog","dialog":"d"},
+                {"actionType":"switchPanel","id":"panel","panelbook":"p"},
+                {"actionType":"showComponent","id":"suffix","targetComponent":"x@2"},
+                {"actionType":"resetData","id":"reset","submitRange":"component","submitComponent":"x@2"},
+                {"actionType":"resetData","id":"default","submitRange":"default","submitComponent":["x"],"dataSet":"model1"},
+                {"actionType":"submitData","id":"submit","submitRange":"default","submitComponent":["x"],"dataSet":"model1"}
+            ]))
+        ]),
+    );
+    for (id, target) in [
+        ("show", "x@2"),
+        ("hide", "x@2"),
+        ("dialog", "d@2"),
+        ("panel", "p@2"),
+    ] {
+        let controls = project
+            .links(&action(id))
+            .into_iter()
+            .filter(|s| s.starts_with("ActionControlsComponent "))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            controls,
+            set(&[&format!("ActionControlsComponent comp:{target}")]),
+            "{id}"
+        );
+    }
+    for id in ["reset", "default", "suffix"] {
+        assert_eq!(project.links(&action(id)), set(&[]), "{id}");
+    }
+    assert!(
+        !project
+            .links(&action("submit"))
+            .iter()
+            .any(|s| s.starts_with("ActionReads "))
+    );
+}

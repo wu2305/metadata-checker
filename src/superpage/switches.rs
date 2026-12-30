@@ -46,20 +46,29 @@ const WITHOUT_VALUE: [&str; 4] = ["canvas", "panel", "list", "dialog"];
 /// 每种动作只读自己的范围开关。切换动作类型时另一套旧设置可能还在。
 fn action_settings(object: &mut Map<String, Value>) {
     let kind = object.get("actionType").and_then(Value::as_str);
-    let submit = matches!(kind, Some("resetData" | "submitData"));
+    let submit = matches!(
+        kind,
+        Some("resetData" | "submitData" | "newData" | "loadData" | "validateData")
+    );
+    let draft_submit = kind == Some("submitData") && On::Checked.matches(object.get("saveDraft"));
     let draft_copy =
         kind == Some("copyDataTo") && object.get("saveDraft") == Some(&Value::Bool(true));
     let range = object.get(if submit { "submitRange" } else { "dataRange" });
     let by_key = On::Is("primaryKey").matches(range);
     if submit {
         match range.and_then(Value::as_str) {
+            // BI 暂存只对选中的组件调用 collectDraft；按数据集提交时组件集合为空。
+            Some("dataset") if draft_submit => {
+                object.remove("submitComponent");
+                object.remove("dataSet");
+            }
             Some("dataset" | "primaryKey") => {
                 object.remove("submitComponent");
             }
             Some("component") => {
                 object.remove("dataSet");
             }
-            Some("page" | "dialog") => {
+            Some("page" | "dialog" | "default") => {
                 object.remove("submitComponent");
                 object.remove("dataSet");
             }

@@ -526,13 +526,17 @@ fn old_format_fingerprint_forces_a_rescan_after_a_semantics_change() -> anyhow::
     let states = GraphDB::open(&db_path)?.load_file_states()?;
     let current = states.get("a.spg").expect("a.spg 的文件状态").clone();
     let (prefix, hash) = current.file_hash.split_once('-').expect("带版本号的指纹");
-    assert_eq!(prefix, "s20", "指纹应带扫描语义版本: {}", current.file_hash);
+    assert_eq!(prefix, "s21", "指纹应带扫描语义版本: {}", current.file_hash);
     let files = vec![project_dir.join("a.spg")];
     let provider = LocalDocumentProvider;
     let plan = ProjectIndexer::diff_file_states(&files, &states, &project_dir, &provider)?;
     assert_eq!(plan.dirty.len(), 0, "当前格式指纹 = 干净");
 
-    for previous in [hash.to_string(), format!("s19-{hash}")] {
+    for previous in [
+        hash.to_string(),
+        format!("s19-{hash}"),
+        format!("s20-{hash}"),
+    ] {
         let mut legacy = states.clone();
         legacy.get_mut("a.spg").expect("a.spg").file_hash = previous.clone();
         let plan = ProjectIndexer::diff_file_states(&files, &legacy, &project_dir, &provider)?;
