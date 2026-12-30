@@ -1232,3 +1232,106 @@ fn unused_dwtable_source_preserves_filter_owner_after_refresh() {
     }
     std::fs::remove_dir_all(pair.project.parent().unwrap()).unwrap();
 }
+
+/// 坏页保留上次读到的内容，不能连已经消失的外部页面和列也一并保留。
+/// 另一个页面仍在引用坏页，不能把整份旧账本或所有外部边一起扔掉。
+#[test]
+fn broken_referrer_outlives_a_page_and_a_column_then_returns_byte_for_byte() {
+    let pair = Pair::new("broken-referrer");
+    let source = "app/form.spg";
+    let table = "data/tables/items.tbl";
+    let item = "app/item.spg";
+    let form = serde_json::json!({
+        "referenceResources": ["item.spg"],
+        "sources": [{"id":"s","modelType":"dwtable","path":"$DATA:/items.tbl"}],
+        "canvas": {"id":"canvas","type":"canvas","components":[
+            {"type":"embedsuperpage","id":"detail","resPath":0},
+            {"type":"input","id":"x","submitField":"s.keep"},
+            {"type":"input","id":"x","submitField":"s.drop"}
+        ]}
+    })
+    .to_string();
+    pair.write("app/top.spg", &page_embedding("Top", "form.spg"));
+    pair.write(source, &form);
+    pair.write(table, &table_json("items", &["keep", "drop"]));
+    pair.write(item, &page_with_dwtable("Item", "s", "$DATA:/items.tbl"));
+    scan_expect_changes(&pair, 4, 0);
+    let before = reopen_pair(&pair);
+    for graph in &before {
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|edge| edge.contains("->page:app/item.spg|EmbedsPage"))
+        );
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|edge| edge.contains("->field:data/tables/items.tbl|drop|")
+                    && edge.ends_with(source))
+        );
+    }
+    pair.write(source, "{");
+    pair.scan_both();
+    for (actual, original) in reopen_pair(&pair).iter().zip(&before) {
+        assert_eq!(actual.edges, original.edges);
+        assert_eq!(actual.ledgers, original.ledgers);
+    }
+    pair.remove(item);
+    pair.write(table, &table_json("items", &["keep"]));
+    for _ in 0..2 {
+        pair.scan_both();
+        pair.assert_identical_after_reopen("坏页的引用失效");
+        for graph in reopen_pair(&pair) {
+            assert!(has_persisted_parse_failure(&graph, source));
+            for line in graph
+                .nodes
+                .iter()
+                .chain(&graph.edges)
+                .chain(&graph.file_states)
+                .chain(&graph.ledgers)
+            {
+                assert!(!line.contains("page:app/item.spg"), "{line}");
+                assert!(!line.contains("field:data/tables/items.tbl|drop"), "{line}");
+            }
+            assert!(
+                graph
+                    .edges
+                    .iter()
+                    .any(|e| e.contains("->page:app/form.spg|EmbedsPage"))
+            );
+            assert!(
+                graph
+                    .edges
+                    .iter()
+                    .any(|e| e.contains("->field:data/tables/items.tbl|keep|")
+                        && e.ends_with(source))
+            );
+            assert!(
+                graph
+                    .nodes
+                    .iter()
+                    .any(|n| n.starts_with("N|comp:app/form.spg|x@2|"))
+            );
+        }
+    }
+    pair.write(source, &form);
+    pair.scan_both();
+    let fresh = Pair::new("broken-referrer-fresh");
+    fresh.write("app/top.spg", &page_embedding("Top", "form.spg"));
+    fresh.write(source, &form);
+    fresh.write(table, &table_json("items", &["keep"]));
+    fresh.scan_both();
+    for (actual, expected) in reopen_pair(&pair).iter().zip(reopen_pair(&fresh)) {
+        assert_eq!(actual.nodes, expected.nodes);
+        assert_eq!(actual.edges, expected.edges);
+        assert_eq!(actual.file_states, expected.file_states);
+        assert_eq!(actual.ledgers, expected.ledgers);
+        assert_eq!(actual.scanner_entries, expected.scanner_entries);
+    }
+    scan_expect_changes(&pair, 0, 0);
+    for dir in [pair.project, fresh.project] {
+        std::fs::remove_dir_all(dir.parent().unwrap()).expect("cleanup");
+    }
+}

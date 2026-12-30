@@ -215,6 +215,54 @@ pub fn check_ledgers(
     problems.into_result()
 }
 
+/// 坏文件只能提供上次读到的引用。找出其中已经没有目标的部分，供增量扫描撤回。
+///
+/// 只看旧的引用贡献。新解析的文件即使引用失效，也必须原样进入 `check_ledgers` 检查。
+/// 先收集少数可疑的 id，再用定义排除，避免为整个项目再建一份节点表。
+#[cfg(feature = "cli-local")]
+pub(crate) fn obsolete_references(
+    ledgers: &BTreeMap<String, FileContributionLedger>,
+    unreadable: &[&str],
+) -> HashSet<String> {
+    let mut missing = HashSet::new();
+    for file in unreadable {
+        let Some(ledger) = ledgers.get(*file) else {
+            continue;
+        };
+        for entity in &ledger.entities {
+            let id = entity.node.id.as_str();
+            if entity.kind != ContributionKind::Reference || belongs_to(id, file) {
+                continue;
+            }
+            let Some((_, rest)) = id.split_once(':') else {
+                continue;
+            };
+            let target = rest.split_once('|').map_or(rest, |(path, _)| path);
+            // 「所有列」不需要列定义，但它依附的表不能已经被删除。
+            if (is_wildcard(id) && ledgers.contains_key(target))
+                || (!is_wildcard(id) && needs_no_definition(id, ledgers))
+                || unreadable.contains(&target)
+            {
+                continue;
+            }
+            missing.insert(id.to_owned());
+        }
+    }
+    if !missing.is_empty() {
+        for ledger in ledgers.values() {
+            for entity in &ledger.entities {
+                if entity.kind == ContributionKind::Definition {
+                    missing.remove(&entity.node.id);
+                }
+            }
+            if missing.is_empty() {
+                break;
+            }
+        }
+    }
+    missing
+}
+
 /// 图里实际有的节点数、边数，与账本推出来的一致。
 ///
 /// # Errors

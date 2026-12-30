@@ -82,7 +82,8 @@ pub struct IndexPlan {
 /// - 20：页面表达式按参数、组件、模型的顺序解析，局部提交和根引用使用同一名称表；
 ///   补齐自动过滤、按主键重置多表、暂存复制和更新插入分支的字段读写。
 /// - 21：统一控制、重置动作的组件实例，按选中根和提交条件收集草稿，清除失效范围。
-const SCANNER_SEMANTICS_VERSION: u32 = 21;
+/// - 22：坏文件保留能验证的旧贡献，撤回目标已经消失的外部引用。
+const SCANNER_SEMANTICS_VERSION: u32 = 22;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
@@ -318,6 +319,7 @@ fn apply_ownership_changes(
     updates: &[ParsedGraphUpdate],
     failures: &[ParseFailure],
     deleted: &[DeletedFile],
+    states: &mut HashMap<String, FileState>,
 ) -> Result<(
     HashMap<String, Vec<String>>,
     Vec<crate::ownership::OwnershipConflict>,
@@ -332,6 +334,26 @@ fn apply_ownership_changes(
         .iter()
         .map(|failure| failure.logical_path.as_str())
         .collect();
+    // 主文件写坏时仍保留它上次成功的定义。若此时又删掉了目标页或列，
+    // 旧账本不能替目标文件延长寿命。仅撤回来自坏文件的失效引用和相连的边；
+    // 不改上次成功的指纹，文件恢复后重新解析才有依据恢复这些引用。
+    let missing = crate::graph_invariants::obsolete_references(&ledgers, &unreadable);
+    if !missing.is_empty() {
+        for file in &unreadable {
+            let Some(ledger) = ledgers.get_mut(*file) else {
+                continue;
+            };
+            ledger
+                .entities
+                .retain(|entity| !missing.contains(&entity.node.id));
+            ledger.edges.retain(|fact| {
+                !missing.contains(&fact.edge.from) && !missing.contains(&fact.edge.to)
+            });
+            if let Some(state) = states.get_mut(*file) {
+                state.node_ids.retain(|id| !missing.contains(id));
+            }
+        }
+    }
     crate::graph_invariants::check_ledgers(&ledgers, &unreadable)?;
     let conflicts = crate::ownership::rebuild_graph_from_ledgers(store, &ledgers)?;
     let node_ids = updates
@@ -2450,6 +2472,7 @@ impl ProjectIndexer {
                     &updates,
                     &parse_failures,
                     &plan.deleted,
+                    &mut new_states,
                 )?;
                 ownership_conflicts = conflicts;
                 for (logical_path, _) in &plan.deleted {
@@ -2956,6 +2979,7 @@ impl ProjectIndexer {
                 &updates,
                 &parse_failures,
                 &plan.deleted,
+                &mut new_states,
             )?;
             prepare_conflicts = conflicts;
             for (logical_path, _) in &plan.deleted {
