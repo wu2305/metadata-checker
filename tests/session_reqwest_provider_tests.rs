@@ -505,3 +505,44 @@ fn login_empty_body_returns_stable_error() {
         "error must not leak password"
     );
 }
+
+/// BI metadata.ts 的 getFileContent 用 revision 参数读取指定版本，包括数字 0。
+/// 未指定版本时仍读当前内容，非数字的外部标记不能直接拼进请求。
+#[test]
+fn fetch_metafile_content_pins_the_listed_numeric_revision() {
+    let server = serve_sequence(vec![
+        (
+            "GET /api/meta/services/getFileContent/file-a?revision=0 HTTP",
+            200,
+            "zero",
+        ),
+        (
+            "GET /api/meta/services/getFileContent/file-a?revision=223 HTTP",
+            200,
+            "old",
+        ),
+        (
+            "GET /api/meta/services/getFileContent/file-a HTTP",
+            200,
+            "latest",
+        ),
+        (
+            "GET /api/meta/services/getFileContent/file-a HTTP",
+            200,
+            "tag",
+        ),
+    ]);
+    let provider = ReqwestRemoteSessionProvider::new(server).unwrap();
+    for (revision, expected) in [
+        (Some("0"), "zero"),
+        (Some("223"), "old"),
+        (None, "latest"),
+        (Some("tag-A"), "tag"),
+    ] {
+        let mut file = file_ref("proj", "app/page.spg", "file-a");
+        file.revision = revision.map(str::to_string);
+        let content = provider.fetch_metafile_content(&file).unwrap();
+        assert_eq!(content.raw_text, expected);
+        assert_eq!(content.revision, file.revision);
+    }
+}

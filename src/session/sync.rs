@@ -114,6 +114,10 @@ fn sync_one_file(
             && existing.hash.as_deref() == Some(hash.as_str())
             && mirror_matches(&target_path, &item.content.raw_text)?
         {
+            // 内容未变仍可更新本轮成功获取的元信息。下载失败的条目不会经过这里。
+            let current = &mut manifest.files[index];
+            current.mtime = item.mtime;
+            current.size = size;
             report.skipped += 1;
             return Ok(());
         }

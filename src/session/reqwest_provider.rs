@@ -896,10 +896,20 @@ impl RemoteSessionProvider for ReqwestRemoteSessionProvider {
             .file_id
             .as_deref()
             .context("file_ref must have file_id for remote fetch")?;
-        let path = format!(
+        let mut path = format!(
             "/api/meta/services/getFileContent/{}",
             percent_encode_path(file_id, false)
         );
+        // 与 BI metadata.ts 的 getFileContent 一致。数字版本（含 0）不能
+        // 省略，否则拉取清单之后的并发编辑会被当作清单那一版写入。
+        if let Some(version) = file_ref
+            .revision
+            .as_deref()
+            .filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
+        {
+            path.push_str("?revision=");
+            path.push_str(version);
+        }
         let raw = self.get_text(&path)?;
         let raw_text = self.decode_content_payload(&raw)?;
 

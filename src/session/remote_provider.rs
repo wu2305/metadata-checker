@@ -103,6 +103,32 @@ pub trait RemoteSessionProvider {
     ) -> Result<RemoteChangeSet>;
 }
 
+/// 接口只返回正文时从请求补回身份。若明确返回了别的文件或版本，拒绝把它
+/// 写入镜像，否则后续扫描会把旧路径、旧水位和另一份内容拼在一起。
+pub(crate) fn fetch_session_content(
+    provider: &dyn RemoteSessionProvider,
+    request: &RemoteFileRef,
+) -> Result<RemoteFileContent> {
+    let mut content = provider.fetch_metafile_content(request)?;
+    let agrees = |reported: &Option<String>, expected: &Option<String>| {
+        reported.is_none() || expected.is_none() || reported == expected
+    };
+    anyhow::ensure!(
+        content.source_path == request.source_path
+            && agrees(&content.file_id, &request.file_id)
+            && agrees(&content.revision, &request.revision),
+        "REMOTE_CONTENT_MISMATCH: unexpected file or revision for {}",
+        request.source_path
+    );
+    if content.file_id.is_none() {
+        content.file_id.clone_from(&request.file_id);
+    }
+    if content.revision.is_none() {
+        content.revision.clone_from(&request.revision);
+    }
+    Ok(content)
+}
+
 #[derive(Clone)]
 struct ProjectState {
     project_name: String,

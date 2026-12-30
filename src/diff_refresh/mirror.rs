@@ -15,6 +15,7 @@ use super::types::{ChangeSet, ChangedRemoteFile};
 use crate::remote_metadata::RemoteFileRef;
 use crate::session::RemoteSessionProvider;
 use crate::session::manifest::{RemoteSessionFile, SessionManifest};
+use crate::session::remote_provider::fetch_session_content;
 use crate::session::sync::{
     StagedText, checked_relative_path, hash_text, mirror_matches, project_mirror_root,
 };
@@ -92,8 +93,7 @@ pub fn apply_changeset_to_mirror(
             .and_then(|text| text.strip_prefix(':'))
             .filter(|version| !version.is_empty())
             .map(str::to_owned);
-        let content = provider
-            .fetch_metafile_content(&file_ref)
+        let content = fetch_session_content(provider, &file_ref)
             .with_context(|| format!("failed to fetch diff refresh file {}", event.source_path))?;
         let path = root.join(checked_relative_path(&event.source_path)?);
         let hash = hash_text(&content.raw_text);
@@ -134,7 +134,7 @@ pub fn apply_changeset_to_mirror(
             RemoteSessionFile {
                 source_path: event.source_path.clone(),
                 file_id: Some(event.file_id.clone()),
-                revision: content.revision.or(file_ref.revision),
+                revision: content.revision,
                 etag: None,
                 mtime: Some(event.updated_at_ms),
                 size: Some(content.raw_text.len() as u64),
@@ -226,10 +226,11 @@ impl<'a> MirrorReader<'a> {
     pub(super) fn repair(self, project: &str, provider: &dyn RemoteSessionProvider) -> Result<()> {
         let mut writes = Vec::new();
         for (path, file) in self.pending.into_inner() {
-            let file_ref = RemoteFileRef::try_new(project, &file.source_path, file.file_id.clone())
-                .map_err(|e| anyhow!("invalid session mirror path: {e}"))?;
-            let content = provider
-                .fetch_metafile_content(&file_ref)
+            let mut file_ref =
+                RemoteFileRef::try_new(project, &file.source_path, file.file_id.clone())
+                    .map_err(|e| anyhow!("invalid session mirror path: {e}"))?;
+            file_ref.revision.clone_from(&file.revision);
+            let content = fetch_session_content(provider, &file_ref)
                 .with_context(|| format!("failed to restore mirror file {}", file.source_path))?;
             anyhow::ensure!(
                 Some(hash_text(&content.raw_text)) == file.hash,

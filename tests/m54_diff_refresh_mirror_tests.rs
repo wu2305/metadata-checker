@@ -335,7 +335,7 @@ fn m54_diff_refresh_mirror_unchanged_content_skips_write() {
     seed_file(&root, &mut manifest, "app/page_a.spg", "file-a", "1", "A1");
 
     let mut provider = CountingProvider::new();
-    provider.register("app/page_a.spg", "file-a", "1", "A1");
+    provider.register("app/page_a.spg", "file-a", "2", "A1");
 
     let changeset = ChangeSet::new(
         vec![active_event(
@@ -511,4 +511,34 @@ fn a_late_fetch_failure_keeps_files_and_manifest_together() {
     assert!(!project_mirror_root(&root).join(b).exists());
     assert_eq!(mirror_read(&root, c), "new-c");
     let _ = fs::remove_dir_all(root);
+}
+
+/// 服务返回的身份与事件不符时，即使 JSON 合法也不能装到另一个文件名下。
+#[test]
+fn a_different_file_cannot_supply_the_bytes_for_an_active_event() {
+    let path = "app/reference.spg";
+    for mismatch in ["path", "id", "version"] {
+        let root = test_root(mismatch);
+        let mut manifest = make_manifest();
+        seed_file(&root, &mut manifest, path, "one", "1", "old");
+        let before = manifest.clone();
+        let mut provider = CountingProvider::new();
+        provider.register(path, "one", "2", "wrong");
+        let content = provider.contents.get_mut(path).unwrap();
+        match mismatch {
+            "path" => content.source_path = "app/other.spg".into(),
+            "id" => content.file_id = Some("other".into()),
+            _ => content.revision = Some("3".into()),
+        }
+        let result = apply(
+            &root,
+            &mut manifest,
+            vec![active_event("active:one:2", "one", path, None, 100)],
+            &provider,
+        );
+        assert!(result.is_err(), "正文身份不匹配 {mismatch}");
+        assert_eq!(manifest, before);
+        assert_eq!(mirror_read(&root, path), "old");
+        let _ = fs::remove_dir_all(root);
+    }
 }

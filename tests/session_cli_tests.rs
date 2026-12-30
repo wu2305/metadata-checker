@@ -379,7 +379,7 @@ fn session_refresh_full_mode_success_with_mock_remote_server() {
                 None,
             ),
             (
-                "/api/meta/services/getFileContent/spg1",
+                "/api/meta/services/getFileContent/spg1?revision=1",
                 200,
                 minimal_superpage,
                 None,
@@ -537,7 +537,7 @@ fn session_refresh_remote_index_alias_success_reuses_mock_server() {
                 None,
             ),
             (
-                "/api/meta/services/getFileContent/spg1",
+                "/api/meta/services/getFileContent/spg1?revision=1",
                 200,
                 minimal_superpage,
                 None,
@@ -711,6 +711,9 @@ fn session_refresh_remote_filter_reduces_fetch_and_write() {
             }
 
             if let Some(file_id) = request_path.strip_prefix("/api/meta/services/getFileContent/") {
+                let file_id = file_id
+                    .strip_suffix("?revision=1")
+                    .expect("请求必须指定清单中的版本");
                 let body = match file_id {
                     "pageA" => page_a,
                     "pageB" => page_b,
@@ -838,7 +841,7 @@ fn session_refresh_remote_index_query_page_outputs_query_result() {
                     .expect("write response");
                 continue;
             }
-            if request_path == "/api/meta/services/getFileContent/foo-id" {
+            if request_path == "/api/meta/services/getFileContent/foo-id?revision=1" {
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{page}",
                     page.len()
@@ -947,7 +950,7 @@ fn session_remote_index_respects_graph_db_path_override() {
                     .expect("write response");
                 continue;
             }
-            if request_path == "/api/meta/services/getFileContent/foo-id" {
+            if request_path == "/api/meta/services/getFileContent/foo-id?revision=1" {
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{page}",
                     page.len()
@@ -1064,7 +1067,7 @@ fn run_refresh_query_with_mock_page(tag: &str, query_args: &[&str]) -> serde_jso
                     .expect("write response");
                 continue;
             }
-            if request_path == "/api/meta/services/getFileContent/foo-id" {
+            if request_path == "/api/meta/services/getFileContent/foo-id?revision=1" {
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{page}",
                     page.len()

@@ -13,6 +13,7 @@ use crate::ownership::ProjectBinding;
 use crate::remote_metadata::{MetadataContentType, RemoteFileRef};
 
 use crate::graph_store::IndexReport;
+use crate::session::remote_provider::fetch_session_content;
 use crate::session::{
     RemoteSessionProvider, SessionManager,
     manifest::RemoteSessionFile,
@@ -260,7 +261,7 @@ pub fn sync_project_from_remote_with_filter(
         if !entry.deleted && is_analyzable_entry(entry) {
             file_report.analyzable += 1;
             let file_ref = file_ref_from_entry(entry)?;
-            match provider.fetch_metafile_content(&file_ref).with_context(|| {
+            match fetch_session_content(provider, &file_ref).with_context(|| {
                 format!(
                     "failed to fetch content for {} in project {}",
                     entry.source_path, project_ref
@@ -268,7 +269,7 @@ pub fn sync_project_from_remote_with_filter(
             }) {
                 Ok(content) => {
                     sync_items.push(SessionSyncItem {
-                        content: content.clone(),
+                        content,
                         etag: entry.etag.clone(),
                         mtime: entry.mtime,
                         size: entry.size,
@@ -326,8 +327,6 @@ pub fn sync_project_from_remote_with_filter(
                     report.deleted += 1;
                 }
             }
-        } else {
-            merge_remote_metadata(&mut manifest, entry);
         }
     }
 
@@ -502,32 +501,14 @@ fn validate_remote_entry(
 fn file_ref_from_entry(
     entry: &crate::session::remote_provider::RemoteMetafileEntry,
 ) -> Result<RemoteFileRef> {
-    RemoteFileRef::try_new(
+    let mut request = RemoteFileRef::try_new(
         &entry.project_ref,
         &entry.source_path,
         entry.file_id.clone(),
     )
-    .map_err(|e| anyhow!("invalid file ref: {}", e))
-}
-
-fn merge_remote_metadata(
-    manifest: &mut crate::session::manifest::SessionManifest,
-    entry: &crate::session::remote_provider::RemoteMetafileEntry,
-) {
-    if let Some(record) = manifest
-        .files
-        .iter_mut()
-        .find(|file| file.source_path == entry.source_path)
-    {
-        record.file_id = entry.file_id.clone();
-        record.revision = entry.revision.clone();
-        record.etag = entry.etag.clone();
-        record.mtime = entry.mtime;
-        if entry.size.is_some() {
-            record.size = entry.size;
-        }
-        record.deleted = false;
-    }
+    .map_err(|e| anyhow!("invalid file ref: {}", e))?;
+    request.revision.clone_from(&entry.revision);
+    Ok(request)
 }
 
 fn mark_entry_deleted(
@@ -1291,6 +1272,13 @@ mod tests {
         )
         .unwrap();
 
+        let previous = manager
+            .read_manifest("s1")
+            .unwrap()
+            .files
+            .into_iter()
+            .find(|file| file.source_path == "app/Broken.spg")
+            .unwrap();
         let (report, file_report, diagnostics) = sync_project_from_remote_with_filter(
             &FailingContentProvider,
             &manager,
@@ -1307,6 +1295,14 @@ mod tests {
                 .iter()
                 .any(|item| item.code == "REMOTE_FETCH_FAILED")
         );
+        let retained = manager
+            .read_manifest("s1")
+            .unwrap()
+            .files
+            .into_iter()
+            .find(|file| file.source_path == "app/Broken.spg")
+            .unwrap();
+        assert_eq!(retained, previous, "下载失败不得把旧正文与新版清单组合");
         assert_eq!(report.deleted, 0);
         assert_eq!(
             fs::read_to_string(
@@ -1748,7 +1744,7 @@ mod tests {
                     project_ref: "proj".to_string(),
                     source_path: "app/Broken.spg".to_string(),
                     file_id: Some("broken".to_string()),
-                    revision: Some("1".to_string()),
+                    revision: Some("3".to_string()),
                     etag: None,
                     mtime: None,
                     size: None,
