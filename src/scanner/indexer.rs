@@ -878,6 +878,120 @@ fn table_identity(ownership_enabled: bool) -> TableIdentity {
     }
 }
 
+/// 一轮差异计算看到的源文件。脏文件已经持有原文，跨文件解析必须读取同一份内容。
+/// 不缓存整个项目。未变文件若因引用而再次读取，内容必须仍匹配本轮刚比过的指纹。
+struct ScanSources<'a> {
+    root: &'a Path,
+    folder: Option<String>,
+    provider: &'a dyn DocumentProvider,
+    previous: &'a HashMap<String, FileState>,
+    dirty: &'a [DirtyFile],
+    staged: HashMap<&'a Path, &'a [u8]>,
+    unreadable: HashMap<PathBuf, String>,
+    changed: std::cell::Cell<Option<PathBuf>>,
+}
+
+impl<'a> ScanSources<'a> {
+    fn new(
+        root: &'a Path,
+        provider: &'a dyn DocumentProvider,
+        previous: &'a HashMap<String, FileState>,
+        dirty: &'a [DirtyFile],
+        unreadable: HashMap<PathBuf, String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            root,
+            folder: project_folder(root)?,
+            provider,
+            previous,
+            dirty,
+            staged: dirty
+                .iter()
+                .filter_map(|(_, path, bytes)| Some((path.as_path(), bytes.as_deref()?)))
+                .collect(),
+            unreadable,
+            changed: Default::default(),
+        })
+    }
+
+    /// 有些解析器会把外部依赖读取失败降级成诊断。因此在任何写图操作之前独立检查，
+    /// 不让某一处已捕获的读取错误把新旧版本混成下一轮会命中缓存的一张图。
+    fn check(&self) -> Result<()> {
+        if let Some(path) = self.changed.take() {
+            anyhow::bail!(
+                "GRAPH_SOURCE_CHANGED: {} changed during graph construction, retry the scan",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// 扫描和候选准备使用相同的文件清单、模型缓存与解析失败记录。
+    fn contributions(
+        &self,
+        files: &[PathBuf],
+        unusable: Vec<ParseFailure>,
+        binding: Option<&ProjectBinding>,
+        catalog: &PageCatalog,
+        entries: &[ScannerEntry],
+    ) -> Result<FileContributions> {
+        let project = project_context(files, self.root, self, binding)?;
+        let (updates, mut failures) = ProjectIndexer::parse_in_project(
+            self.previous,
+            self.dirty,
+            self.root,
+            self,
+            binding,
+            Some(&project),
+        )?;
+        failures.extend(unusable);
+        let result = if binding.is_some() {
+            read_contributions(updates, failures, catalog, &project, entries)
+        } else {
+            let mut scanner_entries = Vec::new();
+            for update in &updates {
+                scanner_entries.push(legacy_scan_entry(update, catalog)?);
+            }
+            for failure in &failures {
+                scanner_entries.push(parse_failure_diagnostic_entry(failure, None)?);
+            }
+            Ok(FileContributions {
+                updates,
+                ledgers: Vec::new(),
+                failures,
+                scanner_entries,
+            })
+        };
+        self.check()?;
+        result
+    }
+}
+
+impl DocumentProvider for ScanSources<'_> {
+    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>> {
+        if let Some(bytes) = self.staged.get(path) {
+            return Ok(bytes.to_vec());
+        }
+        if let Some(error) = self.unreadable.get(path) {
+            anyhow::bail!("{error}");
+        }
+        let content = self.provider.read_bytes(path);
+        if let Some(state) = self.previous.get(&logical_path_of(path, self.root))
+            && !content.as_ref().is_ok_and(|bytes| {
+                content_fingerprint(bytes, self.folder.as_deref()) == state.file_hash
+            })
+        {
+            self.changed.set(Some(path.to_owned()));
+            anyhow::bail!("GRAPH_SOURCE_CHANGED: {}", path.display());
+        }
+        content
+    }
+
+    fn metadata(&self, path: &Path) -> Result<crate::storage_provider::DocumentFileMetadata> {
+        self.provider.metadata(path)
+    }
+}
+
 /// 解析引用时对照的项目：`files` 是本次发现的全部文件。
 fn project_context<'a>(
     files: &[PathBuf],
@@ -933,7 +1047,7 @@ fn read_contributions(
                 read.updates.push(update);
             }
             Err(error) => {
-                let reason = reason_in_content(&update, &error);
+                let reason = reason_in_content(&update, &error, project);
                 let Some(reason) = reason else {
                     return Err(error);
                 };
@@ -1018,7 +1132,11 @@ fn read_contribution(
 
 /// 错误能归到文件内容上时，返回要报告的原因：名称里有图身份的保留字符，或内容不成形。
 /// 其余的是扫描器自己的错误，返回 `None`。
-fn reason_in_content(update: &ParsedGraphUpdate, error: &anyhow::Error) -> Option<String> {
+fn reason_in_content(
+    update: &ParsedGraphUpdate,
+    error: &anyhow::Error,
+    project: &UiProject<'_>,
+) -> Option<String> {
     let names_content = error.chain().any(|cause| {
         cause.is::<serde_json::Error>()
             || cause.is::<crate::graph_identity::IdentityError>()
@@ -1034,7 +1152,7 @@ fn reason_in_content(update: &ParsedGraphUpdate, error: &anyhow::Error) -> Optio
         }
         // 解析后的文档里已经没有原文
         ParsedGraphContent::Ui(_) => {
-            let content = std::fs::read(&update.physical_path).ok()?;
+            let content = project.read_file(&update.logical_path).ok()?;
             super::shape::first_problem(&crate::metadata_json::parse(&content).ok()?)
         }
         ParsedGraphContent::Script(_) => None,
@@ -1776,20 +1894,32 @@ impl ProjectIndexer {
         project_dir: &Path,
         provider: &dyn DocumentProvider,
     ) -> Result<IndexPlan> {
-        let mut discovered_count: usize = 0;
+        Self::diff_sources(discovered_files, prev_states, project_dir, provider)
+            .map(|(plan, _)| plan)
+    }
+
+    /// 首次读取失败也属于这一轮的观测结果，不能让引用者或稍后的解析意外读到新版本。
+    fn diff_sources(
+        discovered_files: &[PathBuf],
+        prev_states: &HashMap<String, FileState>,
+        project_dir: &Path,
+        provider: &dyn DocumentProvider,
+    ) -> Result<(IndexPlan, HashMap<PathBuf, String>)> {
         let mut dirty = Vec::new();
-        let mut current_paths: HashMap<String, PathBuf> = HashMap::new();
+        let mut unreadable = HashMap::new();
+        let mut current_paths = HashSet::with_capacity(discovered_files.len());
 
         let folder = project_folder(project_dir)?;
         for path in discovered_files {
             let rel = logical_path_of(path, project_dir);
-            current_paths.insert(rel.clone(), path.clone());
-
-            discovered_count += 1;
-            // 读不到的文件（例如指向不存在目标的链接）算作有变化，由解析阶段报告或中止
-            let Ok(content_bytes) = provider.read_bytes(path) else {
-                dirty.push((rel, path.clone(), None));
-                continue;
+            current_paths.insert(rel.clone());
+            let content_bytes = match provider.read_bytes(path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    unreadable.insert(path.clone(), format!("{error:#}"));
+                    dirty.push((rel, path.clone(), None));
+                    continue;
+                }
             };
             let file_hash = content_fingerprint(&content_bytes, folder.as_deref());
 
@@ -1805,16 +1935,19 @@ impl ProjectIndexer {
 
         let mut deleted = Vec::new();
         for (rel, state) in prev_states {
-            if !current_paths.contains_key(rel) {
+            if !current_paths.contains(rel) {
                 deleted.push((rel.clone(), state.node_ids.clone()));
             }
         }
 
-        Ok(IndexPlan {
-            discovered_count,
-            dirty,
-            deleted,
-        })
+        Ok((
+            IndexPlan {
+                discovered_count: discovered_files.len(),
+                dirty,
+                deleted,
+            },
+            unreadable,
+        ))
     }
 
     /// 阶段 3：解析脏文件内容，返回待写图更新列表
@@ -1845,23 +1978,51 @@ impl ProjectIndexer {
         provider: &dyn DocumentProvider,
         project_binding: Option<&ProjectBinding>,
     ) -> Result<(Vec<ParsedGraphUpdate>, Vec<ParseFailure>)> {
-        let mut updates = Vec::with_capacity(dirty_files.len());
-        let mut failures: Vec<ParseFailure> = Vec::new();
-        let has_ui = dirty_files
+        if !dirty_files
             .iter()
-            .any(|(rel, _, _)| UiKind::from_path(rel).is_some());
-        let ui_project = if has_ui {
-            let files = Self::discover_sources(project_dir, project_binding.is_some())?.files;
-            Some(project_context(
-                &files,
+            .any(|(rel, _, _)| UiKind::from_path(rel).is_some())
+        {
+            return Self::parse_in_project(
+                prev_states,
+                dirty_files,
                 project_dir,
                 provider,
                 project_binding,
-            )?)
-        } else {
-            None
-        };
+                None,
+            );
+        }
+        let files = Self::discover_sources(project_dir, project_binding.is_some())?.files;
+        let view = ScanSources::new(
+            project_dir,
+            provider,
+            prev_states,
+            dirty_files,
+            HashMap::new(),
+        )?;
+        let project = project_context(&files, project_dir, &view, project_binding)?;
+        let result = Self::parse_in_project(
+            prev_states,
+            dirty_files,
+            project_dir,
+            provider,
+            project_binding,
+            Some(&project),
+        );
+        view.check()?;
+        result
+    }
 
+    /// 调用者持有项目视图，UI 引用与页面、表和脚本记账共用它。
+    fn parse_in_project(
+        prev_states: &HashMap<String, FileState>,
+        dirty_files: &[DirtyFile],
+        project_dir: &Path,
+        provider: &dyn DocumentProvider,
+        project_binding: Option<&ProjectBinding>,
+        ui_project: Option<&UiProject<'_>>,
+    ) -> Result<(Vec<ParsedGraphUpdate>, Vec<ParseFailure>)> {
+        let mut updates = Vec::with_capacity(dirty_files.len());
+        let mut failures: Vec<ParseFailure> = Vec::new();
         let folder = project_folder(project_dir)?;
         for (rel, path, staged_bytes) in dirty_files {
             let content = match staged_bytes {
@@ -1891,7 +2052,7 @@ impl ProjectIndexer {
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                (hash, mtime, metadata.size)
+                (hash, mtime, content_bytes.len() as u64)
             };
 
             let previous_node_ids = prev_states
@@ -1951,7 +2112,7 @@ impl ProjectIndexer {
                     continue;
                 }
                 ParsedGraphContent::Tbl(text)
-            } else if let Some(project) = &ui_project
+            } else if let Some(project) = ui_project
                 && UiKind::from_path(rel).is_some()
             {
                 // 与 TBL 同样处理：读不出来的文件保留旧图、保持脏，并记诊断
@@ -2377,7 +2538,8 @@ impl ProjectIndexer {
             );
         }
         let provider = LocalStorageProvider;
-        let mut plan = Self::diff_file_states(&files, &prev_states, project_dir, &provider)?;
+        let (mut plan, unreadable) =
+            Self::diff_sources(&files, &prev_states, project_dir, &provider)?;
 
         let discovered: HashSet<String> = files
             .iter()
@@ -2426,45 +2588,25 @@ impl ProjectIndexer {
             || !legacy_ghost_stubs.is_empty()
             || has_new_unusable(&unusable, &scanner_entries_before)
         {
-            let (updates, mut parse_failures) = Self::parse_dirty_files_with_failures(
-                &prev_states,
-                &plan.dirty,
-                project_dir,
-                &provider,
-                project_binding,
-            )?;
-            parse_failures.extend(unusable);
-            // per-file 诊断随 commit 与图、file states 在同一事务落库；一个文件要么成功要么失败，
-            // 两类记录的路径不会重叠
             let FileContributions {
                 updates,
                 ledgers: contributions,
                 failures: parse_failures,
                 scanner_entries,
-            } = if ownership_enabled {
-                let project = project_context(&files, project_dir, &provider, project_binding)?;
-                read_contributions(
-                    updates,
-                    parse_failures,
-                    &catalog,
-                    &project,
-                    &scanner_entries_before,
-                )?
-            } else {
-                let mut scanner_entries = Vec::new();
-                for update in &updates {
-                    scanner_entries.push(legacy_scan_entry(update, &catalog)?);
-                }
-                for failure in &parse_failures {
-                    scanner_entries.push(parse_failure_diagnostic_entry(failure, None)?);
-                }
-                FileContributions {
-                    updates,
-                    ledgers: Vec::new(),
-                    failures: parse_failures,
-                    scanner_entries,
-                }
-            };
+            } = ScanSources::new(
+                project_dir,
+                &provider,
+                &prev_states,
+                &plan.dirty,
+                unreadable,
+            )?
+            .contributions(
+                &files,
+                unusable,
+                project_binding,
+                &catalog,
+                &scanner_entries_before,
+            )?;
             let mut ownership_conflicts: Vec<crate::ownership::OwnershipConflict> = Vec::new();
             // ownership 分支先于非 ownership 分支独立成块，因为它与后者的重建
             // 语义不同：账本路径是「清空整图 → 由全部账本重新派生」，非账本路径
@@ -2910,7 +3052,8 @@ impl ProjectIndexer {
         let DiscoveredFiles { files, unusable } =
             Self::discover_sources(project_dir, ownership_enabled)?;
         let provider = LocalStorageProvider;
-        let mut plan = Self::diff_file_states(&files, &prev_states, project_dir, &provider)?;
+        let (mut plan, unreadable) =
+            Self::diff_sources(&files, &prev_states, project_dir, &provider)?;
 
         let discovered: HashSet<String> = files
             .iter()
@@ -2945,45 +3088,25 @@ impl ProjectIndexer {
         );
 
         let mut new_states = prev_states.clone();
-        let (updates, mut parse_failures) = Self::parse_dirty_files_with_failures(
-            &prev_states,
-            &plan.dirty,
-            project_dir,
-            &provider,
-            project_binding,
-        )?;
-        parse_failures.extend(unusable);
-        // per-file 诊断随 commit 与图、file states 在同一事务落库；一个文件要么成功要么失败，
-        // 两类记录的路径不会重叠
         let FileContributions {
             updates,
             ledgers: contributions,
             failures: parse_failures,
             scanner_entries,
-        } = if ownership_enabled {
-            let project = project_context(&files, project_dir, &provider, project_binding)?;
-            read_contributions(
-                updates,
-                parse_failures,
-                &catalog,
-                &project,
-                &scanner_entries_before,
-            )?
-        } else {
-            let mut scanner_entries = Vec::new();
-            for update in &updates {
-                scanner_entries.push(legacy_scan_entry(update, &catalog)?);
-            }
-            for failure in &parse_failures {
-                scanner_entries.push(parse_failure_diagnostic_entry(failure, None)?);
-            }
-            FileContributions {
-                updates,
-                ledgers: Vec::new(),
-                failures: parse_failures,
-                scanner_entries,
-            }
-        };
+        } = ScanSources::new(
+            project_dir,
+            &provider,
+            &prev_states,
+            &plan.dirty,
+            unreadable,
+        )?
+        .contributions(
+            &files,
+            unusable,
+            project_binding,
+            &catalog,
+            &scanner_entries_before,
+        )?;
         let mut prepare_conflicts: Vec<crate::ownership::OwnershipConflict> = Vec::new();
         let (parsed_nodes, removed_edge_keys, dirty_edges) = if ownership_enabled {
             // 与 `scan_store_body` 同一道判据：ownership 开启而没有账本是状态
@@ -3181,6 +3304,91 @@ impl PreparedIndexUpdate {
 mod tests {
     use super::*;
     use crate::graph::{EdgeType, Node};
+
+    /// 指纹计算和字段解析之间，元数据同步把同一路径替换成了等长的另一张表。
+    /// 新表在脏文件中时用已经读到的内容；原来未变时不能用新列覆盖旧指纹的结果。
+    #[test]
+    fn field_bindings_share_the_table_version_seen_by_the_diff() -> Result<()> {
+        let root = temp_db("snapshot").parent().unwrap().to_owned();
+        std::fs::create_dir_all(root.join("app"))?;
+        std::fs::create_dir_all(root.join("data/tables"))?;
+        let file = root.join("data/tables/form.tbl");
+        let old = r#"{"dimensions":[{"name":"old","dbfield":"old"}]}"#;
+        std::fs::write(&file, old)?;
+        std::fs::write(
+            root.join("app/form.spg"),
+            r#"{
+            "sources":[{"id":"s","modelType":"dwtable","path":"$DATA:/form.tbl"}],
+            "canvas":{"id":"canvas","type":"canvas","components":[
+              {"id":"x","type":"input","submitField":"s.old"},
+              {"id":"go","type":"button","actions":[{"id":"save","actionType":"submitData"}]}
+            ]}}"#,
+        )?;
+        let files = ProjectIndexer::discover_files(&root)?;
+        let binding = ProjectBinding::new("local/snapshot")?;
+        let catalog = PageCatalog::from_logical_paths(["app/form.spg"]);
+        let provider = LocalStorageProvider;
+        let swap = |states: &HashMap<String, FileState>| -> Result<FileContributions> {
+            let (plan, errors) = ProjectIndexer::diff_sources(&files, states, &root, &provider)?;
+            std::fs::write(&file, old.replace("old", "bad"))?;
+            ScanSources::new(&root, &provider, states, &plan.dirty, errors)?.contributions(
+                &files,
+                Vec::new(),
+                Some(&binding),
+                &catalog,
+                &[],
+            )
+        };
+        let first = swap(&HashMap::new())?;
+        assert_eq!(first.failures.len(), 0);
+        let writes = first
+            .ledgers
+            .iter()
+            .flat_map(|ledger| &ledger.edges)
+            .map(|record| &record.edge)
+            .filter(|edge| {
+                edge.edge_type == EdgeType::FieldWrite
+                    && edge.is_write()
+                    && edge.from == "action:app/form.spg|go|save"
+            })
+            .map(|edge| edge.to.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            writes,
+            ["field:app/form.spg|s.old", "field:data/tables/form.tbl|old"]
+                .into_iter()
+                .collect()
+        );
+        let table = first
+            .updates
+            .iter()
+            .find(|update| update.physical_path == file)
+            .unwrap();
+        let states = HashMap::from([(
+            table.logical_path.clone(),
+            FileState {
+                file_path: table.logical_path.clone(),
+                file_hash: table.file_hash.clone(),
+                size: table.size,
+                mtime: table.mtime,
+                node_ids: Vec::new(),
+            },
+        )]);
+        std::fs::write(&file, old)?;
+        let error = swap(&states).err().expect("拒绝把新列记在上一版指纹下");
+        assert!(
+            error.to_string().contains("GRAPH_SOURCE_CHANGED"),
+            "{error:#}"
+        );
+        // 首次读取失败则整轮一致地当作不可读，不接受稍后被替换进来的数据。
+        std::fs::remove_file(&file)?;
+        let partial = swap(&states)?;
+        assert_eq!(partial.failures.len(), 1);
+        assert_eq!(partial.failures[0].logical_path, table.logical_path);
+        assert_eq!(partial.updates.len(), 1);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     /// 表的直接引用、被页引用链重新触及的表、环和重复记录同时出现。
     /// 计划只加入一次，仍按文件发现顺序；仅由表变化补入的引用者不继续传递。
