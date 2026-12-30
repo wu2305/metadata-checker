@@ -964,7 +964,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         producers: &[
             producer(
                 SPG,
-                "A submitField names model.field or a column of the nearest component dataSet. The model id is case sensitive. The column is checked against the available field list. A disabled or unresolved binding produces no write. A valid binding also adds a FieldWrite edge.",
+                "A submitField names a column of the nearest dataSet or a qualified model.field. The model id is case sensitive. BI looks up a visible field short id before splitting the first dot. Use brackets for a literal dotted column, as in model.[a.b]. A disabled or unresolved binding produces no write. A valid binding also adds a FieldWrite edge.",
             ),
             producer(
                 SPG_REFERENCES,
@@ -984,6 +984,11 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         field_path: FieldPathUse::Always,
         field_path_meaning: "<model>.<field> that is written, validated or loaded; <model>.* for ActionLoadsData.",
         meta_keys: &[
+            opt(
+                "input_ids",
+                Array,
+                "For project form operations, page-local component instance ids that contribute this field or model, in page order. Resolve each as comp:<page>|<id> to inspect its json_path. Overlapping selections include each instance once.",
+            ),
             opt("actor_kind", Str, "component | action."),
             opt("actor_id", Str, "Id of the actor."),
             opt(
@@ -1021,6 +1026,11 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         field_path: FieldPathUse::Always,
         field_path_meaning: "<model>.<field> that is written.",
         meta_keys: &[
+            opt(
+                "input_ids",
+                Array,
+                "For project form operations, page-local component instance ids that contribute this field or model, in page order. Resolve each as comp:<page>|<id> to inspect its json_path. Overlapping selections include each instance once.",
+            ),
             opt("actor_kind", Str, "action."),
             opt("actor_id", Str, "Action id."),
             opt("operation", Str, "ActionWrites."),
@@ -1301,6 +1311,11 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         field_path: FieldPathUse::Always,
         field_path_meaning: "<model>.<field> that is validated.",
         meta_keys: &[
+            opt(
+                "input_ids",
+                Array,
+                "For project form operations, page-local component instance ids that contribute this field or model, in page order. Resolve each as comp:<page>|<id> to inspect its json_path. Overlapping selections include each instance once.",
+            ),
             opt("actor_kind", Str, "action."),
             opt("actor_id", Str, "Action id."),
             opt("operation", Str, "ActionValidates."),
@@ -1327,6 +1342,11 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         field_path: FieldPathUse::Sometimes,
         field_path_meaning: "Action -> Model: <model>.* (the whole model), or just <model> for refreshModels. Action -> Component: not set.",
         meta_keys: &[
+            opt(
+                "input_ids",
+                Array,
+                "For project form operations, page-local component instance ids that contribute this field or model, in page order. Resolve each as comp:<page>|<id> to inspect its json_path. Overlapping selections include each instance once.",
+            ),
             opt("actor_kind", Str, "action."),
             opt("actor_id", Str, "Action id."),
             opt("operation", Str, "ActionLoadsData."),

@@ -13,7 +13,7 @@ use crate::graph_write_guard::SchemaGuard;
 use crate::superpage::{ActionEnabled, SpgAction, SpgComponent, links_to_resource};
 use crate::ui_sources::{ModelFields, ModelTarget, TableIdentity, UiProject, columns};
 use anyhow::{Context, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -309,6 +309,7 @@ enum FormOperation {
 
 /// 数据源 id 和列名都可能带点。编译后保持这两段独立，避免动作再拆一次时改写归属。
 type SubmitField<'a> = (&'a str, &'a str);
+type BoundInput<'a> = (&'a str, SubmitField<'a>);
 
 /// 页面里可提交的输入组件，以及它们写入的数据源和列。
 struct SubmitFields<'a> {
@@ -319,7 +320,7 @@ struct SubmitFields<'a> {
     nested_canvases: HashSet<&'a str>,
     skipped_parts: HashSet<&'a str>,
     /// `(组件 id, submitField)`，按页面顺序；上传、签名一类组件一个写几列，各占一项。
-    fields: Vec<(&'a str, SubmitField<'a>)>,
+    fields: Vec<BoundInput<'a>>,
     /// 按先序提取组件，因此一个子树的全部字段连续。旧库的重复 id 无法唯一定位子树。
     subtrees: Option<HashMap<&'a str, std::ops::Range<usize>>>,
     components: HashMap<&'a str, &'a SpgComponent>,
@@ -434,7 +435,7 @@ impl<'a> SubmitFields<'a> {
         host: &SpgComponent,
         action: &SpgAction,
         operation: FormOperation,
-    ) -> Vec<SubmitField<'a>> {
+    ) -> Vec<BoundInput<'a>> {
         if action.submit_range.as_deref().is_some_and(|range| {
             crate::superpage::switches::invalid_form_range(&action.action_type, range)
         }) {
@@ -477,12 +478,12 @@ impl<'a> SubmitFields<'a> {
             }
             Some("dataset") => {
                 let sources = self.names.data_sets(&action.data_sets);
-                let in_source = |(source, _): &SubmitField<'_>| {
+                let in_source = |(_, (source, _)): &BoundInput<'_>| {
                     self.names
                         .source(source)
                         .is_some_and(|id| sources.contains(&id))
                 };
-                return self.all().into_iter().filter(in_source).collect();
+                return self.fields.iter().copied().filter(in_source).collect();
             }
             Some("component") => Some(
                 action
@@ -504,7 +505,7 @@ impl<'a> SubmitFields<'a> {
             && (recalculating || self.skipped_parts.is_empty())
             && (submitting || self.nested_canvases.is_empty());
         if roots.is_none() && unrestricted {
-            return self.all();
+            return self.fields.clone();
         }
         let roots = roots.map(|ids| ids.into_iter().collect::<HashSet<_>>());
         let mut ranges = Vec::new();
@@ -545,9 +546,9 @@ impl<'a> SubmitFields<'a> {
             if span.end <= covered {
                 continue;
             }
-            for (id, field) in &self.fields[span.start.max(covered)..span.end] {
-                if in_scope(id) {
-                    result.push(*field);
+            for input in &self.fields[span.start.max(covered)..span.end] {
+                if in_scope(input.0) {
+                    result.push(*input);
                 }
             }
             covered = span.end;
@@ -555,9 +556,23 @@ impl<'a> SubmitFields<'a> {
         result
     }
 
-    fn all(&self) -> Vec<SubmitField<'a>> {
-        let fields = self.fields.iter();
-        fields.map(|(_, field)| *field).collect()
+    /// 同一动作对一列（重算时为整个模型）只写一条事实。保留参与的真实组件实例，
+    /// 使复制面板写同一列时仍能核对范围。一个组件的多列连续，只需与上一个 id 比较。
+    fn contributors<K: Ord>(
+        &self,
+        host: &SpgComponent,
+        action: &SpgAction,
+        operation: FormOperation,
+        key: impl Fn(SubmitField<'a>) -> K,
+    ) -> BTreeMap<K, Vec<&'a str>> {
+        let mut groups = BTreeMap::new();
+        for (id, field) in self.of_action(host, action, operation) {
+            let inputs = groups.entry(key(field)).or_insert_with(Vec::new);
+            if inputs.last() != Some(&id) {
+                inputs.push(id);
+            }
+        }
+        groups
     }
 
     /// 组件自己和它外面的各层。旧库里重复的 id 没有编号，父子可能互指，所以限定层数。
@@ -2258,11 +2273,13 @@ pub(super) fn process_parsed_page(
                         if !enabled {
                             continue;
                         }
-                        for (model, field) in submit_fields.of_action(comp, action, operation) {
+                        let groups =
+                            submit_fields.contributors(comp, action, operation, |field| field);
+                        for ((model, field), inputs) in groups {
                             if field.is_empty() {
                                 continue;
                             }
-                            let action_meta = serde_json::json!({
+                            let mut action_meta = serde_json::json!({
                                 "reason": format!("Action '{}' {verb} field '{field}'", action.action_type),
                                 "actor_kind": "action",
                                 "actor_id": action_id,
@@ -2272,6 +2289,9 @@ pub(super) fn process_parsed_page(
                                 "target_field": field,
                                 "source_expr": format!("{model}.{field}"),
                             });
+                            if scope.enabled {
+                                action_meta["input_ids"] = serde_json::json!(inputs);
+                            }
                             add_model_write_with_scope(
                                 graph,
                                 &action_id,
@@ -2640,6 +2660,7 @@ pub(super) fn process_parsed_page(
                 "resetData" | "newData" | "refreshModels" | "refreshData" | "loadData" => {
                     let selected = action.submit_component.iter().filter_map(action_target);
                     let mut targets = std::collections::BTreeSet::new();
+                    let mut contributors = BTreeMap::new();
                     if scope.enabled
                         && matches!(
                             action.action_type.as_str(),
@@ -2661,9 +2682,13 @@ pub(super) fn process_parsed_page(
                                     .is_some_and(|s| s.missing_form_components(&comp.id, index)),
                             };
                             // 行键按模型清除。重叠的根及多个同源输入只贡献一条模型关系。
-                            for (model, _) in submit_fields.of_action(comp, action, operation) {
-                                targets.insert(model);
-                            }
+                            contributors = submit_fields.contributors(
+                                comp,
+                                action,
+                                operation,
+                                |(model, _)| model,
+                            );
+                            targets.extend(contributors.keys().copied());
                         }
                     } else {
                         targets.extend(action.data_set.as_deref());
@@ -2699,7 +2724,7 @@ pub(super) fn process_parsed_page(
                         }
                     }
                     for model in targets {
-                        let load_meta = serde_json::json!({
+                        let mut load_meta = serde_json::json!({
                             "reason": format!("Action '{}' loads/resets model '{}'", action.action_type, model),
                             "actor_kind": "action",
                             "actor_id": action_id,
@@ -2707,6 +2732,9 @@ pub(super) fn process_parsed_page(
                             "trigger": action.trigger_type,
                             "target_model": model,
                         });
+                        if let Some(inputs) = contributors.get(model) {
+                            load_meta["input_ids"] = serde_json::json!(inputs);
+                        }
                         add_model_write_with_scope(
                             graph,
                             &action_id,
@@ -3164,13 +3192,13 @@ mod submit_scope_tests {
                     let inner = (right || chosen(3)) && allowed(4);
                     let mut wanted = Vec::new();
                     if left {
-                        wanted.push(("s", "left"));
+                        wanted.push(("x", ("s", "left")));
                     }
                     if (inner || chosen(4)) && allowed(8) {
-                        wanted.push(("s", "right"));
+                        wanted.push(("x@3", ("s", "right")));
                     }
                     if all || chosen(5) {
-                        wanted.push(("s", "literal"));
+                        wanted.push(("x@2", ("s", "literal")));
                     }
                     assert_eq!(
                         fields.of_action(

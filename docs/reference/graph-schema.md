@@ -317,7 +317,7 @@ A component writes a model field: the one its submitField names, or one of the c
   - `source_field` (string): The property that names the column, on the columns of upload, signature and rich-text components.
   - `json_path` (string): Where in the page JSON that property is.
 - produced by:
-  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A submitField names model.field or a column of the nearest component dataSet. The model id is case sensitive. The column is checked against the available field list. A disabled or unresolved binding produces no write. A valid binding also adds a FieldWrite edge.
+  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: A submitField names a column of the nearest dataSet or a qualified model.field. The model id is case sensitive. BI looks up a visible field short id before splitting the first dot. Use brackets for a literal dotted column, as in model.[a.b]. A disabled or unresolved binding produces no write. A valid binding also adds a FieldWrite edge.
   - `scanner/spg/references.rs::link_references`: The columns of its dataSet that an upload component writes (fileId, fileName, fileSize, modifyTime, fileContent and each moreFields[].name), a richtextinput with attachUploadEnable (the same properties, for its attachments) or a signinput (contentField, modifyTimeField): one edge per property. source_field says which property names the column.
 - when absent: Only components with a submitField, and upload, richtextinput and signinput components with a dataSet, produce it.
 
@@ -328,6 +328,7 @@ Field-level edge written next to a model-level one by the same actor: a componen
 - endpoints: Action -> Field; Component -> Field
 - field_path: always set (<model>.<field> that is written, validated or loaded; <model>.* for ActionLoadsData.)
 - meta keys:
+  - `input_ids` (array): For project form operations, page-local component instance ids that contribute this field or model, in page order. Resolve each as comp:<page>|<id> to inspect its json_path. Overlapping selections include each instance once.
   - `actor_kind` (string): component | action.
   - `actor_id` (string): Id of the actor.
   - `operation` (string): Writes (component), ActionWrites, ActionValidates or ActionLoadsData: the model-level edge type written next to this one. Filter on it before calling the edge a write.
@@ -349,6 +350,7 @@ An action writes to a model (submitData, insertData, updateData, deleteData, ...
 - endpoints: Action -> Model
 - field_path: always set (<model>.<field> that is written.)
 - meta keys:
+  - `input_ids` (array): For project form operations, page-local component instance ids that contribute this field or model, in page order. Resolve each as comp:<page>|<id> to inspect its json_path. Overlapping selections include each instance once.
   - `actor_kind` (string): action.
   - `actor_id` (string): Action id.
   - `operation` (string): ActionWrites.
@@ -490,6 +492,7 @@ A form validation action or the validation step of submitData checks a model fie
 - endpoints: Action -> Model
 - field_path: always set (<model>.<field> that is validated.)
 - meta keys:
+  - `input_ids` (array): For project form operations, page-local component instance ids that contribute this field or model, in page order. Resolve each as comp:<page>|<id> to inspect its json_path. Overlapping selections include each instance once.
   - `actor_kind` (string): action.
   - `actor_id` (string): Action id.
   - `operation` (string): ActionValidates.
@@ -509,6 +512,7 @@ A loadData / resetData style action loads or resets a model, or the components i
 - endpoints: Action -> Model; Action -> Component
 - field_path: set on some edges (Action -> Model: <model>.* (the whole model), or just <model> for refreshModels. Action -> Component: not set.)
 - meta keys:
+  - `input_ids` (array): For project form operations, page-local component instance ids that contribute this field or model, in page order. Resolve each as comp:<page>|<id> to inspect its json_path. Overlapping selections include each instance once.
   - `actor_kind` (string): action.
   - `actor_id` (string): Action id.
   - `operation` (string): ActionLoadsData.

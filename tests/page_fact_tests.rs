@@ -2417,3 +2417,85 @@ fn literal_submit_columns_require_platform_spelling_and_follow_table_only_edits(
         assert!(reported(4) && reported(5), "{diagnostics:?}");
     }
 }
+
+/// 两个输入绑定同一列却分别被可见性与暂存条件拦截。仅比终点看不到两次选错互相抵消。
+/// 反转顺序后端点集合仍不变，每条事实的贡献组件却必须跟着换。
+#[test]
+fn equal_field_endpoints_keep_the_actual_inputs_for_each_operation() {
+    let project = Project::new("overlapping-form-fields");
+    let mut content = page(json!([
+        {"id":"left","type":"panel","components":[
+            {"id":"x","type":"input","visible":"false","submitField":"model1.id"}]},
+        {"id":"right","type":"panel","components":[
+            {"id":"x","type":"input","submitCondition":false,"submitField":"model1.ID"}]},
+        button(json!([
+            {"id":"save","actionType":"submitData","submitRange":"component",
+             "submitComponent":["right","left","right","x"]},
+            {"id":"reset","actionType":"resetData","submitRange":"component",
+             "submitComponent":["left","right","x","left"]}
+        ]))
+    ]));
+    let inspect = |actor: &str, operation: &str, column: &str, ids: &[&str]| {
+        let rows = project.rows(&format!(
+            "MATCH (a:Node)-[r]->(b:Node) WHERE a.id = '{}' RETURN type(r), b.id, r.meta",
+            action(actor)
+        ));
+        let mut endpoints = vec![];
+        for row in rows {
+            let to = row[1].as_str().unwrap();
+            if !to.starts_with("field:") && !to.starts_with("model:") {
+                continue;
+            }
+            let meta: Value = serde_json::from_str(row[2].as_str().unwrap()).unwrap();
+            if meta["operation"] != operation {
+                continue;
+            }
+            assert_eq!(meta["input_ids"], json!(ids), "{actor} {operation} {to}");
+            assert_eq!(
+                row[0],
+                if to.starts_with("field:") {
+                    "FieldWrite"
+                } else {
+                    operation
+                }
+            );
+            endpoints.push(to.replace(&format!("{PAGE}|"), ""));
+        }
+        assert_eq!(endpoints.len(), 4, "{endpoints:?}");
+        assert_eq!(
+            endpoints.into_iter().collect::<BTreeSet<_>>(),
+            set(&[
+                "model:model1",
+                "model:data/tables/orders.tbl",
+                &format!("field:model1.{column}"),
+                &format!("field:data/tables/orders.tbl|{column}")
+            ])
+        );
+    };
+    for (write, check) in [("x", "x@2"), ("x@2", "x")] {
+        project.write(PAGE, &content);
+        project.scan();
+        inspect("save", "ActionWrites", "id", &[write]);
+        inspect("save", "ActionValidates", "id", &[check]);
+        inspect("reset", "ActionLoadsData", "*", &["x", "x@2"]);
+        content["canvas"]["components"]
+            .as_array_mut()
+            .unwrap()
+            .swap(0, 1);
+    }
+    for panel in content["canvas"]["components"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .take(2)
+    {
+        let x = panel["components"][0].as_object_mut().unwrap();
+        x.remove("visible");
+        x.remove("submitCondition");
+    }
+    project.write(PAGE, &content);
+    project.scan();
+    for op in ["ActionWrites", "ActionValidates"] {
+        inspect("save", op, "id", &["x", "x@2"]);
+    }
+}
