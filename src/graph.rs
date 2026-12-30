@@ -90,6 +90,21 @@ pub struct Edge {
     pub origin_file: Option<String>,
 }
 
+impl Edge {
+    /// FieldWrite 是字段层伴随边。校验、装载或重置只有字段关系，不是写入证据。
+    /// 旧图中未写 operation 的原始 FieldWrite 保留既有含义。
+    pub(crate) fn is_write(&self) -> bool {
+        match self.edge_type {
+            EdgeType::Writes | EdgeType::ActionWrites => true,
+            EdgeType::FieldWrite => match self.meta.as_ref().and_then(|m| m.get("operation")) {
+                None => true,
+                Some(op) => matches!(op.as_str(), Some("Writes" | "ActionWrites")),
+            },
+            _ => false,
+        }
+    }
+}
+
 /// 边（或边的引用）的集合，按整条内容去重。
 pub(crate) type EdgeSet<T> = std::collections::HashSet<T, foldhash::fast::RandomState>;
 

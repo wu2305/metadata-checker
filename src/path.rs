@@ -1,7 +1,6 @@
 use crate::graph::{Edge, EdgeType, Node, NodeType};
 use crate::graph_store::GraphReadStore;
 use serde::{Deserialize, Serialize};
-// use std::collections::HashMap; // reserved for future use
 
 /// 路径节点引用
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,68 +299,38 @@ impl AnchorExtractor {
             }
         }
 
-        // 3. 数据来源锚点：data_sources 指向的模型和字段
+        // 新图已给出实际端点，缺少端点时才兼容旧接口的短名称。
         for ds in data_sources {
             if let Some(tgt) = ds.get("target_id").and_then(|v| v.as_str()) {
                 source_anchors.push(tgt.to_string());
-            }
-            // 从 raw_expr 解析局部模型字段锚点，例如 model22.phoneNumber -> field:model22.phoneNumber
-            if let Some(expr) = ds.get("raw_expr").and_then(|v| v.as_str()) {
-                if let Some(dot) = expr.find('.') {
-                    let model = &expr[..dot];
-                    let field = &expr[dot + 1..];
-                    if !model.is_empty() && !field.is_empty() && !model.starts_with('$') {
-                        source_anchors.push(format!("field:{}.{}", model, field));
-                    }
-                }
+            } else if let Some(field) = source_field_id(ds) {
+                source_anchors.push(field);
             }
         }
+        dedup_anchors_preserve_order(&mut source_anchors);
 
-        // 4. 桥接锚点：跨页面 writer（从 model 的 incoming ActionWrites 收集）
-        let mut model_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for ds in data_sources {
-            if let Some(tgt) = ds.get("target_id").and_then(|v| v.as_str()) {
-                if tgt.starts_with("model:") || tgt.starts_with("field:") {
-                    model_targets.insert(tgt.to_string());
-                }
+        // 每个模型或列只读一次邻接表。按首次引用顺序收集跨页锚点，避免哈希表迭代顺序影响排名。
+        for tgt in &source_anchors {
+            if !(tgt.starts_with("model:") || tgt.starts_with("field:")) {
+                continue;
             }
-        }
-        for model_id in &model_targets {
-            if let Some(neighbors) = graph.get_node_edges(model_id).ok().flatten() {
-                for edge_view in &neighbors.incoming {
-                    let source = &edge_view.node;
-                    let edge = &edge_view.edge;
-                    if matches!(
-                        edge.edge_type,
-                        crate::graph::EdgeType::ActionWrites
-                            | crate::graph::EdgeType::Writes
-                            | crate::graph::EdgeType::FieldWrite
-                    ) && source.path != page_node.path
-                    {
-                        bridge_anchors.push(source.id.clone());
-                    }
-                }
-            }
-        }
-
-        // 5. 排除锚点：其他页面同名局部模型
-        for tgt in &model_targets {
             if let Some(neighbors) = graph.get_node_edges(tgt).ok().flatten() {
-                for edge_view in &neighbors.incoming {
-                    let source = &edge_view.node;
-                    let edge = &edge_view.edge;
-                    if matches!(edge.edge_type, crate::graph::EdgeType::DependsOn)
-                        && source.path != page_node.path
+                for edge_view in neighbors.incoming {
+                    let source = edge_view.node;
+                    let edge = edge_view.edge;
+                    if source.path == page_node.path {
+                        continue;
+                    }
+                    if edge.is_write() {
+                        bridge_anchors.push(source.id);
+                    } else if edge.edge_type == EdgeType::DependsOn
                         && source.id.starts_with("cond:")
                     {
-                        // 收集其他页面的条件节点作为排除锚点参考
-                        excluded_anchors.push(source.id.clone());
+                        excluded_anchors.push(source.id);
                     }
                 }
             }
         }
-
-        dedup_anchors_preserve_order(&mut source_anchors);
         dedup_anchors_preserve_order(&mut sink_anchors);
         dedup_anchors_preserve_order(&mut bridge_anchors);
         dedup_anchors_preserve_order(&mut excluded_anchors);
@@ -454,37 +423,35 @@ impl PathFinder for BoundedCausalPathFinder {
                 };
 
                 if let Some(neighbors) = graph.get_node_edges(current_node).ok().flatten() {
+                    // 上一步已经取得当前节点。起点也只读一次，避免每条边重新加载同一份元数据。
+                    let current = segments.last().map(|s| s.to.clone()).or_else(|| {
+                        graph
+                            .get_node(current_node)
+                            .ok()
+                            .flatten()
+                            .map(PathNodeRef::from)
+                    });
+                    let Some(current) = current else { continue };
                     // 正常 outgoing 遍历
                     for edge_view in neighbors.outgoing {
                         let target = edge_view.node;
                         let edge = edge_view.edge;
-                        if !self.allowed_edge_types.contains(&edge.edge_type) {
+                        if !self.allowed_edge_types.contains(&edge.edge_type)
+                            || (edge.edge_type == EdgeType::FieldWrite && !edge.is_write())
+                        {
                             continue;
                         }
 
                         let next_id = target.id.clone();
-                        if visited_nodes.contains(&next_id)
-                            && edge.edge_type != EdgeType::FieldAlias
-                        {
-                            continue; // 防止环，但允许 FieldAlias 回退
+                        if visited_nodes.contains(&next_id) {
+                            continue;
                         }
 
                         let target_id = target.id.clone();
                         let segment = PathSegment {
-                            from: PathNodeRef::from(
-                                graph.get_node(current_node).ok().flatten().unwrap_or(
-                                    crate::graph::Node {
-                                        id: current_node.clone(),
-                                        node_type: NodeType::Component,
-                                        path: query.page_path.clone(),
-                                        name: current_node.clone(),
-                                        meta: None,
-                                        origin_file: None,
-                                    },
-                                ),
-                            ),
+                            from: current.clone(),
                             to: PathNodeRef::from(target),
-                            edge: PathEdgeRef::from(edge.clone()),
+                            edge: PathEdgeRef::from(&edge),
                             evidence: format!(
                                 "{} -> {} via {:?}",
                                 current_node, target_id, edge.edge_type
@@ -538,34 +505,16 @@ impl PathFinder for BoundedCausalPathFinder {
                         for edge_view in &neighbors.incoming {
                             let source = &edge_view.node;
                             let edge = &edge_view.edge;
-                            if matches!(
-                                edge.edge_type,
-                                crate::graph::EdgeType::ActionWrites
-                                    | crate::graph::EdgeType::Writes
-                                    | crate::graph::EdgeType::FieldWrite
-                            ) && self.allowed_edge_types.contains(&edge.edge_type)
+                            if edge.is_write() && self.allowed_edge_types.contains(&edge.edge_type)
                             {
                                 let next_id = source.id.clone();
-                                if visited_nodes.contains(&next_id)
-                                    && edge.edge_type != crate::graph::EdgeType::FieldWrite
-                                {
+                                if visited_nodes.contains(&next_id) {
                                     continue;
                                 }
                                 let segment = PathSegment {
-                                    from: PathNodeRef::from(
-                                        graph.get_node(current_node).ok().flatten().unwrap_or(
-                                            crate::graph::Node {
-                                                id: current_node.clone(),
-                                                node_type: NodeType::Component,
-                                                path: query.page_path.clone(),
-                                                name: current_node.clone(),
-                                                meta: None,
-                                                origin_file: None,
-                                            },
-                                        ),
-                                    ),
-                                    to: PathNodeRef::from((*source).clone()),
-                                    edge: PathEdgeRef::from((*edge).clone()),
+                                    from: current.clone(),
+                                    to: PathNodeRef::from(source),
+                                    edge: PathEdgeRef::from(edge),
                                     evidence: format!(
                                         "{} <- {} via {:?}",
                                         current_node, source.id, edge.edge_type
@@ -621,206 +570,112 @@ impl PathFinder for BoundedCausalPathFinder {
     }
 }
 
-/// 为单个 data_source 构造字段级因果路径
-///
-/// 算法：
-/// 1. 从 data_source.source_component 得到起点（组件）
-/// 2. 从 data_source.raw_expr 解析局部模型字段，例如 model22.phoneNumber
-/// 3. 构造本地字段节点 field:model22.phoneNumber
-/// 4. 通过 FieldAlias 找 canonical 字段 field:fact_qwSidebar.phoneNumber
-/// 5. 从 canonical 字段的 incoming 边中找 FieldWrite
-/// 6. 只接受 edge.field_path 匹配目标字段的 writer
-/// 7. 生成三段路径：组件 -> 局部字段 -> canonical 字段 <- action
+/// 已入图的读取以实际端点为准。旧接口没有 target_id 时才尝试原始表达式。
+fn source_field_id(source: &serde_json::Value) -> Option<String> {
+    if let Some(id) = source.get("target_id").and_then(|v| v.as_str()) {
+        return (id.starts_with("field:") && !crate::graph_identity::is_table_field_id(id))
+            .then(|| id.to_owned());
+    }
+    let text = source.get("raw_expr")?.as_str()?;
+    let name = text
+        .strip_prefix("${")
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(text);
+    let (model, column) = name.split_once('.')?;
+    (!model.starts_with('$') && !model.is_empty() && !column.is_empty())
+        .then(|| crate::graph_identity::field_node_id(model, column))
+}
+
+/// 根据真实边构造读取者 → 页面字段 → 物理列 ← 跨页写入者。查询字段自身时省去第一段。
+/// 不用列名后缀猜测写入关系，物理列的节点 id 已经区分表和列，并兼容显示名或大小写别名。
 pub fn build_field_causal_paths_for_data_source(
     graph: &dyn GraphReadStore,
-    page_node: &crate::graph::Node,
+    page_node: &Node,
     data_source: &serde_json::Value,
 ) -> Vec<PathCandidate> {
-    let mut candidates: Vec<PathCandidate> = Vec::new();
-
-    let src = match data_source.get("source_component").and_then(|v| v.as_str()) {
-        Some(s) => s,
-        None => return candidates,
+    let mut candidates = Vec::new();
+    let Some(src) = data_source.get("source_component").and_then(|v| v.as_str()) else {
+        return candidates;
     };
-    let fp = data_source.get("field_path").and_then(|v| v.as_str());
-    let raw_expr = data_source.get("raw_expr").and_then(|v| v.as_str());
-
-    // 解析 raw_expr 得到局部模型字段，例如 model22.phoneNumber
-    // 去掉 ${} 包装，例如 ${model22.phoneNumber} -> model22.phoneNumber
-    let stripped_expr = raw_expr.map(|e| {
-        e.strip_prefix("${")
-            .unwrap_or(e)
-            .strip_suffix("}")
-            .unwrap_or(e)
-    });
-    let local_field_id = match stripped_expr {
-        Some(expr) => {
-            if let Some(dot) = expr.find('.') {
-                let model = &expr[..dot];
-                let field = &expr[dot + 1..];
-                if !model.is_empty() && !field.is_empty() && !model.starts_with('$') {
-                    format!("field:{}.{}", model, field)
-                } else {
-                    return candidates;
-                }
-            } else {
-                return candidates;
-            }
-        }
-        None => return candidates,
+    let Some(local) = source_field_id(data_source) else {
+        return candidates;
     };
-
-    // 构造 query（仅用于 build_candidate）
+    let Some(neighbors) = graph.get_node_edges(&local).ok().flatten() else {
+        return candidates;
+    };
+    let Some(node) = graph.get_node(&local).ok().flatten() else {
+        return candidates;
+    };
+    if node.node_type != NodeType::Field
+        || (crate::graph_identity::is_page_scoped_id(&local) && node.path != page_node.path)
+    {
+        return candidates;
+    }
     let query = PathQuery {
         page_id: page_node.id.clone(),
         page_path: page_node.path.clone(),
         target_anchors: vec![src.to_string()],
-        source_anchors: vec![local_field_id.clone()],
+        source_anchors: vec![local.clone()],
         sink_anchors: Vec::new(),
         bridge_anchors: Vec::new(),
         excluded_anchors: Vec::new(),
-        budget: "normal".to_string(),
+        budget: "normal".into(),
     };
-
-    // 组件 -> 局部字段段
-    let comp_to_local_seg = PathSegment {
-        from: PathNodeRef {
-            node_id: src.to_string(),
-            node_type: "Component".to_string(),
-            path: page_node.path.clone(),
-            name: src.split('|').last().unwrap_or(src).to_string(),
-        },
-        to: PathNodeRef {
-            node_id: local_field_id.clone(),
-            node_type: "Field".to_string(),
-            path: page_node.path.clone(),
-            name: local_field_id.split('.').last().unwrap_or("").to_string(),
-        },
-        edge: PathEdgeRef {
-            from: src.to_string(),
-            to: local_field_id.clone(),
-            edge_type: "Reads".to_string(),
-            field_path: fp.map(|s| s.to_string()),
-            json_path: data_source
-                .get("json_path")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            source_expr: raw_expr.map(|s| s.to_string()),
-            source_file: Some(page_node.path.clone()),
-        },
-        evidence: format!("{} -> {} via Reads", src, local_field_id),
-        confidence: "high".to_string(),
-    };
-
-    // 查找局部字段的 outgoing FieldAlias，找到 canonical 字段
-    if let Some(neighbors) = graph.get_node_edges(&local_field_id).ok().flatten() {
-        for edge_view in neighbors.outgoing {
-            let target = edge_view.node;
-            let edge = edge_view.edge;
-            if edge.edge_type == crate::graph::EdgeType::FieldAlias {
-                let canonical_field_id = target.id.clone();
-                let local_to_canonical_seg = PathSegment {
-                    from: PathNodeRef {
-                        node_id: local_field_id.clone(),
-                        node_type: "Field".to_string(),
-                        path: page_node.path.clone(),
-                        name: local_field_id.split('.').last().unwrap_or("").to_string(),
-                    },
-                    to: PathNodeRef {
-                        node_id: canonical_field_id.clone(),
-                        node_type: "Field".to_string(),
-                        path: target.path.clone(),
-                        name: canonical_field_id
-                            .split('.')
-                            .last()
-                            .unwrap_or("")
-                            .to_string(),
-                    },
-                    edge: PathEdgeRef {
-                        from: local_field_id.clone(),
-                        to: canonical_field_id.clone(),
-                        edge_type: "FieldAlias".to_string(),
-                        field_path: edge.field_path.clone(),
-                        json_path: None,
-                        source_expr: None,
-                        source_file: Some(page_node.path.clone()),
-                    },
-                    evidence: format!(
-                        "{} -> {} via FieldAlias",
-                        local_field_id, canonical_field_id
-                    ),
-                    confidence: "high".to_string(),
-                };
-
-                // 从 canonical 字段反向查找 FieldWrite
-                if let Some(neighbors) = graph.get_node_edges(&canonical_field_id).ok().flatten() {
-                    for edge_view in neighbors.incoming {
-                        let source = edge_view.node;
-                        let edge = edge_view.edge;
-                        if edge.edge_type == crate::graph::EdgeType::FieldWrite
-                            && source.path != page_node.path
-                        {
-                            // 只接受字段匹配的 writer
-                            let edge_fp = edge.field_path.as_deref().unwrap_or("");
-                            let canonical_field_name =
-                                canonical_field_id.split('.').last().unwrap_or("");
-                            if edge_fp.ends_with(canonical_field_name) {
-                                let canonical_to_action_seg = PathSegment {
-                                    from: PathNodeRef {
-                                        node_id: canonical_field_id.clone(),
-                                        node_type: "Field".to_string(),
-                                        path: target.path.clone(),
-                                        name: canonical_field_name.to_string(),
-                                    },
-                                    to: PathNodeRef {
-                                        node_id: source.id.clone(),
-                                        node_type: "Action".to_string(),
-                                        path: source.path.clone(),
-                                        name: source.name.clone(),
-                                    },
-                                    edge: PathEdgeRef {
-                                        from: canonical_field_id.clone(),
-                                        to: source.id.clone(),
-                                        edge_type: "FieldWrite".to_string(),
-                                        field_path: edge.field_path.clone(),
-                                        json_path: None,
-                                        source_expr: edge
-                                            .meta
-                                            .as_ref()
-                                            .and_then(|m| m.get("source_expr"))
-                                            .and_then(|v| v.as_str())
-                                            .map(|s| s.to_string()),
-                                        source_file: Some(source.path.clone()),
-                                    },
-                                    evidence: format!(
-                                        "{} <- {} via FieldWrite",
-                                        canonical_field_id, source.id
-                                    ),
-                                    confidence: "high".to_string(),
-                                };
-
-                                let mut segs = Vec::new();
-                                segs.push(comp_to_local_seg.clone());
-                                segs.push(local_to_canonical_seg.clone());
-                                segs.push(canonical_to_action_seg);
-
-                                let path_id = format!(
-                                    "{}>{}>{}>{}",
-                                    src, local_field_id, canonical_field_id, source.id
-                                );
-                                let candidate =
-                                    build_candidate(&path_id, &segs, &query, &Vec::new());
-                                candidates.push(candidate);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let mut segments = Vec::with_capacity(3);
+    if src != local {
+        let Some(read) = neighbors.incoming.iter().find(|r| {
+            r.node.id == src && r.node.path == page_node.path && r.edge.edge_type == EdgeType::Reads
+        }) else {
+            return candidates;
+        };
+        segments.push(field_segment(&read.node, &node, &read.edge, false));
     }
-
+    for alias in &neighbors.outgoing {
+        if alias.edge.edge_type != EdgeType::FieldAlias || alias.node.id == local {
+            continue;
+        }
+        let Some(writers) = graph.get_node_edges(&alias.node.id).ok().flatten() else {
+            continue;
+        };
+        segments.push(field_segment(&node, &alias.node, &alias.edge, false));
+        for writer in writers.incoming {
+            if writer.edge.edge_type != EdgeType::FieldWrite
+                || !writer.edge.is_write()
+                || writer.node.path == page_node.path
+            {
+                continue;
+            }
+            segments.push(field_segment(&alias.node, &writer.node, &writer.edge, true));
+            let path_id = std::iter::once(src)
+                .chain(segments.iter().map(|s| s.to.node_id.as_str()))
+                .collect::<Vec<_>>()
+                .join(">");
+            candidates.push(build_candidate(&path_id, &segments, &query, &[]));
+            segments.pop();
+        }
+        segments.pop();
+    }
     candidates
 }
+
+fn field_segment(from: &Node, to: &Node, edge: &Edge, reverse: bool) -> PathSegment {
+    let mut fact = PathEdgeRef::from(edge);
+    fact.source_file = Some(
+        edge.origin_file
+            .as_ref()
+            .unwrap_or(if reverse { &to.path } else { &from.path })
+            .clone(),
+    );
+    let arrow = if reverse { "<-" } else { "->" };
+    PathSegment {
+        from: PathNodeRef::from(from),
+        to: PathNodeRef::from(to),
+        edge: fact,
+        evidence: format!("{} {arrow} {} via {:?}", from.id, to.id, edge.edge_type),
+        confidence: "high".into(),
+    }
+}
+
 /// 根据路径段构建候选路径
 fn build_candidate(
     path_id: &str,
@@ -938,11 +793,12 @@ fn compute_rank_features(segments: &[PathSegment], query: &PathQuery) -> PathRan
             features.same_page = true;
         }
 
-        // 物理表字段检测：field_path 包含 ".tbl." 或 sink_anchors 中的物理字段
-        if let Some(ref fp) = seg.edge.field_path {
-            if fp.contains("tbl.") || fp.contains("phoneNumber") || fp.contains("fact_") {
-                features.contains_physical_field = true;
-            }
+        // FieldAlias 的目标就是旧图的物理字段；新图也可以直接读写物理表列。
+        if seg.edge.edge_type == "FieldAlias"
+            || crate::graph_identity::is_table_field_id(&seg.from.node_id)
+            || crate::graph_identity::is_table_field_id(&seg.to.node_id)
+        {
+            features.contains_physical_field = true;
         }
 
         // 模型过滤检测
@@ -1234,16 +1090,6 @@ impl PathSelector for RuleBasedPathSelector {
                 }
                 if p.rank_features.contains_model_filter {
                     s += 1;
-                }
-                // 关键字段加分：phoneNumber 是用户明确关注的目标字段
-                let has_phone = p.segments.iter().any(|seg| {
-                    seg.edge
-                        .field_path
-                        .as_ref()
-                        .map_or(false, |fp| fp.contains("phoneNumber"))
-                });
-                if has_phone {
-                    s += 5;
                 }
                 // 字段级 alias 路径优先：三段路径（含 FieldAlias）高于两段短路径
                 if p.rank_features.contains_field_alias {

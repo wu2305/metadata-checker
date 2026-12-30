@@ -1657,3 +1657,103 @@ fn implicit_dialog_uses_the_last_registration_of_its_original_name() {
         }
     }
 }
+
+/// 页面局部列必须沿真实的别名到物理列。校验动作也有 FieldWrite，不能混入写入证据。
+#[test]
+fn writer_paths_follow_real_field_ids_and_skip_validation() {
+    use metadata_checker::graph_store::GraphReadStore;
+    use metadata_checker::path::{
+        AnchorExtractor, BoundedCausalPathFinder, PathFinder,
+        build_field_causal_paths_for_data_source,
+    };
+    let project = Project::new("writer-alias");
+    project.write(
+        PAGE,
+        &page(json!([
+            {"id":"view","type":"text","exp":"model1.amount"},
+            {"id":"unrelated","type":"text","exp":"model1.status"}
+        ])),
+    );
+    project.write(OTHER,&page(json!([
+        {"id":"x","type":"input","submitField":"model1.amount"},
+        {"id":"y","type":"input","submitField":"model1.status"},
+        button(json!([
+            {"id":"write","actionType":"submitData","submitRange":"component","submitComponent":["x"]},
+            {"id":"validate","actionType":"validateData","submitRange":"component","submitComponent":["x"]},
+            {"id":"elsewhere","actionType":"submitData","submitRange":"component","submitComponent":["y"]}
+        ]))
+    ])));
+    project.scan();
+    let graph = active_grafeo::open(&project.db());
+    let page = graph.get_node(&format!("page:{PAGE}")).unwrap().unwrap();
+    let local = format!("field:{PAGE}|model1.amount");
+    let physical = "field:data/tables/orders.tbl|amount";
+    let ds = json!({"source_component":component("view"),"target_id":local,
+                 "field_path":"model1.amount","raw_expr":"model1.amount"});
+    let writer = format!("action:{OTHER}|button1|write");
+    let validate = format!("action:{OTHER}|button1|validate");
+    let candidates = build_field_causal_paths_for_data_source(&graph, &page, &ds);
+    let actual: BTreeSet<_> = candidates
+        .iter()
+        .map(|p| {
+            let parts = &p.segments;
+            assert_eq!(parts.len(), 3);
+            assert_eq!(parts[0].from.node_id, component("view"));
+            assert_eq!(parts[0].to.node_id, local);
+            assert_eq!(parts[1].edge.edge_type, "FieldAlias");
+            assert_eq!(parts[1].to.node_id, physical);
+            assert_eq!(parts[2].edge.edge_type, "FieldWrite");
+            assert!(
+                p.rank_features.contains_physical_field
+                    && p.rank_features.contains_cross_page_writer
+            );
+            assert_eq!(
+                parts[2].to.node_type,
+                if parts[2].to.node_id == writer {
+                    "Action"
+                } else {
+                    "Component"
+                }
+            );
+            parts[2].to.node_id.clone()
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        BTreeSet::from([format!("comp:{OTHER}|x"), writer.clone()])
+    );
+    let invalid = json!({"source_component":component("unrelated"),"target_id":local,
+                      "field_path":"model1.amount","raw_expr":"model1.amount"});
+    assert!(build_field_causal_paths_for_data_source(&graph, &page, &invalid).is_empty());
+    let query = AnchorExtractor::extract(
+        &graph,
+        &page.id,
+        &page,
+        &vec![],
+        &vec![],
+        &vec![
+            ds,
+            json!({"source_component":component("view"),"target_id":physical}),
+        ],
+        &vec![],
+        &vec![],
+    );
+    assert!(query.source_anchors.contains(&local));
+    assert!(
+        !query
+            .source_anchors
+            .iter()
+            .any(|s| s == "field:model1.amount")
+    );
+    assert!(query.bridge_anchors.contains(&writer));
+    assert!(!query.bridge_anchors.contains(&validate));
+    let candidates = BoundedCausalPathFinder::default().find_candidates(&graph, &query);
+    assert!(!candidates.is_empty());
+    assert!(
+        !candidates
+            .iter()
+            .flat_map(|c| &c.segments)
+            .any(|s| s.edge.edge_type == "FieldWrite"
+                && (s.to.node_id == validate || s.from.node_id == validate))
+    );
+}

@@ -872,23 +872,13 @@ pub fn build_explain_condition_output_with_intent_and_retrieval(
                 }
             }
         } else if target_node.id.starts_with("field:") {
-            let parts: Vec<&str> = target_node.id.split('.').collect();
-            if parts.len() >= 2 {
-                let model_id = parts[0];
-                let field_name = parts[1..].join(".");
-                let data_source = serde_json::json!({
-                    "source_component": target_node.id,
-                    "target_id": target_node.id,
-                    "field_path": format!("{}.{}", model_id, field_name),
-                    "raw_expr": format!("${{{}}}", target_node.id),
-                });
-                let field_candidates = crate::path::build_field_causal_paths_for_data_source(
-                    graph,
-                    &page_node,
-                    &data_source,
-                );
-                candidates.extend(field_candidates);
-            }
+            let source = serde_json::json!({
+                "source_component": target_node.id,
+                "target_id": target_node.id,
+            });
+            candidates.extend(crate::path::build_field_causal_paths_for_data_source(
+                graph, &page_node, &source,
+            ));
         }
 
         {

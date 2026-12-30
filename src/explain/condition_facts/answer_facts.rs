@@ -807,9 +807,7 @@ fn build_model_io_facts(
                 crate::graph::EdgeType::Reads | crate::graph::EdgeType::ActionReads => {
                     reads.push(graph_edge_ref(node, edge));
                 }
-                crate::graph::EdgeType::Writes
-                | crate::graph::EdgeType::ActionWrites
-                | crate::graph::EdgeType::FieldWrite => {
+                _ if edge.is_write() => {
                     writes.push(graph_edge_ref(node, edge));
                 }
                 _ => {}

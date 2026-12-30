@@ -252,6 +252,9 @@ fn build_transitions(
         };
 
         for edge_view in neighbors.outgoing {
+            if edge_view.edge.edge_type == EdgeType::FieldWrite && !edge_view.edge.is_write() {
+                continue;
+            }
             let Some(target_index) = node_indexes.get(&edge_view.node.id).copied() else {
                 continue;
             };

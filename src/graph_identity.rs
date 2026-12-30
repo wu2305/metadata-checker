@@ -252,6 +252,11 @@ fn table_file_of(local: &str) -> Option<(&str, &str)> {
     is_table_file(path).then_some((path, column))
 }
 
+/// 物理表列由表路径和列标识共同确定。局部模型和普通业务字段名不能充当物理表证据。
+pub(crate) fn is_table_field_id(id: &str) -> bool {
+    id.strip_prefix("field:").and_then(table_file_of).is_some()
+}
+
 /// 模型 `model_id` 的列 `column` 的节点 id：表文件的列用 `|` 隔开，其余用 `.`。
 pub fn field_node_id(model_id: &str, column: &str) -> String {
     let local = model_id.strip_prefix("model:").unwrap_or(model_id);
