@@ -265,3 +265,75 @@ fn both_readers_refuse_a_misplaced_pointer_and_never_initialize_a_missing_graph(
     refuse(&binding);
     assert_eq!(std::fs::metadata(graph).unwrap().len(), 0);
 }
+
+/// 正常读者拒绝目录，修复时也不能把一个目录当成候选图库递归复制或清理。
+#[test]
+fn a_directory_in_place_of_the_candidate_is_never_copied() {
+    let project = Project::built("directory-candidate");
+    let count = project.nodes();
+    let bad = project.graph();
+    std::fs::remove_file(&bad).unwrap();
+    std::fs::create_dir(&bad).unwrap();
+    let other = bad.join("unrelated");
+    std::fs::write(&other, b"keep").unwrap();
+    project.scan("wrong-owner").expect_err("ownership");
+    assert!(rebuilt(&project.scan("one").unwrap()));
+    assert_eq!(project.nodes(), count);
+    assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+    assert!(
+        !std::fs::read_dir(&project.root)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.path() != bad && entry.path().join("unrelated").exists())
+    );
+}
+
+/// 源目录仍在同步，两个写入者不能各自基于同一旧代构建，后发布的旧副本会盖住新内容。
+/// 进程间锁只约束构建；读请求仍能读到上一次完整发布。
+#[test]
+fn a_scan_waits_for_the_logical_database_writer_while_reads_continue() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let project = Project::built("writers");
+    let initial = project.nodes();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .read(true)
+        .open(project.pointer().with_extension("lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&file).unwrap();
+    std::fs::write(
+        project.root.join("project/new.spg"),
+        r#"{"canvas":{"id":"canvas","type":"canvas"}}"#,
+    )
+    .unwrap();
+    std::thread::scope(|s| {
+        let (send, rx) = mpsc::channel();
+        let (ready, started) = mpsc::channel();
+        let project = &project;
+        s.spawn(move || {
+            ready.send(()).unwrap();
+            send.send(project.scan("one")).unwrap();
+        });
+        started.recv().unwrap();
+        let blocked = matches!(
+            rx.recv_timeout(Duration::from_millis(350)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let while_locked = project.nodes();
+        fs2::FileExt::unlock(&file).unwrap();
+        assert!(blocked, "scan did not wait for the writer");
+        assert_eq!(while_locked, initial);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .unwrap()
+                .report
+                .dirty,
+            1
+        );
+    });
+    assert!(project.nodes() > initial);
+}

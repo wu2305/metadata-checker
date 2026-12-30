@@ -15,6 +15,20 @@ use std::path::{Component, Path, PathBuf};
 
 const POINTER_SCHEMA_VERSION: u32 = 1;
 
+/// 读取指针、归属和清单前核对文件类型。命名管道可能永远等不到另一端。
+fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "GRAPH_COMMIT_UNAVAILABLE: expected a regular file at {}",
+                path.display()
+            ),
+        ));
+    }
+    fs::read(path)
+}
+
 /// The only durable record that readers use to select a complete generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveGeneration {
@@ -108,7 +122,7 @@ impl ActivePointer {
         if !self.path.try_exists()? {
             return Ok(None);
         }
-        let bytes = fs::read(&self.path)?;
+        let bytes = read_regular(&self.path)?;
         let pointer: ActiveGeneration = serde_json::from_slice(&bytes).map_err(|err| {
             GenerationError::InvalidPointer(format!(
                 "GRAPH_COMMIT_REFRESH_REQUIRED: invalid active pointer: {err}"
@@ -139,6 +153,10 @@ impl ActivePointer {
                 ));
             }
         }
+        self.candidate_path(&pointer).map(Some)
+    }
+
+    fn candidate_path(&self, pointer: &ActiveGeneration) -> Result<PathBuf, GenerationError> {
         let parent = containing_dir(&self.path);
         let candidate = parent.join(&pointer.candidate_file);
         if !candidate.is_file()
@@ -148,7 +166,7 @@ impl ActivePointer {
                 "GRAPH_COMMIT_UNAVAILABLE: active generation candidate is missing".to_string(),
             ));
         }
-        Ok(Some(candidate))
+        Ok(candidate)
     }
 
     pub fn activate(&self, next: &ActiveGeneration) -> Result<(), GenerationError> {
@@ -213,7 +231,7 @@ fn validate_pointer(pointer: &ActiveGeneration) -> Result<(), GenerationError> {
         ));
     }
     let path = Path::new(&pointer.candidate_file);
-    if pointer.candidate_file.is_empty()
+    if !crate::graph_store::is_grafeo_db_path(path)
         || path.is_absolute()
         || path.components().any(|component| {
             matches!(
@@ -376,37 +394,38 @@ fn manifest_is_complete(manifest: &GrafeoCommitManifest) -> bool {
 
 #[cfg(feature = "grafeo-store")]
 fn stable_digest_path(path: &Path) -> Result<String, GenerationError> {
-    if path.is_file() {
-        return Ok(stable_digest_bytes(&fs::read(path)?));
+    use std::hash::{Hash, Hasher};
+    use std::io::Read;
+    if !fs::metadata(path)?.is_file() {
+        return Err(GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_UNAVAILABLE: expected a regular Grafeo file".into(),
+        ));
     }
-    let mut files = Vec::<(String, Vec<u8>)>::new();
-    fn collect(root: &Path, current: &Path, files: &mut Vec<(String, Vec<u8>)>) -> io::Result<()> {
-        let mut entries = fs::read_dir(current)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let child = entry.path();
-            if child.is_dir() {
-                collect(root, &child, files)?;
-            } else if child.is_file() {
-                let relative = child
-                    .strip_prefix(root)
-                    .unwrap_or(&child)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                files.push((relative, fs::read(child)?));
-            }
-        }
-        Ok(())
+    let mut file = fs::File::open(path)?;
+    let len: usize = file.metadata()?.len().try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "graph is larger than the address space",
+        )
+    })?;
+    // 与 stable_digest_bytes 的 [u8] 格式一致，先写入长度，再逐块送入字节。
+    // 无变化构建同样校验完整图库，峰值内存不必再随文件字节数增长。
+    let mut digest = std::collections::hash_map::DefaultHasher::new();
+    len.hash(&mut digest);
+    let mut buf = [0u8; 64 * 1024];
+    let mut left = len;
+    while left > 0 {
+        let take = left.min(buf.len());
+        file.read_exact(&mut buf[..take])?;
+        digest.write(&buf[..take]);
+        left -= take;
     }
-    collect(path, path, &mut files)?;
-    let mut payload = Vec::new();
-    for (relative, bytes) in files {
-        payload.extend_from_slice(relative.as_bytes());
-        payload.push(0);
-        payload.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        payload.extend_from_slice(&bytes);
+    if file.metadata()?.len() != len as u64 {
+        return Err(GenerationError::InvalidPointer(
+            "GRAPH_COMMIT_REFRESH_REQUIRED: graph length changed during verification".into(),
+        ));
     }
-    Ok(stable_digest_bytes(&payload))
+    Ok(format!("{:016x}", digest.finish()))
 }
 
 #[cfg(feature = "grafeo-store")]
@@ -498,17 +517,14 @@ pub fn reopen_complete_grafeo_candidate(
 pub(crate) fn active_candidate_with_manifest(
     pointer: &ActivePointer,
 ) -> Result<(PathBuf, GrafeoCommitManifest), GenerationError> {
-    let candidate = pointer.resolve_candidate()?.ok_or_else(|| {
-        GenerationError::InvalidPointer(
-            "GRAPH_COMMIT_UNAVAILABLE: no active Grafeo generation".to_string(),
-        )
-    })?;
+    // 指针只读一次，避免把两次原子切换之间不同代的候选和清单拼在一起。
     let active = pointer.read()?.ok_or_else(|| {
         GenerationError::InvalidPointer(
             "GRAPH_COMMIT_UNAVAILABLE: no active Grafeo pointer".to_string(),
         )
     })?;
-    let bytes = fs::read(manifest_path(&candidate)).map_err(|_| {
+    let candidate = pointer.candidate_path(&active)?;
+    let bytes = read_regular(&manifest_path(&candidate)).map_err(|_| {
         GenerationError::InvalidPointer(
             "GRAPH_COMMIT_UNAVAILABLE: Grafeo candidate manifest is missing".to_string(),
         )
@@ -565,7 +581,7 @@ impl ActivePointer {
     /// 逻辑库的绑定不随代切换。丢失或损坏的指针和候选不能用来证明归属。
     pub(crate) fn check_owner(&self, binding: Option<&ProjectBinding>) -> anyhow::Result<bool> {
         let path = self.path.with_extension("owner");
-        let bytes = match fs::read(&path) {
+        let bytes = match read_regular(&path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err.into()),
@@ -656,7 +672,7 @@ pub(crate) fn inspect_stored_graph(
         return Ok(StoredGraph::Unpublished);
     }
     let lost = |reason: String| Ok(StoredGraph::Lost { reason });
-    let bytes = fs::read(&pointer.path)?;
+    let bytes = read_regular(&pointer.path)?;
     let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return lost("the .active file is not readable".to_string());
     };
@@ -672,7 +688,7 @@ pub(crate) fn inspect_stored_graph(
         _ => return lost("the .active file is not complete".to_string()),
     };
     let path = containing_dir(&pointer.path).join(&active.candidate_file);
-    let manifest = match fs::read(manifest_path(&path)) {
+    let manifest = match read_regular(&manifest_path(&path)) {
         Ok(bytes) => {
             // 新格式可能改动了必填字段，先看版本再解码，不能当成旧清单损坏重写。
             let saved = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
@@ -688,12 +704,29 @@ pub(crate) fn inspect_stored_graph(
             }
             saved.and_then(|v| serde_json::from_value::<GrafeoCommitManifest>(v).ok())
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            None
+        }
         Err(err) => return Err(err.into()),
     }
     .filter(|manifest| validate_manifest(&active, manifest).is_ok());
-    if !path.try_exists()? || fs::metadata(&path)?.len() == 0 {
-        return lost(format!("{} is missing or empty", active.candidate_file));
+    match fs::metadata(&path) {
+        Ok(info) if info.is_file() && info.len() > 0 => {}
+        Ok(_) => {
+            return lost(format!(
+                "{} is empty or not a regular file",
+                active.candidate_file
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return lost(format!("{} is missing", active.candidate_file));
+        }
+        Err(err) => return Err(err.into()),
     }
     let verified = match manifest {
         Some(manifest) => graph_file_matches(&path, &manifest)?,
@@ -741,7 +774,7 @@ pub(crate) fn remove_superseded_generations(
             continue;
         }
         let manifest = manifest_path(&candidate);
-        let Ok(bytes) = fs::read(&manifest) else {
+        let Ok(bytes) = read_regular(&manifest) else {
             continue;
         };
         let Ok(saved) = serde_json::from_slice::<GrafeoCommitManifest>(&bytes) else {
@@ -781,7 +814,7 @@ where
     F: FnOnce(&mut GrafeoGraphStore) -> GraphStoreResult<()>,
 {
     let relative = candidate_file.as_ref();
-    if relative.as_os_str().is_empty()
+    if !crate::graph_store::is_grafeo_db_path(relative)
         || relative.is_absolute()
         || relative.components().any(|component| {
             matches!(
@@ -940,7 +973,7 @@ pub fn write_existing_grafeo_manifest_with_fault(
     sources_read_at: Option<u64>,
     fault: Option<ManifestWriteFault>,
 ) -> Result<GrafeoCommitManifest, GenerationError> {
-    let previous = fs::read(manifest_path(db_path))
+    let previous = read_regular(&manifest_path(db_path))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<GrafeoCommitManifest>(&bytes).ok());
     let (generation, commit_seq) = identity.unwrap_or_else(|| {
@@ -1011,6 +1044,25 @@ mod tests {
         let candidate = format!("g{number:020}.grafeo");
         fs::write(root.join(&candidate), format!("candidate-{digest}")).expect("candidate");
         ActiveGeneration::new(number, number, candidate, digest)
+    }
+
+    /// 旧清单按整个字节切片生成。跨缓冲区和非对齐长度也必须逐字节兼容。
+    #[cfg(feature = "grafeo-store")]
+    #[test]
+    fn streamed_graph_digest_accepts_existing_manifests() {
+        let root = temp_root("streamed");
+        let path = root.join("graph.grafeo");
+        for len in [0, 1, 7, 8, 9, 65535, 65536, 65537, 131072, 250017] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                stable_digest_path(&path).unwrap(),
+                stable_digest_bytes(&bytes),
+                "{len}"
+            );
+        }
+        assert!(stable_digest_path(&root).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

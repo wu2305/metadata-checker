@@ -82,7 +82,8 @@ pub struct IndexPlan {
 /// - 20：页面表达式按参数、组件、模型的顺序解析，局部提交和根引用使用同一名称表；
 ///   补齐自动过滤、按主键重置多表、暂存复制和更新插入分支的字段读写。
 /// - 21：统一控制、重置动作的组件实例，按选中根和提交条件收集草稿，清除失效范围。
-/// - 22：坏文件保留能验证的旧贡献，撤回目标已经消失的外部引用。
+/// - 22：失效来源撤回已消失的外部引用；按完整 id、实际行组件、数据集和可见性
+///   区分局部提交、表单校验和行操作。
 const SCANNER_SEMANTICS_VERSION: u32 = 22;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
@@ -1268,19 +1269,12 @@ pub trait IndexScanStore:
 /// 各自分给不同的 trait 对象。
 #[cfg(feature = "grafeo-store")]
 fn copy_grafeo_database(source: &Path, destination: &Path) -> Result<()> {
-    let metadata = std::fs::metadata(source)?;
-    if metadata.is_dir() {
-        std::fs::create_dir_all(destination)?;
-        for entry in std::fs::read_dir(source)? {
-            let entry = entry?;
-            copy_grafeo_database(&entry.path(), &destination.join(entry.file_name()))?;
-        }
-    } else if metadata.is_file() {
-        if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::copy(source, destination)?;
-    }
+    anyhow::ensure!(
+        std::fs::metadata(source)?.is_file(),
+        "GRAPH_COMMIT_UNAVAILABLE: expected a regular Grafeo file at {}",
+        source.display()
+    );
+    std::fs::copy(source, destination)?;
     Ok(())
 }
 
@@ -2290,12 +2284,20 @@ impl ProjectIndexer {
                 // `open_with_ownership` 会校验绑定，走未绑定 `open` 会被自己的
                 // 拒载闸挡下。这条组合在 grafeo 上显式拒绝：允许它会写出一个
                 // 「4 个 marker 齐备却不带账本」的库，打开方式与库语义直接错配。
+                // 锁定逻辑库而非候选。两个构建若各自基于同一旧代开始，迟到的旧结果
+                // 可能覆盖已发布的新图。读者仍可打开上一个完整版本，不参与构建锁。
+                let pointer = crate::grafeo_generation::ActivePointer::for_database(db_path);
+                if let Some(parent) = pointer.path().parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let _writer =
+                    crate::graph_redb::acquire_lock_file(&pointer.path().with_extension("lock"))
+                        .map_err(|err| anyhow!("GRAPH_DB_LOCKED: {err:#}"))?;
                 if let (Some(binding), true) = (project_binding, ownership_enabled) {
                     if let Some(report) =
                         Self::unchanged_grafeo_report(project_dir, db_path, binding)?
                     {
-                        crate::grafeo_generation::ActivePointer::for_database(db_path)
-                            .register_owner(binding)?;
+                        pointer.register_owner(binding)?;
                         return Ok(report);
                     }
                 }
@@ -2785,7 +2787,13 @@ impl ProjectIndexer {
                 .map(|(path, hash)| (path.as_str(), hash.as_str())),
         )
         .map_err(|err| anyhow!("{err}"))?;
-        Ok((manifest.source_files_digest == Some(digest)).then_some((candidate, current)))
+        // 读取源文件期间可能已发生切换，不能用旧代清单给刚结束的查询背书。
+        if manifest.source_files_digest != Some(digest)
+            || pointer.resolve_candidate()?.as_ref() != Some(&candidate)
+        {
+            return Ok(None);
+        }
+        Ok(Some((candidate, current)))
     }
 
     /// 自上次构建以来没有文件变过时，只读打开图库直接给出报告；否则返回 `None`。

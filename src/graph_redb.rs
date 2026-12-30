@@ -201,7 +201,11 @@ const V2_STALE_REBUILD_THRESHOLD_NODES: u64 = 1024;
 ///
 /// redb 同一文件不支持多进程并发打开，因此通过辅助锁文件实现串行。
 fn acquire_graph_lock(db_path: &Path) -> Result<std::fs::File> {
-    let lock_path = db_path.with_extension("graphdb.lock");
+    acquire_lock_file(&db_path.with_extension("graphdb.lock"))
+}
+
+/// 同一进程和跨进程沿用统一的等待上限。文件句柄关闭时系统释放锁，锁文件本身可复用。
+pub(crate) fn acquire_lock_file(lock_path: &Path) -> Result<std::fs::File> {
     let timeout_ms = GRAPH_LOCK_TIMEOUT_MS.load(Ordering::Relaxed);
     let interval_ms = 100u64;
     let max_attempts = timeout_ms.div_ceil(interval_ms).max(1);
@@ -209,7 +213,8 @@ fn acquire_graph_lock(db_path: &Path) -> Result<std::fs::File> {
         .read(true)
         .write(true)
         .create(true)
-        .open(&lock_path)
+        .truncate(false)
+        .open(lock_path)
         .with_context(|| format!("无法打开 graphdb 锁文件 {}", lock_path.display()))?;
 
     for attempt in 0..max_attempts {
