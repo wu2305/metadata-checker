@@ -137,8 +137,20 @@ fn ownership_ledger_key(origin_file: &str) -> String {
     format!("{PREFIX_OWNERSHIP_LEDGER}{origin_file}")
 }
 
-/// 引擎读取失败 → 本层错误。
+/// 只把有结构损坏证据的读写错误交给扫描器重建，权限、锁和普通 I/O 错误照常返回。
+fn is_corruption(err: &grafeo::Error) -> bool {
+    matches!(
+        err,
+        grafeo::Error::Corruption(_) | grafeo::Error::Serialization(_)
+    ) || matches!(err, grafeo::Error::Io(e) if matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData))
+}
+
 fn read_failed(err: grafeo::Error) -> GraphStoreError {
+    if is_corruption(&err) {
+        return GraphStoreError::Corrupted {
+            reason: err.to_string(),
+        };
+    }
     GraphStoreError::ReadFailed {
         reason: err.to_string(),
     }
@@ -701,6 +713,11 @@ impl GrafeoGraphStore {
     /// 「未绑定入口不许碰绑定库」，不是「谁也不许碰」。
     fn open_persistent_unchecked(path: &Path) -> GraphStoreResult<Self> {
         let db = GrafeoDB::with_config(store_config(Config::persistent(path))).map_err(|err| {
+            if is_corruption(&err) {
+                return GraphStoreError::Corrupted {
+                    reason: err.to_string(),
+                };
+            }
             GraphStoreError::OpenFailed {
                 path: path.display().to_string(),
                 reason: err.to_string(),
@@ -769,13 +786,25 @@ impl GrafeoGraphStore {
         // 自己的闸拒掉。带绑定入口本来就该能打开绑定库，所以直接用未校验底层打开。
         let mut store = Self::open_persistent_unchecked(path)?;
         store.initialize_ownership(binding)?;
+        store.with_validated_binding(binding)
+    }
+
+    /// 已发布的副本即使被截断成空库也不能按新库初始化。
+    pub(crate) fn open_existing_bound(
+        path: &Path,
+        binding: &ProjectBinding,
+    ) -> GraphStoreResult<Self> {
+        Self::open_persistent_unchecked(path)?.with_validated_binding(binding)
+    }
+
+    fn with_validated_binding(mut self, binding: &ProjectBinding) -> GraphStoreResult<Self> {
         // 初始化/校验走完之后再复核一次 marker：初始化写下的 marker 要能被
         // 同一套严格校验承认，否则就成了「写进去、自己却读不回来」的自证错误。
         // 这里只是复用校验函数，不做任何补写。
-        store.validate_ownership_markers(binding)?;
-        store.project_binding = Some(binding.clone());
-        store.ownership_enabled = true;
-        Ok(store)
+        self.validate_ownership_markers(binding)?;
+        self.project_binding = Some(binding.clone());
+        self.ownership_enabled = true;
+        Ok(self)
     }
 
     /// 以只读方式打开一个已启用来源账本的绑定句柄。

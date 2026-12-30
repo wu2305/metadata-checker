@@ -74,6 +74,11 @@ Release 二进制约 1.6MB，支持跨平台编译（`windows_amd64`、`macos_ar
 
 ### 项目级图数据库
 
+使用 `.grafeo` 和 `--project-ref` 构建项目图时，逻辑库旁的 `.owner` 记录项目绑定。
+备份或迁移请一起保留 `.owner`、`.active`、候选文件和对应的清单。旧库通过原绑定校验后会自动补登记。
+如果旧库已损坏且无法证明归属，请保留原目录，用正确的项目和一个新的图库路径重新构建。
+不要直接修改绑定文件来切换项目。
+
 ```bash
 # 1) 本地项目全量构建图谱（默认路径：<project-dir>/.metadata-checker.graphdb）
 ./target/release/metadata-checker --project-dir /path/to/project --build-graph

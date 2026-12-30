@@ -1238,13 +1238,14 @@ pub trait IndexScanStore:
 /// 各自分给不同的 trait 对象。
 #[cfg(feature = "grafeo-store")]
 fn copy_grafeo_database(source: &Path, destination: &Path) -> Result<()> {
-    if source.is_dir() {
+    let metadata = std::fs::metadata(source)?;
+    if metadata.is_dir() {
         std::fs::create_dir_all(destination)?;
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
             copy_grafeo_database(&entry.path(), &destination.join(entry.file_name()))?;
         }
-    } else if source.is_file() {
+    } else if metadata.is_file() {
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1366,19 +1367,35 @@ impl ScanBackend {
     ) -> Result<Self> {
         use crate::grafeo_generation::StoredGraph;
         let pointer = crate::grafeo_generation::ActivePointer::for_database(db_path);
+        let registered = pointer.check_owner(project_binding)?;
         let stored = crate::grafeo_generation::inspect_stored_graph(&pointer)
             .map_err(|err| anyhow!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {err}"))?;
         let (source, verified, mut damage) = match stored {
             // 指针机制之前建的库没有 `.active`，`db_path` 自己就是图库：必须拿它当来源，
             // 否则已绑定的旧库被整库重扫，未绑定的普通库则绕过归属校验被悄悄顶替。
             // 它没有登记过摘要，打不开时无从证明是我们建的，照旧报错。
+            StoredGraph::Unpublished if registered => {
+                (None, true, Some("missing .active file".to_string()))
+            }
             StoredGraph::Unpublished => {
-                (db_path.exists().then(|| db_path.to_path_buf()), true, None)
+                anyhow::ensure!(
+                    !pointer.has_candidates()?,
+                    "GRAPH_PROJECT_BINDING_REQUIRED: orphaned generations, rebuild into a new graph path"
+                );
+                (
+                    db_path.try_exists()?.then(|| db_path.to_path_buf()),
+                    true,
+                    None,
+                )
             }
             StoredGraph::Published { path, verified } => (Some(path), verified, None),
-            StoredGraph::Lost { reason } if ownership_enabled => (None, true, Some(reason)),
+            StoredGraph::Lost { reason } if registered && ownership_enabled => {
+                (None, true, Some(reason))
+            }
             StoredGraph::Lost { reason } => {
-                anyhow::bail!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {reason}")
+                anyhow::bail!(
+                    "GRAPH_PROJECT_BINDING_REQUIRED: cannot verify graph owner, rebuild into a new graph path: {reason}"
+                )
             }
         };
         let name = db_path
@@ -1403,42 +1420,41 @@ impl ScanBackend {
             name: candidate_file,
             keep: false,
         };
-        if let Some(source) = source {
-            copy_grafeo_database(&source, &candidate_path)?;
+        if let Some(source) = &source {
+            copy_grafeo_database(source, &candidate_path)?;
         }
         let candidate_backup = crate::graph_grafeo::pre_upgrade_path(&candidate_path);
         let store = match (project_binding, ownership_enabled) {
             (Some(binding), true) => {
-                let open = || {
-                    crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(
-                        &candidate_path,
-                        binding,
+                use crate::graph_grafeo::GrafeoGraphStore;
+                use crate::graph_store::GraphStoreError;
+                let fresh = || GrafeoGraphStore::open_with_ownership(&candidate_path, binding);
+                let opened = if source.is_some() {
+                    GrafeoGraphStore::open_existing_bound(&candidate_path, binding).and_then(
+                        |store| {
+                            if !verified {
+                                store.check_whole_file()?;
+                            }
+                            Ok(store)
+                        },
                     )
-                    .and_then(|store| {
-                        // 摘要不同不一定是损坏：文件可能只是被重写过。由引擎读一遍全部内容来定。
-                        if !verified {
-                            store.check_whole_file()?;
-                        }
-                        Ok(store)
-                    })
-                    .map_err(|err| {
-                        anyhow!("GRAPH_COMMIT_UNAVAILABLE: open candidate failed: {err}")
-                    })
+                } else {
+                    fresh()
                 };
-                match open() {
-                    Ok(store) => store,
-                    // 属于别的项目的图，坏了也不能替它重建。
-                    Err(err) if verified || err.to_string().contains("GRAPH_PROJECT_BINDING") => {
-                        return Err(err);
-                    }
-                    Err(err) => {
+                match opened {
+                    Err(
+                        err @ (GraphStoreError::Corrupted { .. }
+                        | GraphStoreError::DeserializeFailed { .. }),
+                    ) if registered && !verified => {
                         damage = Some(format!("the graph file is damaged: {err}"));
                         remove_if_exists(&candidate_path)?;
                         remove_if_exists(&crate::graph_grafeo::wal_path(&candidate_path))?;
                         remove_if_exists(&candidate_backup)?;
-                        open()?
+                        fresh()
                     }
+                    other => other,
                 }
+                .map_err(|err| anyhow!("GRAPH_COMMIT_UNAVAILABLE: open candidate failed: {err}"))?
             }
             (Some(_), false) => anyhow::bail!(
                 "GRAPH_BACKEND_UNSUPPORTED: grafeo does not support bound scans without ownership"
@@ -1549,6 +1565,9 @@ impl ScanBackend {
                     .load_scanner_diagnostic_entries()
                     .map_err(|err| anyhow!("{err}"))?;
                 let persisted_conflicts = crate::ownership::ledger_definition_conflicts(ledgers);
+                let binding = store.project_binding().cloned().ok_or_else(|| {
+                    anyhow!("GRAPH_PROJECT_BINDING_REQUIRED: missing candidate binding")
+                })?;
                 let mut manifest_commit = commit.clone();
                 manifest_commit.scanner_entries = persisted_diagnostics;
                 manifest_commit.scanner_deleted_paths.clear();
@@ -1556,10 +1575,19 @@ impl ScanBackend {
                     .close()
                     .map_err(|err| anyhow!("GRAPH_COMMIT_UNAVAILABLE: close candidate: {err}"))?;
                 // 断电后指针不能指向一个还没落到磁盘上的文件。
-                std::fs::File::open(&candidate.path)?.sync_all()?;
+                // Windows 的 FlushFileBuffers 要求可写句柄，不能截断候选。
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&candidate.path)?
+                    .sync_all()?;
                 let current = match pointer.read() {
                     // 指针本身就是坏掉的那一个：由这次切换写出新的。
-                    Err(_) if damage.is_some() => None,
+                    Err(crate::grafeo_generation::GenerationError::InvalidPointer(_))
+                        if damage.is_some() =>
+                    {
+                        crate::grafeo_generation::inspect_stored_graph(&pointer)?;
+                        None
+                    }
                     read => read.map_err(|err| {
                         anyhow!("read active generation before candidate switch: {err}")
                     })?,
@@ -1587,6 +1615,7 @@ impl ScanBackend {
                     candidate.name.clone(),
                     manifest_digest,
                 );
+                pointer.register_owner(&binding)?;
                 candidate.activate(&pointer, &next).map_err(|err| {
                     anyhow!(
                         "activate candidate={} pointer={}: {err}",
@@ -2214,6 +2243,8 @@ impl ProjectIndexer {
                     if let Some(report) =
                         Self::unchanged_grafeo_report(project_dir, db_path, binding)?
                     {
+                        crate::grafeo_generation::ActivePointer::for_database(db_path)
+                            .register_owner(binding)?;
                         return Ok(report);
                     }
                 }

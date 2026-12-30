@@ -152,3 +152,72 @@ fn a_pointer_from_a_newer_version_is_left_alone() {
         newer
     );
 }
+
+#[test]
+fn damaged_publication_cannot_be_claimed_by_a_different_project() {
+    for fault in ["pointer", "removed", "missing", "empty"] {
+        let project = Project::built(fault);
+        let nodes = project.nodes();
+        match fault {
+            "pointer" => std::fs::write(project.pointer(), "{").unwrap(),
+            "removed" => std::fs::remove_file(project.pointer()).unwrap(),
+            "missing" => std::fs::remove_file(project.graph()).unwrap(),
+            _ => std::fs::write(project.graph(), []).unwrap(),
+        }
+        let before = std::fs::read(project.pointer()).ok();
+        let err = project.scan("two").expect_err(fault);
+        assert!(
+            err.to_string().contains("GRAPH_PROJECT_BINDING"),
+            "{fault}: {err}"
+        );
+        assert_eq!(std::fs::read(project.pointer()).ok(), before);
+        assert!(rebuilt(&project.scan("one").expect(fault)));
+        assert_eq!(project.nodes(), nodes);
+    }
+}
+
+#[test]
+fn only_an_intact_bound_graph_can_bootstrap_a_missing_owner() {
+    let project = Project::built("bootstrap");
+    let owner = project.pointer().with_extension("owner");
+    let _ = std::fs::remove_file(&owner);
+    project.scan("two").expect_err("wrong owner");
+    assert!(!owner.exists());
+    project.scan("one").expect("legacy graph");
+    assert!(owner.is_file());
+    std::fs::write(&owner, "{").unwrap();
+    project.scan("one").expect_err("unreadable owner");
+    std::fs::remove_file(owner).unwrap();
+    std::fs::write(project.graph(), []).unwrap();
+    project.scan("two").expect_err("unproven owner");
+    std::fs::remove_file(project.pointer()).unwrap();
+    project.scan("two").expect_err("orphaned publication");
+}
+
+#[test]
+fn an_unknown_manifest_format_does_not_trigger_recovery() {
+    let project = Project::built("new-manifest");
+    let manifest = project.graph().with_extension("manifest.json");
+    let before = std::fs::read(project.pointer()).unwrap();
+    std::fs::write(&manifest, r#"{"schema_version":2}"#).unwrap();
+    let error = project.scan("one").expect_err("unknown format");
+    assert!(
+        error.to_string().contains("GRAPH_COMMIT_REFRESH_REQUIRED"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(project.pointer()).unwrap(), before);
+}
+
+#[test]
+fn publishing_a_change_reopens_the_new_generation_and_rechecks_ownership() {
+    let project = Project::built("republish");
+    let old = project.graph();
+    let count = project.nodes();
+    std::fs::write(project.root.join("project/data/tables/orders.tbl"),
+        r#"{"dimensions":[{"name":"ID","dbfield":"ID"},{"name":"qty","dbfield":"qty"}],"measures":[],"properties":{"dbTableName":"orders"}}"#).unwrap();
+    assert_eq!(project.scan("one").unwrap().report.dirty, 1);
+    assert_ne!(project.graph(), old);
+    assert_eq!(project.nodes(), count + 1);
+    project.scan("two").expect_err("different owner");
+    assert_eq!(project.scan("one").unwrap().report.dirty, 0);
+}

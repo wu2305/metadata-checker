@@ -237,8 +237,7 @@ pub(crate) fn restore_ledgers(
     for (origin, mut file) in restoring {
         let found = (file.owned, file.ledger.edges.len());
         if found != file.expected {
-            return Err(GraphStoreError::OpenFailed {
-                path: "<grafeo>".to_string(),
+            return Err(GraphStoreError::Corrupted {
                 reason: format!(
                     "GRAPH_OWNERSHIP_SCHEMA_STALE: the graph no longer matches the source ledger of {origin} (nodes {} of {}, edges {} of {}); rebuild from source into a new graph path",
                     found.0, file.expected.0, found.1, file.expected.1

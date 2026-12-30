@@ -105,7 +105,7 @@ impl ActivePointer {
     }
 
     pub fn read(&self) -> Result<Option<ActiveGeneration>, GenerationError> {
-        if !self.path.exists() {
+        if !self.path.try_exists()? {
             return Ok(None);
         }
         let bytes = fs::read(&self.path)?;
@@ -522,6 +522,71 @@ pub(crate) fn active_candidate_with_manifest(
     Ok((candidate, manifest))
 }
 
+#[cfg(feature = "grafeo-store")]
+use crate::ownership::ProjectBinding;
+
+#[cfg(feature = "grafeo-store")]
+impl ActivePointer {
+    /// 逻辑库的绑定不随代切换。丢失或损坏的指针和候选不能用来证明归属。
+    pub(crate) fn check_owner(&self, binding: Option<&ProjectBinding>) -> anyhow::Result<bool> {
+        let path = self.path.with_extension("owner");
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        let saved: ProjectBinding = serde_json::from_slice(&bytes).map_err(|err| {
+            anyhow::anyhow!(
+                "GRAPH_PROJECT_BINDING_REQUIRED: invalid {}: {err}",
+                path.display()
+            )
+        })?;
+        anyhow::ensure!(
+            binding.is_some(),
+            "GRAPH_PROJECT_BINDING_REQUIRED: use a project-bound entry point"
+        );
+        anyhow::ensure!(
+            Some(&saved) == binding,
+            "GRAPH_PROJECT_BINDING_MISMATCH: graph belongs to another project"
+        );
+        Ok(true)
+    }
+
+    /// 只在原库校验通过或新库即将发布时登记。并发创建不得覆盖别人的绑定。
+    pub(crate) fn register_owner(&self, binding: &ProjectBinding) -> anyhow::Result<()> {
+        if self.check_owner(Some(binding))? {
+            return Ok(());
+        }
+        let path = self.path.with_extension("owner");
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)?;
+        file.write_all(&serde_json::to_vec(binding)?)?;
+        file.sync_all()?;
+        sync_parent(containing_dir(&path))?;
+        Ok(())
+    }
+
+    /// 旧版本没有独立绑定。遗留的候选也可能是唯一仍可恢复的副本。
+    pub(crate) fn has_candidates(&self) -> io::Result<bool> {
+        let parent = containing_dir(&self.path);
+        if !parent.try_exists()? {
+            return Ok(false);
+        }
+        let prefix = format!(
+            "{}.candidate-",
+            self.path.file_stem().unwrap_or_default().to_string_lossy()
+        );
+        for entry in fs::read_dir(parent)? {
+            if entry?.file_name().to_string_lossy().starts_with(&prefix) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// 构建开始时，磁盘上那份图的状况。
 #[cfg(feature = "grafeo-store")]
 pub(crate) enum StoredGraph {
@@ -540,7 +605,7 @@ pub(crate) enum StoredGraph {
 pub(crate) fn inspect_stored_graph(
     pointer: &ActivePointer,
 ) -> Result<StoredGraph, GenerationError> {
-    if !pointer.path.exists() {
+    if !pointer.path.try_exists()? {
         return Ok(StoredGraph::Unpublished);
     }
     let lost = |reason: String| Ok(StoredGraph::Lost { reason });
@@ -560,13 +625,29 @@ pub(crate) fn inspect_stored_graph(
         _ => return lost("the .active file is not complete".to_string()),
     };
     let path = containing_dir(&pointer.path).join(&active.candidate_file);
-    if !path.is_file() {
-        return lost(format!("{} is missing", active.candidate_file));
+    let manifest = match fs::read(manifest_path(&path)) {
+        Ok(bytes) => {
+            // 新格式可能改动了必填字段，先看版本再解码，不能当成旧清单损坏重写。
+            let saved = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+            if let Some(version) = saved
+                .as_ref()
+                .and_then(|v| v.get("schema_version"))
+                .and_then(|v| v.as_u64())
+                && version != 1
+            {
+                return Err(GenerationError::InvalidPointer(format!(
+                    "GRAPH_COMMIT_REFRESH_REQUIRED: unsupported manifest format {version}"
+                )));
+            }
+            saved.and_then(|v| serde_json::from_value::<GrafeoCommitManifest>(v).ok())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
     }
-    let manifest = fs::read(manifest_path(&path))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<GrafeoCommitManifest>(&bytes).ok())
-        .filter(|manifest| validate_manifest(&active, manifest).is_ok());
+    .filter(|manifest| validate_manifest(&active, manifest).is_ok());
+    if !path.try_exists()? || fs::metadata(&path)?.len() == 0 {
+        return lost(format!("{} is missing or empty", active.candidate_file));
+    }
     let verified = match manifest {
         Some(manifest) => graph_file_matches(&path, &manifest)?,
         None => false,
