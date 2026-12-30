@@ -165,11 +165,16 @@ impl<'a> ScriptProject<'a> {
     }
 
     pub fn table_links(&self, path: &str, content: &str) -> Result<ScriptLinks> {
-        let mut links = ScriptLinks::default();
         let table: Value = crate::metadata_json::parse(content.as_bytes())
             .with_context(|| format!("Failed to parse table metadata JSON for {path}"))?;
+        self.table_links_from_value(path, &table)
+    }
+
+    /// 扫描器已经取得原始 JSON，不必再次解码。
+    pub(crate) fn table_links_from_value(&self, path: &str, table: &Value) -> Result<ScriptLinks> {
+        let mut links = ScriptLinks::default();
         let model = ModelTarget::table(path, self.project.identity())?;
-        self.dataflow_calls(&model.path, &model.node_id(), &table, &mut links)?;
+        self.dataflow_calls(&model.path, &model.node_id(), table, &mut links)?;
         Ok(links)
     }
 

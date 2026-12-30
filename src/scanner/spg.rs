@@ -515,17 +515,15 @@ fn page_reference_sites(
 /// 这些引用在建图时被跳过（不建边、不造 Page 节点），这里把每一处如实记下来，
 /// 让图能说明自己缺了什么。`referenceResources` 缺失或为空时仍要走：此时任何下标都越界，
 /// 建图同样会跳过，必须记诊断。
-#[cfg(any(test, feature = "cli-local"))]
-pub(crate) fn scan_page_reference_failures(
-    value: &serde_json::Value,
+pub(super) fn scan_page_reference_failures(
+    meta: &crate::superpage::SuperPageMetadata,
     logical_path: &str,
     catalog: Option<&PageCatalog>,
-    identity_mode: PageIdentityMode<'_>,
+    references: &crate::superpage::references::PageReferences,
+    tables: Option<(&serde_json::Value, &PageSources, TableIdentity)>,
     diags: &mut ScanDiagnostics,
 ) -> Result<()> {
-    let meta = parse_page(value.clone(), identity_mode)
-        .with_context(|| format!("Failed to parse {logical_path} for reference diagnostics"))?;
-    for (node_id, raw_index) in page_reference_sites(logical_path, &meta) {
+    for (node_id, raw_index) in page_reference_sites(logical_path, meta) {
         let (json_path, outcome) = match &raw_index {
             None => (
                 "resPath/path".to_string(),
@@ -570,36 +568,34 @@ pub(crate) fn scan_page_reference_failures(
         }
     }
     let page = logical_path.replace('\\', "/");
-    let references = crate::superpage::references::page_references(&meta);
-    if identity_mode.page_local() {
-        report_tables(&page, value, &meta, &references, identity_mode, diags)?;
+    if let Some((value, sources, identity)) = tables {
+        report_tables(&page, value, meta, references, sources, identity, diags)?;
     }
-    for name in references.unresolved {
+    for name in &references.unresolved {
         diags.record_unresolved_reference(
             crate::output::Location {
                 source_file: Some(logical_path.to_string()),
                 node_id: Some(name.owner.node_id(&page)),
-                json_path: Some(name.json_path),
+                json_path: Some(name.json_path.clone()),
             },
-            name.detail,
+            name.detail.clone(),
         );
     }
     Ok(())
 }
 
 /// 记下页面里指不到表文件的数据源，以及表里没有的列；查过的表文件记为依赖。
-#[cfg(any(test, feature = "cli-local"))]
 fn report_tables(
     page: &str,
     value: &serde_json::Value,
     meta: &crate::superpage::SuperPageMetadata,
     references: &crate::superpage::references::PageReferences,
-    identity_mode: PageIdentityMode<'_>,
+    sources: &PageSources,
+    identity: TableIdentity,
     diags: &mut ScanDiagnostics,
 ) -> Result<()> {
     use crate::superpage::references::{ReferenceTarget, SourceRole};
 
-    let sources = PageSources::resolve(page, meta, references, identity_mode)?;
     let custom_fields = custom_fields(value);
     // 目标列不在表里时的说明
     let missing_column = |target: &ReferenceTarget| match target {
@@ -634,7 +630,7 @@ fn report_tables(
             number.parse::<usize>().is_ok() && meta.sources.iter().any(|other| other.id == *id)
         });
         if let Some((id, _)) = repeated {
-            let node = ModelTarget::embedded(page, &source.id, identity_mode.tables())?;
+            let node = ModelTarget::embedded(page, &source.id, identity)?;
             diags.record_unresolved_reference(
                 location(node.node_id(), "sources"),
                 format!("another data source is also called {id}; names refer to the first one"),
@@ -642,14 +638,14 @@ fn report_tables(
         }
     }
     for problem in &sources.unresolved {
-        let source = ModelTarget::embedded(page, &problem.source, identity_mode.tables())?;
+        let source = ModelTarget::embedded(page, &problem.source, identity)?;
         diags.record_unresolved_reference(
             location(source.node_id(), &problem.json_path),
             problem.detail.clone(),
         );
     }
     for expression in crate::superpage::references::source_expressions(meta) {
-        let source = ModelTarget::embedded(page, &expression.source, identity_mode.tables())?;
+        let source = ModelTarget::embedded(page, &expression.source, identity)?;
         let location = location(source.node_id(), &expression.json_path);
         let targets = expression.references.iter();
         let missing = targets.filter_map(|(_, target)| missing_column(target));
@@ -672,7 +668,9 @@ fn report_tables(
             );
         }
     }
-    diags.referenced_files.extend(sources.consulted);
+    diags
+        .referenced_files
+        .extend(sources.consulted.iter().cloned());
     Ok(())
 }
 
@@ -1491,10 +1489,22 @@ pub fn process_spg_file_in_catalog(
     schema: &crate::graph_schema::GraphSchema,
     catalog: Option<&PageCatalog>,
 ) -> Result<Vec<String>> {
-    let mut guard = SchemaGuard::with_schema(graph, schema, rel_path);
-    // 遮蔽入参：下面的函数体原样使用 `graph`，写入全部经过守卫
-    let graph: &mut dyn GraphWriteStore = &mut guard;
     let meta = parse_page(raw_value, identity_mode)?;
+    process_parsed_page(graph, rel_path, meta, identity_mode, schema, catalog, None)
+}
+
+/// 脚本、诊断和写图共用编号后的同一页。诊断另取编号前的原文核对自定义字段。
+pub(super) fn process_parsed_page(
+    graph: &mut dyn GraphWriteStore,
+    rel_path: &str,
+    meta: crate::superpage::SuperPageMetadata,
+    identity_mode: PageIdentityMode<'_>,
+    schema: &crate::graph_schema::GraphSchema,
+    catalog: Option<&PageCatalog>,
+    diagnostics: Option<(&serde_json::Value, &mut ScanDiagnostics)>,
+) -> Result<Vec<String>> {
+    let mut guard = SchemaGuard::with_schema(graph, schema, rel_path);
+    let graph: &mut dyn GraphWriteStore = &mut guard;
     let component_contexts = collect_component_contexts(&meta.raw);
     let mut node_ids = std::collections::HashSet::new();
 
@@ -1529,6 +1539,17 @@ pub fn process_spg_file_in_catalog(
         Default::default()
     };
     let sources = PageSources::resolve(&page_key, &meta, &references, identity_mode)?;
+    // 按原始引用位置报告，随后才为复制同名列的动作展开隐式列。
+    if let Some((raw, counts)) = diagnostics {
+        scan_page_reference_failures(
+            &meta,
+            rel_path,
+            catalog,
+            &references,
+            Some((raw, &sources, identity_mode.tables())),
+            counts,
+        )?;
+    }
     references.expand_copies(|id| sources.fields_of(id));
     let scope = PageScope {
         page: &page_key,

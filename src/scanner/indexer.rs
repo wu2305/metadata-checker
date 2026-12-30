@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use twox_hash::XxHash64;
 
 use super::spg::PageIdentityMode;
-use super::tbl::process_table_file;
+use super::tbl::process_table_value;
 use super::{
     PageCatalog, process_script_file, process_script_links, process_spg_file_in_catalog,
     process_tbl_file_from_string, process_ui_document,
@@ -23,7 +23,7 @@ use crate::ownership::{
     ContributionKind, EdgeContribution, EntityContribution, FileContributionLedger, ProjectBinding,
 };
 use crate::parsed_content::ParsedContent;
-use crate::scripts::{ScriptFile, ScriptKind, ScriptLinks, ScriptProject};
+use crate::scripts::{ScriptFile, ScriptKind, ScriptProject};
 use crate::source_id::{ProjectRef, SourceId};
 use crate::storage_provider::{DocumentProvider, LocalStorageProvider};
 use crate::ui_sources::{ModelTarget, TableIdentity, UiDocument, UiKind, UiProject};
@@ -143,38 +143,11 @@ pub enum ParsedGraphContent {
 /// 图、再按名字事后改写 ID——局部 source 与同名物理表在临时图里已经塌成同一个
 /// 节点（`path`/`meta` 后写覆盖前写），此后无论怎么转换都只能靠猜。现在的临时
 /// 图里两类实体天然是两个节点，账本只做归属分类，不再做身份猜测。
-fn ledger_from_parsed_content(
+fn ledger_from_graph(
     logical_path: &str,
-    content: &ParsedGraphContent,
-    catalog: &PageCatalog,
+    temporary: StrictFileGraph<'_>,
     project: &UiProject<'_>,
-    script_links: &ScriptLinks,
 ) -> Result<FileContributionLedger> {
-    let identity = PageIdentityMode::InProject(project);
-    let schema = crate::graph_schema::schema();
-    let mut temporary = StrictFileGraph::new(logical_path);
-    match content {
-        ParsedGraphContent::Spg(value) => {
-            process_spg_file_in_catalog(
-                &mut temporary,
-                logical_path,
-                value.clone(),
-                identity,
-                schema,
-                Some(catalog),
-            )?;
-        }
-        ParsedGraphContent::Tbl(text) => {
-            process_table_file(&mut temporary, logical_path, text, identity, schema)?;
-        }
-        ParsedGraphContent::Ui(document) => {
-            process_ui_document(&mut temporary, document)?;
-        }
-        ParsedGraphContent::Script(script) => {
-            process_script_file(&mut temporary, script)?;
-        }
-    }
-    process_script_links(&mut temporary, logical_path, script_links)?;
     let (nodes, edges) = temporary.into_graph().into_ordered_facts();
     let mut ledger = FileContributionLedger::new(logical_path, "");
     ledger.entities.reserve(nodes.len());
@@ -527,67 +500,64 @@ impl FileScanDiagnostics {
     }
 }
 
-/// M58.3 PR1 refix（F2）：计算单个 update 的 per-file 扫描诊断并序列化为
-/// `(logical_path, bytes)` entry，供落库。
-///
-/// 样例的 `source_file` 在 per-file 层面回填为本文件的 logical_path
-/// （样例本就来自该文件，与旧聚合点「首个非空样例胜出」回填语义等价）。
-/// 计数为零的脏 SPG 文件也写 entry：覆盖旧值，正确淘汰已修复文件的计数。
-///
-/// M59-B3：脏 TBL 文件同样写一条**全零** entry。它没有 SPG 那两项计数，但必须
-/// 覆盖同路径上可能残留的 `parse_failed` 标记——文件修好了、这轮解析成功了，
-/// 陈旧标记就得当场消失，否则会一直挂着一条永不退休的警告。
-fn per_file_scan_diagnostic_entry(
-    update: &ParsedGraphUpdate,
-    catalog: &PageCatalog,
-    project: Option<&UiProject<'_>>,
-    script_links: Option<&ScriptLinks>,
-) -> Result<Option<(String, Vec<u8>)>> {
-    let mut counts = match &update.content {
+/// 在编号、移除停用设置之前从原文收集诊断。尤其不能用编号后的页面统计重复 id。
+fn raw_diagnostics(update: &ParsedGraphUpdate) -> super::spg::ScanDiagnostics {
+    match &update.content {
         ParsedGraphContent::Spg(value) => {
-            let mut counts = crate::scanner::spg::scan_raw_counts(value);
-            if let Some(loc) = counts.sample_unrecognized_location.as_mut() {
-                loc.source_file = Some(update.logical_path.clone());
-            }
-            if let Some(loc) = counts.sample_duplicate_location.as_mut() {
-                loc.source_file = Some(update.logical_path.clone());
+            let mut counts = super::spg::scan_raw_counts(value);
+            for location in [
+                &mut counts.sample_unrecognized_location,
+                &mut counts.sample_duplicate_location,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                location.source_file = Some(update.logical_path.clone());
             }
             for occurrence in &mut counts.occurrences {
                 occurrence.location.source_file = Some(update.logical_path.clone());
             }
-            // 跨页引用解析失败：位置已带 source_file，无需回填
-            crate::scanner::spg::scan_page_reference_failures(
-                value,
-                &update.logical_path,
-                Some(catalog),
-                project.map_or(PageIdentityMode::LegacyGlobal, PageIdentityMode::InProject),
-                &mut counts,
-            )?;
             counts
         }
-        ParsedGraphContent::Tbl(text) => {
-            let mut counts = crate::scanner::spg::ScanDiagnostics::collecting();
-            if let Some(project) = project {
-                super::tbl::report_inputs(&update.logical_path, text, project, &mut counts)?;
-            }
-            counts
+        ParsedGraphContent::Ui(document) => super::spg::ScanDiagnostics::for_ui_document(document),
+        ParsedGraphContent::Tbl(_) | ParsedGraphContent::Script(_) => {
+            super::spg::ScanDiagnostics::collecting()
         }
-        ParsedGraphContent::Script(_) => crate::scanner::spg::ScanDiagnostics::collecting(),
-        ParsedGraphContent::Ui(document) => {
-            crate::scanner::spg::ScanDiagnostics::for_ui_document(document)
-        }
-    };
-    if let Some(links) = script_links {
-        counts.add_script_links(&update.logical_path, links);
     }
-    let bytes =
-        serde_json::to_vec(&FileScanDiagnostics::from_scan(&counts)).with_context(|| {
-            format!(
-                "Failed to serialize scanner diagnostics for {}",
-                update.logical_path
-            )
-        })?;
-    Ok(Some((update.logical_path.clone(), bytes)))
+}
+
+/// 计数为零也要写入，修好的文件借此覆盖原先的失败诊断。
+fn per_file_scan_diagnostic_entry(
+    path: &str,
+    counts: &super::spg::ScanDiagnostics,
+) -> Result<ScannerEntry> {
+    let bytes = serde_json::to_vec(&FileScanDiagnostics::from_scan(counts))
+        .with_context(|| format!("Failed to serialize scanner diagnostics for {path}"))?;
+    Ok((path.to_string(), bytes))
+}
+
+/// 旧库按文件增量写图，诊断须在删掉原有节点之前独立完成。
+fn legacy_scan_entry(update: &ParsedGraphUpdate, catalog: &PageCatalog) -> Result<ScannerEntry> {
+    let mut counts = raw_diagnostics(update);
+    if let ParsedGraphContent::Spg(value) = &update.content {
+        let meta =
+            crate::superpage::parse_superpage_from_value(value.clone()).with_context(|| {
+                format!(
+                    "Failed to parse {} for reference diagnostics",
+                    update.logical_path
+                )
+            })?;
+        let references = crate::superpage::references::page_references(&meta);
+        super::spg::scan_page_reference_failures(
+            &meta,
+            &update.logical_path,
+            Some(catalog),
+            &references,
+            None,
+            &mut counts,
+        )?;
+    }
+    per_file_scan_diagnostic_entry(&update.logical_path, &counts)
 }
 
 /// M59-B3：把一次解析失败序列化成 per-file 诊断 entry。
@@ -958,7 +928,7 @@ fn read_contributions(
         match read_contribution(&update, catalog, project, &scripts) {
             Ok((ledger, entry)) => {
                 read.ledgers.push(ledger);
-                read.scanner_entries.extend(entry);
+                read.scanner_entries.push(entry);
                 read.updates.push(update);
             }
             Err(error) => {
@@ -996,22 +966,51 @@ fn read_contribution(
     catalog: &PageCatalog,
     project: &UiProject<'_>,
     scripts: &ScriptProject<'_>,
-) -> Result<(FileContributionLedger, Option<ScannerEntry>)> {
+) -> Result<(FileContributionLedger, ScannerEntry)> {
     let path = &update.logical_path;
+    let mut counts = raw_diagnostics(update);
+    let mut graph = StrictFileGraph::new(path);
+    let schema = crate::graph_schema::schema();
+    let identity = PageIdentityMode::InProject(project);
     let links = match &update.content {
         ParsedGraphContent::Spg(value) => {
             crate::superpage::check_ids(value)
                 .with_context(|| format!("Invalid component or action id in {path}"))?;
             let page = crate::superpage::parse_superpage_with_unique_ids(value.clone())
                 .with_context(|| format!("Failed to parse {path} for script calls"))?;
-            scripts.page_links(path, &page)?
+            let links = scripts.page_links(path, &page)?;
+            super::spg::process_parsed_page(
+                &mut graph,
+                path,
+                page,
+                identity,
+                schema,
+                Some(catalog),
+                Some((value, &mut counts)),
+            )?;
+            links
         }
-        ParsedGraphContent::Tbl(text) => scripts.table_links(path, text)?,
-        ParsedGraphContent::Ui(document) => scripts.ui_links(document)?,
-        ParsedGraphContent::Script(script) => scripts.import_links(script)?,
+        ParsedGraphContent::Tbl(text) => {
+            let raw = super::tbl::parse_table_metadata(path, text)?;
+            let links = scripts.table_links_from_value(path, &raw)?;
+            process_table_value(&mut graph, path, raw, identity, schema, Some(&mut counts))?;
+            links
+        }
+        ParsedGraphContent::Ui(document) => {
+            let links = scripts.ui_links(document)?;
+            process_ui_document(&mut graph, document)?;
+            links
+        }
+        ParsedGraphContent::Script(script) => {
+            let links = scripts.import_links(script)?;
+            process_script_file(&mut graph, script)?;
+            links
+        }
     };
-    let entry = per_file_scan_diagnostic_entry(update, catalog, Some(project), Some(&links))?;
-    let mut ledger = ledger_from_parsed_content(path, &update.content, catalog, project, &links)?;
+    counts.add_script_links(path, &links);
+    process_script_links(&mut graph, path, &links)?;
+    let entry = per_file_scan_diagnostic_entry(path, &counts)?;
+    let mut ledger = ledger_from_graph(path, graph, project)?;
     ledger.revision = update.file_hash.clone();
     Ok((ledger, entry))
 }
@@ -1910,7 +1909,7 @@ impl ProjectIndexer {
                 let source =
                     SourceId::from_local_path(ProjectRef::new("default"), path, Some(project_dir))
                         .with_context(|| format!("Failed to build SourceId for {}", rel))?;
-                let parsed = ParsedContent::from_bytes(source, content_bytes.clone());
+                let parsed = ParsedContent::from_bytes(source, content_bytes);
                 let raw_value = parsed
                     .json()
                     .with_context(|| format!("Failed to parse JSON for {}", rel))
@@ -1921,8 +1920,10 @@ impl ProjectIndexer {
                         }
                         Ok(value)
                     });
+                // 释放解析缓存的强引用，通常可以直接移交 JSON 所有权。
+                drop(parsed);
                 match raw_value {
-                    Ok(value) => ParsedGraphContent::Spg((*value).clone()),
+                    Ok(value) => ParsedGraphContent::Spg(std::sync::Arc::unwrap_or_clone(value)),
                     // 绑定项目的图里，一个写坏的页面不该让其余页面都建不成
                     Err(err) if project_binding.is_some() => {
                         failures.push(ParseFailure {
@@ -1937,7 +1938,7 @@ impl ProjectIndexer {
                 // M59-B3：这里是**唯一**能把「读不出来」和「模型不存在」分开的地方。
                 // 过了这一关才允许动候选图；`from_utf8_lossy` 会把坏字节抹成 U+FFFD
                 // 再一路当成合法内容走下去，所以必须用严格版。
-                let text = match String::from_utf8(content_bytes.clone()) {
+                let text = match String::from_utf8(content_bytes) {
                     Ok(text) => text,
                     Err(err) => {
                         failures.push(ParseFailure {
@@ -2450,9 +2451,7 @@ impl ProjectIndexer {
             } else {
                 let mut scanner_entries = Vec::new();
                 for update in &updates {
-                    scanner_entries.extend(per_file_scan_diagnostic_entry(
-                        update, &catalog, None, None,
-                    )?);
+                    scanner_entries.push(legacy_scan_entry(update, &catalog)?);
                 }
                 for failure in &parse_failures {
                     scanner_entries.push(parse_failure_diagnostic_entry(failure, None)?);
@@ -2965,9 +2964,7 @@ impl ProjectIndexer {
         } else {
             let mut scanner_entries = Vec::new();
             for update in &updates {
-                scanner_entries.extend(per_file_scan_diagnostic_entry(
-                    update, &catalog, None, None,
-                )?);
+                scanner_entries.push(legacy_scan_entry(update, &catalog)?);
             }
             for failure in &parse_failures {
                 scanner_entries.push(parse_failure_diagnostic_entry(failure, None)?);

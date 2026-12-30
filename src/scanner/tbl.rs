@@ -5,8 +5,6 @@ use crate::graph::{EdgeType, NodeType};
 use crate::graph_identity::{NodeIdKind, database_table_id, global_node_id};
 use crate::graph_store::GraphWriteStore;
 use crate::graph_write_guard::SchemaGuard;
-#[cfg(feature = "cli-local")]
-use crate::ui_sources::UiProject;
 use crate::ui_sources::{FlowInput, ModelTarget, TableIdentity, columns, flow, flow_inputs};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
@@ -43,26 +41,39 @@ pub fn process_tbl_file_with_schema(
     content: &str,
     schema: &crate::graph_schema::GraphSchema,
 ) -> Result<Vec<String>> {
-    let identity = PageIdentityMode::LegacyGlobal;
-    process_table_file(graph, rel_path, content, identity, schema)
+    let raw = parse_table_metadata(rel_path, content)?;
+    process_table_value(
+        graph,
+        rel_path,
+        raw,
+        PageIdentityMode::LegacyGlobal,
+        schema,
+        None,
+    )
 }
 
-/// 按指定身份模式处理一个表文件；写入校验同 [`process_tbl_file_with_schema`]。
-pub(super) fn process_table_file(
+/// 建边、诊断共用一份原始数据流。合并度量会改变原字段的位置，解析须在合并之前完成。
+pub(super) fn process_table_value(
     graph: &mut dyn GraphWriteStore,
     rel_path: &str,
-    content: &str,
+    raw: serde_json::Value,
     identity: PageIdentityMode<'_>,
     schema: &crate::graph_schema::GraphSchema,
+    mut diagnostics: Option<&mut super::spg::ScanDiagnostics>,
 ) -> Result<Vec<String>> {
     let mut guard = SchemaGuard::with_schema(graph, schema, rel_path);
     // 遮蔽入参：下面的函数体原样使用 `graph`，写入全部经过守卫
     let graph: &mut dyn GraphWriteStore = &mut guard;
     let mut node_ids = std::collections::HashSet::new();
     // 度量并入 `dimensions`：下文凡是读 `dimensions` 的地方拿到的都是全部字段
-    let value = crate::tbl_single::with_all_fields(parse_table_metadata(rel_path, content)?);
-
     let own = ModelTarget::table(rel_path, identity.tables())?;
+    let logic = match identity {
+        PageIdentityMode::InProject(project) => {
+            Some(flow::parse(project, &own.path, &own, &raw, "")?)
+        }
+        PageIdentityMode::LegacyGlobal => None,
+    };
+    let value = crate::tbl_single::with_all_fields(raw);
 
     // 在首次写入前校验所有会生成全局身份的输入，避免后续字段失败留下半份图。
     validate_table_identities(&value, &own)?;
@@ -414,7 +425,23 @@ pub(super) fn process_table_file(
 
     // 数据流读取的表。指不到表文件的不建边，由扫描诊断报告。
     for (input, outcome) in input_tables(rel_path, &value, identity) {
-        let Ok(table) = outcome? else {
+        let outcome = outcome?;
+        if let (PageIdentityMode::InProject(project), Some(diags)) =
+            (identity, diagnostics.as_deref_mut())
+        {
+            if let Ok(path) = project.resolve_path(rel_path, input.reference) {
+                diags.referenced_files.insert(path);
+            }
+            if let Err(problem) = &outcome {
+                let location = crate::output::Location {
+                    source_file: Some(rel_path.to_string()),
+                    node_id: Some(own.node_id()),
+                    json_path: Some(input.json_path.clone()),
+                };
+                diags.record_unresolved_reference(location, problem.clone());
+            }
+        }
+        let Ok(table) = outcome else {
             continue;
         };
         let table_path = match identity {
@@ -440,10 +467,19 @@ pub(super) fn process_table_file(
         )?;
     }
 
-    if let PageIdentityMode::InProject(project) = identity {
-        let original = parse_table_metadata(rel_path, content)?;
-        let logic = flow::parse(project, &own.path, &own, &original, "")?;
+    if let Some(logic) = logic {
         node_ids.extend(super::flow::write_flow_logic(graph, &own, &logic)?);
+        if let Some(diags) = diagnostics {
+            for unresolved in logic.unresolved {
+                let location = crate::output::Location {
+                    source_file: Some(rel_path.to_string()),
+                    node_id: Some(own.node_id()),
+                    json_path: Some(unresolved.json_path),
+                };
+                diags.record_unresolved_reference(location, unresolved.detail);
+            }
+            diags.referenced_files.extend(logic.consulted);
+        }
     }
 
     // FileState.node_ids 落库口径要求跨后端字节一致：HashSet 枚举序依赖
@@ -540,42 +576,6 @@ fn table_settings(value: &serde_json::Value) -> serde_json::Map<String, serde_js
         }
     }
     settings
-}
-
-/// 指不到表文件的输入，以及查过的表文件（含不存在的）。
-#[cfg(feature = "cli-local")]
-pub(super) fn report_inputs(
-    rel_path: &str,
-    content: &str,
-    project: &UiProject<'_>,
-    diags: &mut super::spg::ScanDiagnostics,
-) -> Result<()> {
-    let value = parse_table_metadata(rel_path, content)?;
-    let own = ModelTarget::table(rel_path, project.identity())?;
-    for (input, outcome) in input_tables(rel_path, &value, PageIdentityMode::InProject(project)) {
-        if let Ok(path) = project.resolve_path(rel_path, input.reference) {
-            diags.referenced_files.insert(path);
-        }
-        if let Err(problem) = outcome? {
-            let location = crate::output::Location {
-                source_file: Some(rel_path.to_string()),
-                node_id: Some(own.node_id()),
-                json_path: Some(input.json_path),
-            };
-            diags.record_unresolved_reference(location, problem);
-        }
-    }
-    let logic = flow::parse(project, &own.path, &own, &value, "")?;
-    for unresolved in logic.unresolved {
-        let location = crate::output::Location {
-            source_file: Some(rel_path.to_string()),
-            node_id: Some(own.node_id()),
-            json_path: Some(unresolved.json_path),
-        };
-        diags.record_unresolved_reference(location, unresolved.detail);
-    }
-    diags.referenced_files.extend(logic.consulted);
-    Ok(())
 }
 
 /// 表文件的数据所在的数据库表。它是另一个对象：可以同名，也可以由几个表文件共用。

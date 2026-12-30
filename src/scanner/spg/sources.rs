@@ -68,7 +68,7 @@ type OptionTables = HashMap<(String, String), Result<Arc<ModelFields>, String>>;
 type DimensionColumns = HashMap<ReferenceTarget, Vec<(Arc<ModelFields>, String)>>;
 
 #[derive(Default)]
-pub(super) struct PageSources {
+pub(in crate::scanner) struct PageSources {
     tables: HashMap<String, SourceTable>,
     flows: HashMap<String, EmbeddedFlow>,
     pub(super) unresolved: Vec<UnresolvedTable>,
