@@ -852,6 +852,14 @@ impl GrafeoGraphStore {
         self.ownership_enabled.then_some(&self.ownership_ledgers)
     }
 
+    /// 仅供独占候选图的扫描器取走账本。成功时必须整份放回，失败时丢弃候选。
+    pub(crate) fn take_scan_ledgers(
+        &mut self,
+    ) -> Option<std::collections::BTreeMap<String, FileContributionLedger>> {
+        self.ownership_enabled
+            .then(|| std::mem::take(&mut self.ownership_ledgers))
+    }
+
     /// 当前句柄打开时核验的项目绑定；未绑定为 `None`。
     pub fn project_binding(&self) -> Option<&ProjectBinding> {
         self.project_binding.as_ref()

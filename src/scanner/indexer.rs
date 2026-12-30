@@ -253,11 +253,8 @@ fn ledger_from_graph(
 /// grafeo 走同一份代码。之前这是 `GraphDB` 具体 API，`.grafeo` 上的 ownership
 /// 扫描只能在入口 bail 掉（`GRAPH_BACKEND_UNSUPPORTED`）。
 ///
-/// 图与账本共用扫描后端的**同一次借用**（`IndexScanStore` 上同时有
-/// `GraphStore` 与 `OwnershipStore`）：重建要清空整图再由账本派生，账本回写
-/// 必须落在同一个句柄上。把它拆成两个 `&mut dyn` 参数在 Rust 里就是二次可变
-/// 借用，直接编译不过；而把账本拆成独立参数又会让「重建用的图」和「回写到的
-/// 句柄」有分叉的可能。用一次借用，中间态最小。
+/// 扫描器独占候选图，在同一后端上移出旧账本，合并且核验后整份放回。
+/// 出错直接丢弃候选，不能把缺少账本的中间状态交给持久化调用方。
 ///
 /// 账本重建**永远是全量**语义：`rebuild_graph_from_ledgers` 由全部账本重新派生
 /// 整张图，不在其中的内容一律删掉（Grafeo 只写差异，结果相同）。因此图里不会有账本之外的
@@ -267,12 +264,6 @@ fn ledger_from_graph(
 /// 无事务边界（grafeo）：写图是逐条提交的，没有包进引擎事务，
 /// 写图途中崩溃会留下半新的图而账本未动；候选文件不会生效，正在使用的图库不受影响。
 ///
-/// 这里**没有**自动收敛保证，边界要写清楚：`file_states` 是在重建之后才随
-/// `persist_index` 落盘的。若清图/重建中途失败、或 `persist_index` 失败，
-/// 而源文件自上次成功扫描以来没有再变，下一轮 `diff_file_states` 会对全部
-/// 文件走 no-op 出口（既不进重建分支、也不重算账本），因此**不会**自动重建；
-/// 只有源文件再次变脏、或走强制重建，图与账本才会收敛。彻底的崩溃恢复与按
-/// `origin_file` 的孤儿 GC 不在本包范围（P2-4）。
 fn apply_ownership_changes(
     store: &mut dyn IndexScanStore,
     mut ledgers: BTreeMap<String, FileContributionLedger>,
@@ -329,11 +320,7 @@ fn apply_ownership_changes(
             (update.logical_path.clone(), node_ids)
         })
         .collect();
-    // 账本回写必须在图重建之后：重建失败时账本保持旧值，不会出现「账本新、
-    // 图旧」。但**不要**把这里读成「下一轮会自动修好」：见函数文档的无事务边界
-    // 一节——源文件不再变脏时下一轮是 no-op，图可能一直停在半新状态，直到
-    // 源文件再次变脏或强制重建。redb 有事务、grafeo 没有，这条差异本包不动；
-    // 崩溃恢复与补偿留给 P2-4。
+    // 只有图重建与核验都完成，才允许把整份新账本交给后端。
     store.replace_ownership_ledgers(ledgers)?;
     Ok((node_ids, conflicts))
 }
@@ -1403,7 +1390,8 @@ fn copy_grafeo_database(source: &Path, destination: &Path) -> Result<()> {
 /// 各自分给不同的 trait 对象。
 enum ScanBackend {
     Redb(GraphDB),
-    #[cfg(feature = "grafeo-store")]
+    // 生产路径只接受候选库。负例测试保留直接写活动库的拒绝分支。
+    #[cfg(all(feature = "grafeo-store", test))]
     Grafeo(crate::graph_grafeo::GrafeoGraphStore),
     #[cfg(feature = "grafeo-store")]
     GrafeoCandidate {
@@ -1642,10 +1630,21 @@ impl ScanBackend {
     fn store(&mut self) -> &mut dyn IndexScanStore {
         match self {
             Self::Redb(graph) => graph,
-            #[cfg(feature = "grafeo-store")]
+            #[cfg(all(feature = "grafeo-store", test))]
             Self::Grafeo(store) => store,
             #[cfg(feature = "grafeo-store")]
             Self::GrafeoCandidate { store, .. } => store,
+        }
+    }
+
+    /// 从独占的候选中取走旧账本，避免为一个小改动复制所有未改文件及其边。
+    fn take_scan_ledgers(&mut self) -> Option<BTreeMap<String, FileContributionLedger>> {
+        match self {
+            Self::Redb(graph) => graph.take_scan_ledgers(),
+            #[cfg(all(feature = "grafeo-store", test))]
+            Self::Grafeo(_) => None,
+            #[cfg(feature = "grafeo-store")]
+            Self::GrafeoCandidate { store, .. } => store.take_scan_ledgers(),
         }
     }
 
@@ -1657,7 +1656,7 @@ impl ScanBackend {
     fn persist_commit(&mut self, commit: IndexCommit) -> Result<IndexReport> {
         match self {
             Self::Redb(graph) => ProjectIndexer::persist_index(graph, commit),
-            #[cfg(feature = "grafeo-store")]
+            #[cfg(all(feature = "grafeo-store", test))]
             Self::Grafeo(_) => Err(anyhow!(
                 "GRAPH_COMMIT_UNAVAILABLE: Grafeo scanner requires candidate staging; direct active persist disabled"
             )),
@@ -1679,32 +1678,15 @@ impl ScanBackend {
     #[cfg(feature = "grafeo-store")]
     fn publish_generation(
         self,
-        commit: &IndexCommit,
+        commit: IndexCommit,
         ownership_conflicts: &[crate::ownership::OwnershipConflict],
     ) -> Result<()> {
         match self {
             Self::Redb(_) => Ok(()),
-            Self::Grafeo(store) => {
-                let db_path = store.database_path().ok_or_else(|| {
-                    anyhow!("GRAPH_COMMIT_UNAVAILABLE: Grafeo database path is not available")
-                })?;
-                let ledgers = store.ownership_ledgers().ok_or_else(|| {
-                    anyhow!("GRAPH_COMMIT_UNAVAILABLE: Grafeo ownership ledger is not enabled")
-                })?;
-                let ledger_digest =
-                    crate::grafeo_generation::grafeo_ownership_ledger_digest(ledgers)
-                        .map_err(|err| anyhow!("{err}"))?;
-                crate::grafeo_generation::write_existing_grafeo_manifest(
-                    db_path,
-                    commit,
-                    Some(ledger_digest),
-                    ownership_conflicts,
-                    None,
-                    None,
-                )
-                .map_err(|err| anyhow!("{err}"))?;
-                Ok(())
-            }
+            #[cfg(test)]
+            Self::Grafeo(_) => Err(anyhow!(
+                "GRAPH_COMMIT_UNAVAILABLE: Grafeo publication requires candidate staging"
+            )),
             Self::GrafeoCandidate {
                 store,
                 pointer,
@@ -1725,11 +1707,10 @@ impl ScanBackend {
                 let persisted_diagnostics = store
                     .load_scanner_diagnostic_entries()
                     .map_err(|err| anyhow!("{err}"))?;
-                let persisted_conflicts = crate::ownership::ledger_definition_conflicts(ledgers);
                 let binding = store.project_binding().cloned().ok_or_else(|| {
                     anyhow!("GRAPH_PROJECT_BINDING_REQUIRED: missing candidate binding")
                 })?;
-                let mut manifest_commit = commit.clone();
+                let mut manifest_commit = commit;
                 manifest_commit.scanner_entries = persisted_diagnostics;
                 manifest_commit.scanner_deleted_paths.clear();
                 store
@@ -1763,7 +1744,7 @@ impl ScanBackend {
                     &candidate.path,
                     &manifest_commit,
                     Some(ledger_digest),
-                    &persisted_conflicts,
+                    ownership_conflicts,
                     identity,
                     Some(unix_millis(opened_at)),
                 )
@@ -2632,24 +2613,20 @@ impl ProjectIndexer {
             // 是「按脏文件增量删除 + 重写」。两条路径都在同一个后端句柄上跑，
             // redb / grafeo 共用这里的分支（M59 S2 P2-2 之前只能走 redb）。
             let ownership_applied = if ownership_enabled {
-                // 账本的读与写共用扫描后端这一次借用：重建要在同一个句柄上
-                // 「先清图、再回写账本」，拆成两个 trait 对象会变成二次可变借用。
-                let store = backend.store();
                 // `ownership_enabled == true` 时账本是**必需**的：拿到 `None`
                 // 说明句柄的 ownership 状态与调用方判断不一致（句柄被降级、
                 // 或换成了不带账本的后端）。此时若按 `unwrap_or_default()`
                 // 当成空账本往下走，本轮的「全量重建」会拿一份空账本把整张图
                 // 派生为空——静默清库。宁可显式报错。
-                let ledgers = store
-                    .ownership_ledgers()
+                let ledgers = backend
+                    .take_scan_ledgers()
                     .ok_or_else(|| {
                         anyhow!(
                             "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership 扫描要求句柄持有来源账本，但当前后端未启用 ownership"
                         )
-                    })?
-                    .clone();
+                    })?;
                 let (parsed_nodes, conflicts) = apply_ownership_changes(
-                    store,
+                    backend.store(),
                     ledgers,
                     contributions,
                     &updates,
@@ -2806,7 +2783,7 @@ impl ProjectIndexer {
             let edge_count = backend.store().edge_count().map_err(|e| anyhow!("{e}"))?;
             #[cfg(feature = "grafeo-store")]
             if backend.requires_generation_manifest() {
-                backend.publish_generation(&commit, &ownership_conflicts)?;
+                backend.publish_generation(commit, &ownership_conflicts)?;
             }
             return Ok(crate::scanner::IndexReportWithDiagnostics {
                 report,
@@ -2855,7 +2832,7 @@ impl ProjectIndexer {
                 scanner_entries,
                 scanner_deleted_paths: Vec::new(),
             };
-            backend.publish_generation(&commit, &conflicts)?;
+            backend.publish_generation(commit, &conflicts)?;
         }
         Ok(report)
     }
@@ -3146,13 +3123,12 @@ impl ProjectIndexer {
             // 与 `scan_store_body` 同一道判据：ownership 开启而没有账本是状态
             // 异常，按空账本往下走会把候选图重建为空（见那边的注释）。
             let ledgers = graph
-                .ownership_ledgers()
+                .take_scan_ledgers()
                 .ok_or_else(|| {
                     anyhow!(
                         "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership 扫描要求句柄持有来源账本，但当前后端未启用 ownership"
                     )
-                })?
-                .clone();
+                })?;
             // M59-2：来源冲突随候选更新透出（不再丢弃）——调用方（diff-refresh
             // 编排器）据此把冲突写进诊断与 runtime 状态，使冲突在查询侧可见。
             // prepare 分支同样走账本契约（`OwnershipStore`），只是候选图是
@@ -3674,7 +3650,7 @@ mod tests {
             .persist_commit(commit.clone())
             .expect("persist candidate");
         backend
-            .publish_generation(&commit, &[])
+            .publish_generation(commit, &[])
             .expect("activate complete candidate");
 
         let pointer = crate::grafeo_generation::ActivePointer::for_database(&db_path);

@@ -1588,16 +1588,10 @@ impl GraphDB {
             self.ownership_enabled,
             "GRAPH_OWNERSHIP_SCHEMA_STALE: ownership ledger requires an ownership-bound graph"
         );
-        let binding = self
-            .project_binding
+        self.project_binding
             .as_ref()
             .context("ownership graph missing project binding")?;
-        let snapshot = OwnershipLedgerSnapshot {
-            schema_version: OWNERSHIP_LEDGER_VERSION,
-            project_binding: binding.as_str().to_string(),
-            files: ledgers.clone(),
-        };
-        snapshot.validate(binding)?;
+        OwnershipLedgerSnapshot::validate_files(&ledgers)?;
         self.ownership_ledgers = ledgers;
         self.ownership_dirty = true;
         Ok(())
@@ -1608,6 +1602,14 @@ impl GraphDB {
         &self,
     ) -> Option<&std::collections::BTreeMap<String, FileContributionLedger>> {
         self.ownership_enabled.then_some(&self.ownership_ledgers)
+    }
+
+    /// 仅供独占候选图的扫描器取走账本。成功时必须整份放回，失败时丢弃候选。
+    pub(crate) fn take_scan_ledgers(
+        &mut self,
+    ) -> Option<std::collections::BTreeMap<String, FileContributionLedger>> {
+        self.ownership_enabled
+            .then(|| std::mem::take(&mut self.ownership_ledgers))
     }
 
     /// 当前句柄打开时核验的项目绑定；未绑定为 None。
@@ -1859,24 +1861,14 @@ impl GraphDB {
         }
 
         if self.ownership_enabled && self.ownership_dirty {
-            let snapshot = OwnershipLedgerSnapshot {
-                schema_version: OWNERSHIP_LEDGER_VERSION,
-                project_binding: self
-                    .project_binding
-                    .as_ref()
-                    .context("ownership graph missing project binding")?
-                    .as_str()
-                    .to_string(),
-                files: self.ownership_ledgers.clone(),
-            };
-            snapshot.validate(
-                self.project_binding
-                    .as_ref()
-                    .context("ownership graph missing project binding")?,
-            )?;
+            // 事务开头已对照磁盘验证归属及版本，此处直接校验要写入的账本。
+            self.project_binding
+                .as_ref()
+                .context("ownership graph missing project binding")?;
+            OwnershipLedgerSnapshot::validate_files(&self.ownership_ledgers)?;
             let mut ledger_table = write_txn.open_table(OWNERSHIP_LEDGER_TABLE)?;
             ledger_table.retain(|_, _| false)?;
-            for (path, ledger) in &snapshot.files {
+            for (path, ledger) in &self.ownership_ledgers {
                 let bytes = serde_json::to_vec(ledger)
                     .with_context(|| format!("Failed to serialize ownership ledger {path}"))?;
                 bytes_written += (path.len() + bytes.len()) as u64;

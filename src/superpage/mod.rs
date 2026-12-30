@@ -27,7 +27,7 @@ pub use types::*;
 
 /// 从已解析的 JSON Value 构建 SuperPageMetadata
 pub fn parse_superpage_from_value(raw_value: serde_json::Value) -> Result<SuperPageMetadata> {
-    let raw: RawSuperPage = serde_json::from_value(raw_value.clone())
+    let raw: RawSuperPage = serde::Deserialize::deserialize(&raw_value)
         .with_context(|| "Failed to parse JSON as RawSuperPage")?;
 
     let mut meta = SuperPageMetadata {
@@ -428,7 +428,7 @@ fn extract_child_components(
         };
         for item in items {
             // 读不懂的元素不能悄悄跳过：引用解析按原文遍历，会找到没有主人的动作
-            let child = serde_json::from_value::<RawComponent>(item.clone())
+            let child: RawComponent = serde::Deserialize::deserialize(item)
                 .with_context(|| format!("Failed to parse a component in {key}"))?;
             extract_components(&child, parent_id.clone(), components, expressions)?;
         }
