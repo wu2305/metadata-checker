@@ -525,6 +525,15 @@ pub(crate) fn active_candidate_with_manifest(
 #[cfg(feature = "grafeo-store")]
 use crate::ownership::ProjectBinding;
 
+/// 候选与清单共用的文件名，不含扩展名。库名本身也可以包含 .candidate-。
+#[cfg(feature = "grafeo-store")]
+fn generation_stem(stem: &str, prefix: &str) -> bool {
+    let Some((pid, nonce)) = stem.strip_prefix(prefix).and_then(|s| s.split_once('-')) else {
+        return false;
+    };
+    pid.parse::<u32>().is_ok() && nonce.parse::<u128>().is_ok()
+}
+
 #[cfg(feature = "grafeo-store")]
 impl ActivePointer {
     /// 逻辑库的绑定不随代切换。丢失或损坏的指针和候选不能用来证明归属。
@@ -579,7 +588,19 @@ impl ActivePointer {
             self.path.file_stem().unwrap_or_default().to_string_lossy()
         );
         for entry in fs::read_dir(parent)? {
-            if entry?.file_name().to_string_lossy().starts_with(&prefix) {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            // 另一个逻辑库可能与此库同前缀。空文件本身也不能证明曾经发布过；
+            // 有清单时即使候选已清空或丢失，仍然保留现场。
+            if name
+                .strip_suffix(".manifest.json")
+                .is_some_and(|s| generation_stem(s, &prefix))
+                || (name
+                    .strip_suffix(".grafeo")
+                    .is_some_and(|s| generation_stem(s, &prefix))
+                    && entry.metadata()?.len() > 0)
+            {
                 return Ok(true);
             }
         }
@@ -685,14 +706,9 @@ pub(crate) fn remove_superseded_generations(
         let Some(name) = candidate.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let suffix = name
-            .strip_prefix(&prefix)
-            .and_then(|s| s.strip_suffix(".grafeo"));
-        let Some((pid, nonce)) = suffix.and_then(|s| s.split_once('-')) else {
-            continue;
-        };
-        if pid.parse::<u32>().is_err()
-            || nonce.parse::<u128>().is_err()
+        if !name
+            .strip_suffix(".grafeo")
+            .is_some_and(|s| generation_stem(s, &prefix))
             || candidate.file_name() == active.file_name()
             || !candidate.is_file()
         {
