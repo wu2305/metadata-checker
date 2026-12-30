@@ -1,6 +1,6 @@
 //! Grafeo 图存储实现（M59-3 C1）
 //!
-//! 只走 grafeo 的直写/直读 API（`create_node_with_props`、`create_edge_with_props`、
+//! 只走 grafeo 的直写/直读 API（`batch_create_nodes_with_props`、`batch_create_edges`、
 //! `get_neighbors_outgoing/incoming`、`delete_node/delete_edge`），写入与读取路径上
 //! 没有任何查询语言。依据是 M59 的 grafeo spike 实测：逐条 Cypher 导入 90,400 节点
 //! 要 287.75s，同一批数据走直写 API 是 4.71s；而无属性索引的
@@ -41,10 +41,14 @@ use crate::ownership::{
     FileContributionLedger, OWNERSHIP_SCHEMA_VERSION, OwnershipConflict, OwnershipLedgerSnapshot,
     PROJECT_BINDING_SCHEMA_VERSION, ProjectBinding,
 };
+use grafeo::database::BatchEdge;
 use grafeo::{Config, GrafeoDB, NodeId, Role, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// 限制单次构建给引擎的属性副本数。发布仍以整份校验过的候选库为单位。
+const INSERT_BATCH: usize = 512;
 
 /// 所有项目节点共用的标签。
 ///
@@ -1617,15 +1621,108 @@ impl GrafeoGraphStore {
         self.seen_edges.retain(|fact| !facts.contains(fact));
         Ok(())
     }
+
+    /// 调用者已排除更新或同批同名节点。Grafeo 按输入顺序返回新 id。
+    fn insert_nodes(&mut self, nodes: &[&Node]) -> GraphStoreResult<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let mut rows = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let properties = [
+                (PROP_ID, Value::from(node.id.as_str())),
+                (
+                    PROP_NODE_TYPE,
+                    Value::from(enum_name(&node.node_type)?.as_str()),
+                ),
+                (PROP_PATH, Value::from(node.path.as_str())),
+                (PROP_NAME, Value::from(node.name.as_str())),
+                (PROP_META, meta_to_text(node.meta.as_ref())?),
+                (PROP_ORIGIN_FILE, optional_text(node.origin_file.as_deref())),
+            ];
+            rows.push(
+                properties
+                    .into_iter()
+                    .map(|(key, v)| (key.into(), v))
+                    .collect(),
+            );
+        }
+        let created = self
+            .db
+            .session()
+            .batch_create_nodes_with_props(LABEL_NODE, rows)
+            .map_err(write_failed(format_args!(
+                "从 {} 开始建 {} 个节点",
+                nodes[0].id,
+                nodes.len()
+            )))?;
+        if created.len() != nodes.len() {
+            return Err(GraphStoreError::WriteFailed {
+                reason: format!("建 {} 个节点，返回 {} 个编号", nodes.len(), created.len()),
+            });
+        }
+        for (node, id) in nodes.iter().zip(created) {
+            self.node_ids.insert(node.id.clone(), id);
+            self.dirty_nodes.insert(node.id.clone());
+            self.removed_nodes.remove(&node.id);
+        }
+        Ok(())
+    }
+
+    /// 先检查整批端点，属性、路径或来源不同的平行边各自保留。成功后才登记去重键。
+    fn insert_edges(&mut self, edges: &[&Edge]) -> GraphStoreResult<()> {
+        let mut batch = Vec::with_capacity(edges.len());
+        let mut pending = EdgeSet::default();
+        for &edge in edges {
+            if self.seen_edges.contains(edge) || !pending.insert(edge) {
+                continue;
+            }
+            let source = self.node_ids.get(&edge.from).copied().ok_or_else(|| {
+                GraphStoreError::NotFound {
+                    resource: format!("edge source node {}", edge.from),
+                }
+            })?;
+            let target =
+                self.node_ids
+                    .get(&edge.to)
+                    .copied()
+                    .ok_or_else(|| GraphStoreError::NotFound {
+                        resource: format!("edge target node {}", edge.to),
+                    })?;
+            batch.push(
+                BatchEdge::new(source, target, enum_name(&edge.edge_type)?).with_properties([
+                    (PROP_FIELD_PATH, optional_text(edge.field_path.as_deref())),
+                    (PROP_META, meta_to_text(edge.meta.as_ref())?),
+                    (PROP_ORIGIN_FILE, optional_text(edge.origin_file.as_deref())),
+                ]),
+            );
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let created = self
+            .db
+            .session()
+            .batch_create_edges(batch)
+            .map_err(write_failed(format_args!(
+                "从 {} 开始建 {} 条边",
+                edges[0].from,
+                pending.len()
+            )))?;
+        if created.len() != pending.len() {
+            return Err(GraphStoreError::WriteFailed {
+                reason: format!("建 {} 条边，返回 {} 个编号", pending.len(), created.len()),
+            });
+        }
+        self.seen_edges.extend(pending.into_iter().cloned());
+        Ok(())
+    }
 }
 
 impl GraphWriteStore for GrafeoGraphStore {
     fn upsert_node(&mut self, node: Node) -> GraphStoreResult<()> {
-        let session = self.db.session();
-        let node_type = enum_name(&node.node_type)?;
-        let meta_text = meta_to_text(node.meta.as_ref())?;
-
         if let Some(&existing) = self.node_ids.get(&node.id) {
+            let session = self.db.session();
             // 共享的 meta 合并规则：无 meta 的写入不抹掉既有 meta，
             // 占位类型不降级已确认类型。与 memory/redb 调的是同一份函数。
             let previous = session
@@ -1644,68 +1741,11 @@ impl GraphWriteStore for GrafeoGraphStore {
             return Ok(());
         }
 
-        let created = session
-            .create_node_with_props(
-                &[LABEL_NODE],
-                [
-                    (PROP_ID, Value::from(node.id.as_str())),
-                    (PROP_NODE_TYPE, Value::from(node_type.as_str())),
-                    (PROP_PATH, Value::from(node.path.as_str())),
-                    (PROP_NAME, Value::from(node.name.as_str())),
-                    (PROP_META, meta_text),
-                    (PROP_ORIGIN_FILE, optional_text(node.origin_file.as_deref())),
-                ],
-            )
-            .map_err(|err| GraphStoreError::WriteFailed {
-                reason: format!("建节点 {} 失败：{err}", node.id),
-            })?;
-        self.node_ids.insert(node.id.clone(), created);
-        self.dirty_nodes.insert(node.id.clone());
-        self.removed_nodes.remove(&node.id);
-        Ok(())
+        self.insert_nodes(&[&node])
     }
 
     fn add_edge(&mut self, edge: Edge) -> GraphStoreResult<()> {
-        // Missing endpoints are a hard error; silently dropping edges loses source facts.
-        // Do not create placeholder nodes here.
-        let src =
-            self.node_ids
-                .get(&edge.from)
-                .copied()
-                .ok_or_else(|| GraphStoreError::NotFound {
-                    resource: format!("edge source node {}", edge.from),
-                })?;
-        let dst =
-            self.node_ids
-                .get(&edge.to)
-                .copied()
-                .ok_or_else(|| GraphStoreError::NotFound {
-                    resource: format!("edge target node {}", edge.to),
-                })?;
-        // 按完整事实去重：关系相同但 field_path / meta / 来源不同的是不同事实。
-        if self.seen_edges.contains(&edge) {
-            return Ok(());
-        }
-
-        let edge_type = enum_name(&edge.edge_type)?;
-        self.db
-            .session()
-            .create_edge_with_props(
-                src,
-                dst,
-                &edge_type,
-                [
-                    (PROP_FIELD_PATH, optional_text(edge.field_path.as_deref())),
-                    (PROP_META, meta_to_text(edge.meta.as_ref())?),
-                    (PROP_ORIGIN_FILE, optional_text(edge.origin_file.as_deref())),
-                ],
-            )
-            .map_err(|err| GraphStoreError::WriteFailed {
-                reason: format!("建边 {} -> {} 失败：{err}", edge.from, edge.to),
-            })?;
-        // 落库成功后才登记去重键：create_edge 失败时提前登记会把重试当重复静默丢弃。
-        self.seen_edges.insert(edge);
-        Ok(())
+        self.insert_edges(&[&edge])
     }
 
     fn remove_nodes_by_ids(&mut self, node_ids: &[String]) -> GraphStoreResult<()> {
@@ -1772,12 +1812,20 @@ impl GraphWriteStore for GrafeoGraphStore {
             }
         }
 
-        for node in nodes {
-            match self.get_node(&node.id)? {
-                None => self.upsert_node(node.clone().into_owned())?,
-                Some(current) if current == **node => {}
-                Some(_) => self.overwrite_node(node)?,
+        for group in nodes.chunks(INSERT_BATCH) {
+            // 来源账本给出按 id 排序的唯一节点。其他调用者可能重复给出同一个 id，
+            // 这时按原顺序逐个覆盖，不能让两份内容各占一个引擎节点。
+            let ordered = group.windows(2).all(|pair| pair[0].id < pair[1].id);
+            let mut new = Vec::new();
+            for node in group {
+                match self.get_node(&node.id)? {
+                    None if ordered => new.push(node.as_ref()),
+                    None => self.upsert_node(node.clone().into_owned())?,
+                    Some(current) if current == **node => {}
+                    Some(_) => self.overwrite_node(node)?,
+                }
             }
+            self.insert_nodes(&new)?;
         }
         let mut missing: Vec<&Edge> = edges
             .iter()
@@ -1785,8 +1833,8 @@ impl GraphWriteStore for GrafeoGraphStore {
             .filter(|edge| !self.seen_edges.contains(*edge))
             .collect();
         crate::ownership::sort_edges(&mut missing);
-        for edge in missing {
-            self.add_edge(edge.clone())?;
+        for group in missing.chunks(INSERT_BATCH) {
+            self.insert_edges(group)?;
         }
         Ok(true)
     }

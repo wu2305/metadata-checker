@@ -450,3 +450,87 @@ fn a_graph_written_by_the_previous_engine_is_read_and_then_converted() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+/// 跨越多批写入，核对同端点不同元数据、重复事实、自环与重复节点的最后一次覆盖。
+/// 只比条数可能看不到两个返回编号被错误交换。
+#[test]
+fn replacing_large_batches_preserves_each_endpoint_and_parallel_fact_on_reopen() {
+    let dir = Project::new("parallel-batches");
+    let db = dir.db("many.grafeo");
+    let mut nodes = vec![node("a", None)];
+    let mut edges = vec![edge("a", "self")];
+    for i in 0..1025 {
+        let name = format!("b{i:04}");
+        nodes.push(node(&name, Some(json!({"n":i}))));
+        for source in ["left", "right"] {
+            let mut e = edge(&name, "same");
+            e.meta = Some(json!({"input_ids":[source], "n":i}));
+            e.origin_file = Some(PAGE.to_string());
+            edges.push(e);
+        }
+    }
+    let mut store = GrafeoGraphStore::open(&db).unwrap();
+    let mut borrowed: Vec<_> = nodes.iter().map(Cow::Borrowed).collect();
+    let replacement = node("b0000", None);
+    borrowed.push(Cow::Borrowed(&replacement));
+    let mut all: Vec<_> = edges.iter().collect();
+    // 排序后同一条事实落在不同批次，去重仍必须生效。
+    all.extend(std::iter::repeat_n(&edges[0], 1025));
+    for _ in 0..2 {
+        assert!(store.replace_graph(&borrowed, &all).unwrap());
+    }
+    store.close().unwrap();
+    let mut store = GrafeoGraphStore::open(&db).unwrap();
+    nodes[1] = replacement;
+    let restored: Vec<_> = store.iter_nodes().unwrap().collect();
+    assert_eq!(restored, nodes);
+    assert_eq!(store.edge_count().unwrap(), edges.len());
+    let facts = || {
+        store
+            .get_node_edges("a")
+            .unwrap()
+            .unwrap()
+            .outgoing
+            .into_iter()
+            .map(|item| item.edge)
+            .collect::<std::collections::HashSet<_>>()
+    };
+    assert_eq!(facts(), edges.iter().cloned().collect());
+    let keep: Vec<_> = nodes.iter().take(513).map(Cow::Borrowed).collect();
+    let subset: Vec<_> = edges.iter().take(1025).step_by(2).collect();
+    store.replace_graph(&keep, &subset).unwrap();
+    store.close().unwrap();
+    let store = GrafeoGraphStore::open_read_only(&db).unwrap();
+    assert_eq!(store.node_count().unwrap(), keep.len());
+    assert_eq!(store.edge_count().unwrap(), subset.len());
+    let actual = store
+        .get_node_edges("a")
+        .unwrap()
+        .unwrap()
+        .outgoing
+        .into_iter()
+        .map(|item| item.edge)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(actual, subset.into_iter().cloned().collect());
+}
+
+/// 同一批次混入坏端点，补齐端点并原样重试，不能留下半批实体或提前登记去重键。
+#[test]
+fn retrying_a_failed_edge_batch_keeps_its_valid_prefix_exactly_once() {
+    let mut store = GrafeoGraphStore::in_memory().unwrap();
+    let nodes = [node("a", None), node("b", None), node("missing", None)];
+    let borrowed: Vec<_> = nodes.iter().map(Cow::Borrowed).collect();
+    let valid = edge("b", "id");
+    let missing = edge("missing", "id");
+    let batch = [&valid, &valid, &missing];
+    assert!(matches!(
+        store.replace_graph(&borrowed[..2], &batch),
+        Err(metadata_checker::graph_store::GraphStoreError::NotFound { .. })
+    ));
+    assert_eq!(store.edge_count().unwrap(), 0);
+    assert!(store.replace_graph(&borrowed, &batch).unwrap());
+    assert_eq!(store.edge_count().unwrap(), 2);
+    for id in ["b", "missing"] {
+        assert_eq!(store.get_node_edges(id).unwrap().unwrap().incoming.len(), 1);
+    }
+}
