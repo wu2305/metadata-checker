@@ -536,6 +536,32 @@ fn generation_stem(stem: &str, prefix: &str) -> bool {
 
 #[cfg(feature = "grafeo-store")]
 impl ActivePointer {
+    /// 两种查询入口都要校验逻辑库的归属，候选里的绑定还要由引擎独立核对。
+    /// 已发布库丢了指针时不能退回旧文件，也不能让读操作新建空库。
+    pub(crate) fn query_path(
+        db_path: &Path,
+        binding: Option<&ProjectBinding>,
+    ) -> anyhow::Result<PathBuf> {
+        let pointer = Self::for_database(db_path);
+        let registered = pointer.check_owner(binding)?;
+        let path = match pointer.resolve_candidate()? {
+            Some(path) => path,
+            None => {
+                anyhow::ensure!(
+                    !registered && !pointer.has_candidates()?,
+                    "GRAPH_COMMIT_UNAVAILABLE: missing active pointer, rebuild the graph"
+                );
+                db_path.to_path_buf()
+            }
+        };
+        let meta = fs::metadata(&path)?;
+        anyhow::ensure!(
+            meta.is_file() && meta.len() > 0,
+            "GRAPH_COMMIT_UNAVAILABLE: graph file missing or empty"
+        );
+        Ok(path)
+    }
+
     /// 逻辑库的绑定不随代切换。丢失或损坏的指针和候选不能用来证明归属。
     pub(crate) fn check_owner(&self, binding: Option<&ProjectBinding>) -> anyhow::Result<bool> {
         let path = self.path.with_extension("owner");

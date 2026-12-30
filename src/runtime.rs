@@ -705,15 +705,13 @@ impl GraphRuntime {
         path: &Path,
         project_binding: Option<&ProjectBinding>,
     ) -> Result<RuntimeGraphBackend> {
-        let active_path = crate::grafeo_generation::ActivePointer::for_database(path)
-            .resolve_candidate()
-            .map_err(|err| {
-                anyhow::anyhow!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {err}")
-            })?
-            .unwrap_or_else(|| path.to_path_buf());
+        let active_path =
+            crate::grafeo_generation::ActivePointer::query_path(path, project_binding).map_err(
+                |err| anyhow::anyhow!("GRAPH_COMMIT_UNAVAILABLE: active Grafeo pointer: {err}"),
+            )?;
         let store = match project_binding {
             Some(binding) => {
-                crate::graph_grafeo::GrafeoGraphStore::open_with_ownership(&active_path, binding)
+                crate::graph_grafeo::GrafeoGraphStore::open_existing_bound(&active_path, binding)
                     .map_err(|error| {
                         anyhow::anyhow!(
                             "failed to open Grafeo graph with project ownership: {error}"

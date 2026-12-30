@@ -310,13 +310,12 @@ pub struct GrafeoQueryReader {
 impl GrafeoQueryReader {
     /// 打开 `db_path` 当前生效的一代；归属校验与 `GrafeoGraphStore` 的打开入口同口径。
     pub fn open_active(db_path: &Path, binding: Option<&ProjectBinding>) -> GraphStoreResult<Self> {
-        let path = crate::grafeo_generation::ActivePointer::for_database(db_path)
-            .resolve_candidate()
-            .map_err(|err| GraphStoreError::OpenFailed {
+        let path = crate::grafeo_generation::ActivePointer::query_path(db_path, binding).map_err(
+            |err| GraphStoreError::OpenFailed {
                 path: db_path.display().to_string(),
                 reason: err.to_string(),
-            })?
-            .unwrap_or_else(|| db_path.to_path_buf());
+            },
+        )?;
 
         let db = GrafeoDB::open_read_only(&path).map_err(|err| GraphStoreError::OpenFailed {
             path: path.display().to_string(),

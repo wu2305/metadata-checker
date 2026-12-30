@@ -221,3 +221,47 @@ fn publishing_a_change_reopens_the_new_generation_and_rechecks_ownership() {
     project.scan("two").expect_err("different owner");
     assert_eq!(project.scan("one").unwrap().report.dirty, 0);
 }
+
+/// 恢复备份时可能把两个库的指针放反。查询只能读逻辑库和候选共同确认的项目。
+#[test]
+fn both_readers_refuse_a_misplaced_pointer_and_never_initialize_a_missing_graph() {
+    use metadata_checker::runtime::{GraphRuntime, RuntimeMode};
+    let project = Project::built("read-ownership");
+    let binding = ProjectBinding::new("one").unwrap();
+    let other = ProjectBinding::new("two").unwrap();
+    let second = project.root.join("other.grafeo");
+    ProjectIndexer::scan_with_diagnostics_for_project(
+        &project.root.join("project"),
+        &second,
+        &other,
+    )
+    .unwrap();
+    let original = std::fs::read(project.pointer()).unwrap();
+    let foreign = std::fs::read(ActivePointer::for_database(&second).path()).unwrap();
+    let refuse = |owner: &ProjectBinding| {
+        assert!(GrafeoQueryReader::open_active(&project.db, Some(owner)).is_err());
+        assert!(
+            GraphRuntime::load_with_project_dir_and_mode_for_project(
+                &project.db,
+                None::<&std::path::Path>,
+                RuntimeMode::OneShot,
+                owner
+            )
+            .is_err()
+        );
+        assert!(!project.db.exists());
+    };
+    std::fs::write(project.pointer(), &foreign).unwrap();
+    refuse(&other);
+    refuse(&binding);
+    assert_eq!(std::fs::read(project.pointer()).unwrap(), foreign);
+    std::fs::remove_file(project.pointer()).unwrap();
+    refuse(&binding);
+    refuse(&other);
+    std::fs::write(project.pointer(), original).unwrap();
+    assert!(project.nodes() > 1);
+    let graph = project.graph();
+    std::fs::write(&graph, []).unwrap();
+    refuse(&binding);
+    assert_eq!(std::fs::metadata(graph).unwrap().len(), 0);
+}
