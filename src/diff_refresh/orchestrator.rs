@@ -27,7 +27,7 @@ use crate::diff_refresh::DiffRefreshTickReport;
 use crate::graph::GraphDB;
 use crate::graph_store::{IndexCommit, PersistReport};
 use crate::runtime::{BatchWarmReport, GraphRuntime, RuntimeMode};
-use crate::scanner::indexer::{PendingScan, ProjectIndexer};
+use crate::scanner::indexer::{PendingScan, ProjectIndexer, VerifiedMirror};
 use crate::session::RefreshScope;
 use crate::session::SessionManager;
 use crate::session::manifest::SessionManifest;
@@ -431,17 +431,7 @@ impl DiffRefreshOrchestrator {
                     |previous| {
                         // 若活动文件仍待核验，下面必须丢弃候选并重取。真正的空图
                         // 只有每个旧文件都收到删除记录时才允许提交。
-                        if !reader.complete() {
-                            return true;
-                        }
-                        let deleted: HashSet<_> = self
-                            .manifest
-                            .files
-                            .iter()
-                            .filter(|file| file.deleted)
-                            .map(|file| file.source_path.as_str())
-                            .collect();
-                        previous.keys().all(|path| deleted.contains(path.as_str()))
+                        !reader.complete() || reader.confirms_empty(previous)
                     },
                 )
                 .context("prepare candidate ownership graph")

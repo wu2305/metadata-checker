@@ -757,7 +757,7 @@ pub fn refresh_session_from_remote(
     }
 
     // 同步远程文件
-    let (sync_report, file_report, diagnostics) = sync_project_from_remote_with_filter(
+    let (sync_report, file_report, mut diagnostics) = sync_project_from_remote_with_filter(
         provider,
         manager,
         &session_id,
@@ -773,18 +773,41 @@ pub fn refresh_session_from_remote(
     })?;
 
     let mut manifest = manager.read_manifest(&session_id)?;
-    let graph_db_path_text = graph_db_path.to_string_lossy().to_string();
-    if manifest.graph_db_path != graph_db_path_text {
-        manifest.graph_db_path = graph_db_path_text;
-        manager.write_manifest(&manifest)?;
-    }
-
-    // 构建 ownership graph；binding 只来自稳定 remote project_ref，不使用机器路径。
+    // 会话只在图发布成功后修改目标库路径、确认成功解析过的内容。镜像与已登记
+    // 的摘要若不匹配，扫描阶段就要失败，保留已发布的图及原来的确认记录。
     let project_binding =
         ProjectBinding::new(project_ref.clone()).context("invalid session project binding")?;
-    let index_report =
-        build_session_graph_for_project(&session_dir, &graph_db_path, &project_binding)
-            .with_context(|| format!("failed to build graph for session {}", session_id))?;
+    let project_root = project_mirror_root(&session_dir);
+    let reader = crate::diff_refresh::mirror::MirrorReader::new(&project_root, &manifest)?;
+    let scan = crate::scanner::indexer::ProjectIndexer::scan_mirror(
+        &project_root,
+        &graph_db_path,
+        &project_binding,
+        &reader,
+    )
+    .with_context(|| format!("failed to build graph for session {}", session_id))?;
+    drop(reader);
+    let failed: std::collections::HashSet<_> = scan
+        .parse_failures
+        .iter()
+        .map(|failure| failure.logical_path.as_str())
+        .collect();
+    for file in &mut manifest.files {
+        if !file.deleted
+            && !failed.contains(file.source_path.as_str())
+            && (file.source_path.ends_with(".spg") || file.source_path.ends_with(".tbl"))
+        {
+            file.indexed_hash.clone_from(&file.hash);
+        }
+    }
+    for failure in scan.parse_failures {
+        diagnostics.push(SessionRefreshDiagnostic {
+            code: crate::diagnostics::CODE_SCANNER_FILE_PARSE_FAILED.into(),
+            message: format!("{}: {}", failure.logical_path, failure.reason),
+        });
+    }
+    manifest.graph_db_path = graph_db_path.to_string_lossy().into_owned();
+    manager.write_manifest(&manifest)?;
 
     Ok(SessionRefreshReport {
         ok: true,
@@ -795,7 +818,7 @@ pub fn refresh_session_from_remote(
         sync: sync_report,
         files: file_report,
         diagnostics,
-        index: index_report,
+        index: scan.report,
         error: None,
     })
 }
@@ -823,6 +846,114 @@ mod tests {
         ))
     }
 
+    fn options_for_session(db: &std::path::Path) -> SessionRefreshOptions {
+        SessionRefreshOptions {
+            session_id: "s1".into(),
+            remote_server: "https://bi.test".into(),
+            project_ref: "proj".into(),
+            project_name: "proj".into(),
+            sync_mode: SessionSyncMode::Full,
+            create_if_missing: true,
+            filter: None,
+            graph_db_path: Some(db.to_owned()),
+        }
+    }
+
+    /// 同时提交一好一坏两页。只有成功入图的版本可免于重试，下一轮修好即收敛。
+    #[test]
+    fn session_receipt_is_issued_only_for_files_in_the_published_graph() {
+        for extension in [
+            "redb",
+            #[cfg(feature = "grafeo-store")]
+            "grafeo",
+        ] {
+            let root = test_root("published-files");
+            let db = root.join(format!("graph.{extension}"));
+            let manager = SessionManager::new(&root);
+            let mut provider = InMemoryRemoteSessionProvider::new();
+            register_project(&mut provider);
+            let good = r#"{"canvas":{"id":"canvas","type":"canvas","components":[]}}"#;
+            add_page(&mut provider, "app/ok.spg", "a", "1", false, good);
+            add_page(&mut provider, "app/incomplete.spg", "b", "1", false, "{");
+            let report =
+                refresh_session_from_remote(&provider, &manager, options_for_session(&db)).unwrap();
+            let files = manager.read_manifest("s1").unwrap().files;
+            let retry: Vec<_> = files
+                .iter()
+                .filter(|file| file.needs_index_retry())
+                .map(|file| file.source_path.as_str())
+                .collect();
+            assert_eq!(retry, ["app/incomplete.spg"], "只应重试未入图的文件");
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "SCANNER_FILE_PARSE_FAILED")
+            );
+            add_page(&mut provider, "app/incomplete.spg", "b", "2", false, good);
+            let repaired =
+                refresh_session_from_remote(&provider, &manager, options_for_session(&db)).unwrap();
+            assert!(
+                !repaired
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "SCANNER_FILE_PARSE_FAILED")
+            );
+            assert!(
+                manager
+                    .read_manifest("s1")
+                    .unwrap()
+                    .files
+                    .iter()
+                    .all(|file| !file.needs_index_retry())
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    /// 首次建图失败不能更改会话所指向的已发布库，也不能给刚下载的内容签发索引确认。
+    #[test]
+    fn session_receipt_does_not_redirect_a_good_session_to_a_failed_candidate() {
+        let root = test_root("failed-candidate");
+        let manager = SessionManager::new(&root);
+        let mut provider = InMemoryRemoteSessionProvider::new();
+        register_project(&mut provider);
+        let first = root.join("valid.redb");
+        add_page(
+            &mut provider,
+            "app/edit.spg",
+            "a",
+            "1",
+            false,
+            r#"{"canvas":{"type":"canvas","id":"root"}}"#,
+        );
+        refresh_session_from_remote(&provider, &manager, options_for_session(&first)).unwrap();
+        let before = manager.read_manifest("s1").unwrap();
+        let other = root.join("bound.redb");
+        crate::graph::GraphDB::open_with_ownership(
+            &other,
+            &ProjectBinding::new("another").unwrap(),
+        )
+        .unwrap();
+        add_page(
+            &mut provider,
+            "app/edit.spg",
+            "a",
+            "2",
+            false,
+            r#"{"canvas":{"type":"canvas","id":"changed"}}"#,
+        );
+        assert!(
+            refresh_session_from_remote(&provider, &manager, options_for_session(&other)).is_err()
+        );
+        let after = manager.read_manifest("s1").unwrap();
+        assert_eq!(after.graph_db_path, before.graph_db_path);
+        assert_eq!(after.files[0].indexed_hash, before.files[0].indexed_hash);
+        if before.files[0].hash != after.files[0].hash {
+            assert!(after.files[0].needs_index_retry());
+        }
+        let _ = fs::remove_dir_all(root);
+    }
     #[test]
     fn sync_project_from_remote_full_mode() {
         let root = test_root("full");

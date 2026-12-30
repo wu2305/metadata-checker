@@ -197,12 +197,13 @@ fn tombstone(event: &ChangedRemoteFile) -> RemoteSessionFile {
 
 /// 只对 BI 清单中有确切内容摘要的活动页与表做比对。未列出的本地扩展仍由扫描器处理。
 /// 在扫描阶段第一次读文件时核对字节，避免两次读到不同版本，也避免每次刷新重读整个镜像。
-pub(super) struct MirrorReader<'a> {
+pub(crate) struct MirrorReader<'a> {
+    deleted: BTreeSet<&'a str>,
     pending: std::cell::RefCell<BTreeMap<std::path::PathBuf, &'a RemoteSessionFile>>,
 }
 
 impl<'a> MirrorReader<'a> {
-    pub(super) fn new(root: &Path, manifest: &'a SessionManifest) -> Result<Self> {
+    pub(crate) fn new(root: &Path, manifest: &'a SessionManifest) -> Result<Self> {
         let mut pending = BTreeMap::new();
         for f in &manifest.files {
             if !f.deleted
@@ -214,11 +215,13 @@ impl<'a> MirrorReader<'a> {
         }
         Ok(Self {
             pending: pending.into(),
+            deleted: manifest
+                .files
+                .iter()
+                .filter(|file| file.deleted)
+                .map(|file| file.source_path.as_str())
+                .collect(),
         })
-    }
-
-    pub(super) fn complete(&self) -> bool {
-        self.pending.borrow().is_empty()
     }
 
     /// 恢复丢失、截断或被本地编辑过的缓存。只接受本轮清单已确认的版本，
@@ -243,6 +246,20 @@ impl<'a> MirrorReader<'a> {
             write.install()?;
         }
         Ok(())
+    }
+}
+
+impl crate::scanner::indexer::VerifiedMirror for MirrorReader<'_> {
+    fn complete(&self) -> bool {
+        self.pending.borrow().is_empty()
+    }
+    fn confirms_empty(
+        &self,
+        previous: &std::collections::HashMap<String, crate::graph::FileState>,
+    ) -> bool {
+        previous
+            .keys()
+            .all(|path| self.deleted.contains(path.as_str()))
     }
 }
 

@@ -304,6 +304,10 @@ fn setup_bootstrap_session_in(
     let binding = ProjectBinding::new("proj").expect("valid binding");
     ProjectIndexer::scan_for_project(&project_mirror_root(&session_dir), &db_path, &binding)
         .expect("initial ownership scan");
+    // 初始夹具的两个文件均已成功建图，低层镜像写入本身不再提前确认。
+    for file in &mut manifest.files {
+        file.indexed_hash.clone_from(&file.hash);
+    }
     manifest.graph_db_path = db_path.to_string_lossy().to_string();
     manager.write_manifest(&manifest).expect("write manifest");
     (manager, session_dir, manifest, db_path, binding)
@@ -564,6 +568,10 @@ fn restart_after_failed_bootstrap_still_redelivers() {
     let binding = ProjectBinding::new("proj").expect("valid binding");
     ProjectIndexer::scan_for_project(&project_mirror_root(&session_dir), &db_path, &binding)
         .expect("initial scan");
+    // 初始夹具的两个文件均已成功建图，低层镜像写入本身不再提前确认。
+    for file in &mut manifest.files {
+        file.indexed_hash.clone_from(&file.hash);
+    }
     manifest.graph_db_path = db_path.to_string_lossy().to_string();
     manager.write_manifest(&manifest).expect("write manifest");
 

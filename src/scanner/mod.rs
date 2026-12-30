@@ -87,6 +87,8 @@ fn scan_project_with_report_internal(
 #[derive(Debug, Clone)]
 pub struct IndexReportWithDiagnostics {
     pub report: crate::graph_store::IndexReport,
+    /// 逐文件失败清单，供同步层只确认已经成功入图的来源。
+    pub parse_failures: Vec<indexer::ParseFailure>,
     pub diagnostics: Vec<crate::output::Diagnostic>,
     /// 提交后图内项目节点数（后端 store 口径；grafeo 侧不含 IndexState meta 节点）
     pub node_count: usize,

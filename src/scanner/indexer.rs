@@ -1784,6 +1784,12 @@ pub(crate) struct PendingScan<'a> {
     pub scanner_entries: Vec<ScannerEntry>,
 }
 
+/// 受清单约束的会话镜像。扫描使用同一批字节，写图前确认所有活动文件都已核验。
+pub(crate) trait VerifiedMirror: DocumentProvider {
+    fn complete(&self) -> bool;
+    fn confirms_empty(&self, previous: &HashMap<String, FileState>) -> bool;
+}
+
 /// 项目索引器
 ///
 /// M39：把 scan_project 拆为可测试的阶段。
@@ -2419,7 +2425,7 @@ impl ProjectIndexer {
         project_dir: &Path,
         db_path: &Path,
     ) -> Result<crate::scanner::IndexReportWithDiagnostics> {
-        Self::scan_with_diagnostics_internal(project_dir, db_path, None, false)
+        Self::scan_with_diagnostics_internal(project_dir, db_path, None, false, None)
     }
 
     /// 按稳定项目绑定执行 ownership 扫描，绑定与来源账本在同一入口启用。
@@ -2428,7 +2434,29 @@ impl ProjectIndexer {
         db_path: &Path,
         project_binding: &ProjectBinding,
     ) -> Result<crate::scanner::IndexReportWithDiagnostics> {
-        Self::scan_with_diagnostics_internal(project_dir, db_path, Some(project_binding), true)
+        Self::scan_with_diagnostics_internal(
+            project_dir,
+            db_path,
+            Some(project_binding),
+            true,
+            None,
+        )
+    }
+
+    /// 全量和局部同步在入库前核对镜像。返回成功后，调用方再确认可重用的文件版本。
+    pub(crate) fn scan_mirror(
+        project_dir: &Path,
+        db_path: &Path,
+        project_binding: &ProjectBinding,
+        mirror: &dyn VerifiedMirror,
+    ) -> Result<crate::scanner::IndexReportWithDiagnostics> {
+        Self::scan_with_diagnostics_internal(
+            project_dir,
+            db_path,
+            Some(project_binding),
+            true,
+            Some(mirror),
+        )
     }
 
     fn scan_with_diagnostics_internal(
@@ -2436,6 +2464,7 @@ impl ProjectIndexer {
         db_path: &Path,
         project_binding: Option<&ProjectBinding>,
         ownership_enabled: bool,
+        mirror: Option<&dyn VerifiedMirror>,
     ) -> Result<crate::scanner::IndexReportWithDiagnostics> {
         // M59-3 C2：`.grafeo` 扩展名显式选择 Grafeo 直写后端。
         if crate::graph_store::is_grafeo_db_path(db_path) {
@@ -2462,7 +2491,7 @@ impl ProjectIndexer {
                 let _writer =
                     crate::graph_redb::acquire_lock_file(&pointer.path().with_extension("lock"))
                         .map_err(|err| anyhow!("GRAPH_DB_LOCKED: {err:#}"))?;
-                if let (Some(binding), true) = (project_binding, ownership_enabled) {
+                if let (Some(binding), true, None) = (project_binding, ownership_enabled, mirror) {
                     if let Some(report) =
                         Self::unchanged_grafeo_report(project_dir, db_path, binding)?
                     {
@@ -2480,6 +2509,7 @@ impl ProjectIndexer {
                     backend,
                     project_dir,
                     project_binding.filter(|_| ownership_enabled),
+                    mirror,
                 )?;
                 report.diagnostics.extend(rebuilt);
                 return Ok(report);
@@ -2501,6 +2531,7 @@ impl ProjectIndexer {
             backend,
             project_dir,
             project_binding.filter(|_| ownership_enabled),
+            mirror,
         )
     }
 
@@ -2523,6 +2554,7 @@ impl ProjectIndexer {
         mut backend: ScanBackend,
         project_dir: &Path,
         project_binding: Option<&ProjectBinding>,
+        mirror: Option<&dyn VerifiedMirror>,
     ) -> Result<crate::scanner::IndexReportWithDiagnostics> {
         let ownership_enabled = project_binding.is_some();
         let prev_states = backend.store().load_file_states()?;
@@ -2538,16 +2570,27 @@ impl ProjectIndexer {
                 );
             }
         }
-        if project_binding.is_some() && files.is_empty() && !prev_states.is_empty() {
+        if project_binding.is_some()
+            && files.is_empty()
+            && !prev_states.is_empty()
+            && !mirror.is_some_and(|source| source.confirms_empty(&prev_states))
+        {
             anyhow::bail!(
                 "GRAPH_PROJECT_EMPTY: no metadata files were found in {}, but the graph holds {} files. The graph was left as it is. Check --project-dir; to start over from an empty project, delete the graph database first",
                 project_dir.display(),
                 prev_states.len()
             );
         }
-        let provider = LocalStorageProvider;
+        let provider: &dyn DocumentProvider = match mirror {
+            Some(source) => source,
+            None => &LocalStorageProvider,
+        };
         let (mut plan, unreadable) =
-            Self::diff_sources(&files, &prev_states, project_dir, &provider)?;
+            Self::diff_sources(&files, &prev_states, project_dir, provider)?;
+        anyhow::ensure!(
+            mirror.is_none_or(|source| source.complete()),
+            "DIFF_REFRESH_MIRROR_CHANGED: missing or mismatched session source"
+        );
 
         let discovered: HashSet<String> = files
             .iter()
@@ -2601,20 +2644,14 @@ impl ProjectIndexer {
                 ledgers: contributions,
                 failures: parse_failures,
                 scanner_entries,
-            } = ScanSources::new(
-                project_dir,
-                &provider,
-                &prev_states,
-                &plan.dirty,
-                unreadable,
-            )?
-            .contributions(
-                &files,
-                unusable,
-                project_binding,
-                &catalog,
-                &scanner_entries_before,
-            )?;
+            } = ScanSources::new(project_dir, provider, &prev_states, &plan.dirty, unreadable)?
+                .contributions(
+                    &files,
+                    unusable,
+                    project_binding,
+                    &catalog,
+                    &scanner_entries_before,
+                )?;
             let mut ownership_conflicts: Vec<crate::ownership::OwnershipConflict> = Vec::new();
             // ownership 分支先于非 ownership 分支独立成块，因为它与后者的重建
             // 语义不同：账本路径是「清空整图 → 由全部账本重新派生」，非账本路径
@@ -2747,7 +2784,7 @@ impl ProjectIndexer {
                 &scanner_entries,
             );
             let commit = IndexCommit {
-                file_states: new_states.clone(),
+                file_states: new_states,
                 dirty_nodes: backend.store().pending_dirty_nodes(),
                 deleted_nodes: backend.store().pending_removed_nodes(),
                 checkpoint: None,
@@ -2796,6 +2833,7 @@ impl ProjectIndexer {
             return Ok(crate::scanner::IndexReportWithDiagnostics {
                 report,
                 diagnostics,
+                parse_failures,
                 node_count,
                 edge_count,
             });
@@ -2862,6 +2900,7 @@ impl ProjectIndexer {
                 deleted: 0,
             },
             diagnostics,
+            parse_failures: Vec::new(),
             node_count,
             edge_count,
         })

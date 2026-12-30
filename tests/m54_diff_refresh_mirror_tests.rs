@@ -390,6 +390,10 @@ fn swapping_paths_keeps_both_pages_and_their_file_identities() {
     let b = "app/b.spg";
     seed_file(&root, &mut manifest, a, "one", "1", "one-v1");
     seed_file(&root, &mut manifest, b, "two", "1", "two-v1");
+    // 模拟两个文件在改名前均已入图，确保互换时可追踪各自的旧确认值。
+    for file in &mut manifest.files {
+        file.indexed_hash.clone_from(&file.hash);
+    }
     let prior = manifest.clone();
     provider.register(b, "one", "2", "one-v2");
     provider.register(a, "two", "2", "two-v2");

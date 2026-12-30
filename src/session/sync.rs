@@ -125,7 +125,11 @@ fn sync_one_file(
 
     StagedText::new(&target_path, &item.content.raw_text)?.install()?;
 
-    // full/partial 同步直接完成入图：镜像内容即已索引内容。
+    // 这里只完成镜像写入。保留同一文件最后成功入图的版本，等建图成功再确认新内容。
+    let indexed_hash = existing_index
+        .map(|index| &manifest.files[index])
+        .filter(|file| !file.deleted && file.file_id == item.content.file_id)
+        .and_then(|file| file.indexed_hash.clone());
     let file_record = RemoteSessionFile {
         source_path: source_path.clone(),
         file_id: item.content.file_id.clone(),
@@ -133,8 +137,8 @@ fn sync_one_file(
         etag: item.etag.clone(),
         mtime: item.mtime,
         size,
-        hash: Some(hash.clone()),
-        indexed_hash: Some(hash),
+        hash: Some(hash),
+        indexed_hash,
         deleted: false,
     };
 
