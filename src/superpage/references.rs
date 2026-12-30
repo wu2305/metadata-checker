@@ -613,7 +613,7 @@ impl<'v> Collector<'v> {
             }
             if matches!(
                 scope.action_type(),
-                "copyDataTo" | "updateData" | "deleteData"
+                "copyDataTo" | "updateData" | "deleteData" | "loadData"
             ) && matches!(text("dataRange"), Some("checked" | "highlight"))
             {
                 let id = text("dataComponent").unwrap_or_default();
@@ -623,7 +623,14 @@ impl<'v> Collector<'v> {
                     .is_none_or(|v| v.is_null() || v.is_string())
                     && !id.starts_with('=')
                     && !id.contains("${");
-                missing_rows = literal && (id.is_empty() || self.names.component(id).is_none());
+                // loadData 未填 id 时跳过选行，仍重算表单。非空 id 指向已删除组件时，
+                // 平台在读取 checked / selected 时已终止，未进入表单处理。
+                missing_rows = literal
+                    && if id.is_empty() {
+                        scope.action_type() != "loadData"
+                    } else {
+                        self.names.component(id).is_none()
+                    };
                 if missing_rows {
                     self.result
                         .missing_rows
@@ -727,7 +734,11 @@ impl<'v> Collector<'v> {
             if missing_rows
                 && matches!(
                     name.as_str(),
-                    "dataSet" | "targetDataSetId" | "fieldValues" | "insertFieldValues"
+                    "dataSet"
+                        | "targetDataSetId"
+                        | "fieldValues"
+                        | "insertFieldValues"
+                        | "submitComponent"
                 )
             {
                 continue;

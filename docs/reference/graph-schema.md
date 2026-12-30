@@ -517,11 +517,11 @@ A loadData / resetData style action loads or resets a model, or the components i
   - `target_model` (string): Model loaded, on Action -> Model edges.
   - `target_component` (string): Component loaded or reset, on Action -> Component edges.
 - produced by:
-  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: Project resetData uses the selected datasets for dataset and primaryKey. For a form it clears model keys under each selected root, including hidden children and parts. Nested dialogs and canvases require direct selection. A missing component list defaults to the canvas, an empty list selects nothing.
+  - `scanner/spg.rs::process_spg_file_from_value_with_identity`: Project resetData uses the selected datasets for dataset and primaryKey. Form recalculation by resetData, newData and loadData clears model keys under each selected root, including hidden children and parts. Nested dialogs and canvases require direct selection. A missing component list defaults to the canvas, an empty list selects nothing.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: resetData, newData, refreshData and loadData link to each selected model with field <model>.* and a companion FieldWrite to field:<model>.* with operation ActionLoadsData.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: refreshModels: the model node of every source it names, or of every source of the page when it names none or 'all', and of the table behind it. field_path is the source id; no FieldWrite edge.
   - `scanner/spg.rs::process_spg_file_from_value_with_identity`: Each named component without its own submitField also receives a direct edge without field_path when no dataset is selected.
-- when absent: Only load, reset or refresh actions produce this edge. A missing target component produces no Component edge. An unsupported resetData range produces a diagnostic and no load edges.
+- when absent: Only load, reset or refresh actions produce this edge. A missing target component produces no Component edge. An unsupported form range produces a diagnostic and no load edges. With checked or highlighted rows, loadData stops on a deleted source component. An omitted row selector still permits form recalculation.
 
 ### EmbedsPage
 

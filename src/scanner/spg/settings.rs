@@ -73,8 +73,8 @@ impl<'v> PageSettings<'v> {
             != Some(&Value::Bool(false))
     }
 
-    /// 重置请求未传组件列表时计算器会选画布。显式空数组或空字符串都不能走这个分支。
-    pub(super) fn missing_reset_components(&self, component: &str, index: usize) -> bool {
+    /// 重算表单时未传组件列表时计算器会选画布。显式空数组或空字符串都不能走这个分支。
+    pub(super) fn missing_form_components(&self, component: &str, index: usize) -> bool {
         self.action(component, index)
             .is_some_and(|a| a.get("submitComponent").is_none_or(Value::is_null))
     }

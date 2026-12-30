@@ -2174,3 +2174,49 @@ fn reset_walks_the_registered_subtree_and_distinguishes_missing_from_empty() {
             .any(|e| e.starts_with("ActionReads "))
     );
 }
+
+/// 装载先按行来源定位，再对目标表单重新计算。行来源和表单根不能互相代替。
+#[test]
+fn load_and_new_data_use_form_scope_independently_of_row_selection() {
+    let project = Project::with_page(
+        "load-form",
+        json!([
+            {"id":"list","type":"list","dataSet":"model1"},
+            {"id":"panel","type":"panel","components":[{"id":"x","type":"input","submitField":"model2.total"}]},
+            button(json!([
+                {"id":"new","actionType":"newData","dataSet":"model1","dataComponent":"list","submitComponent":"list"},
+                {"id":"auto","actionType":"loadData","dataSet":"model1","dataComponent":"list","submitComponent":"list"},
+                {"id":"fetchRows","actionType":"loadData","submitRange":"component","submitComponent":["panel"],"dataRange":"checked","dataComponent":"list"},
+                {"id":"gone","actionType":"loadData","submitRange":"component","submitComponent":"panel","dataRange":"highlight","dataComponent":"deleted"},
+                {"id":"blank","actionType":"loadData","submitRange":"component","submitComponent":"panel","dataRange":"highlight"},
+                {"id":"bad","actionType":"newData","submitRange":"dataset","dataSet":"model1"}
+            ]))
+        ]),
+    );
+    let loads = set(&[
+        "ActionLoadsData model:model2",
+        "ActionLoadsData model:data/tables/archive.tbl",
+        "FieldWrite field:model2.*",
+        "FieldWrite field:data/tables/archive.tbl|*",
+    ]);
+    for id in ["new", "auto"] {
+        assert_eq!(project.links(&action(id)), loads, "{id}");
+    }
+    let mut panel = loads;
+    panel.extend(set(&[
+        "ActionReads comp:panel",
+        "ActionLoadsData comp:panel",
+    ]));
+    assert_eq!(project.links(&action("blank")), panel);
+    panel.insert("ActionReads comp:list".into());
+    assert_eq!(project.links(&action("fetchRows")), panel);
+    for id in ["gone", "bad"] {
+        assert!(project.links(&action(id)).is_empty(), "{id}");
+    }
+    assert!(
+        project
+            .diagnostics()
+            .iter()
+            .any(|(_, d)| d.contains("deleted"))
+    );
+}

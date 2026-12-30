@@ -1346,7 +1346,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
         producers: &[
             producer(
                 SPG,
-                "Project resetData uses the selected datasets for dataset and primaryKey. For a form it clears model keys under each selected root, including hidden children and parts. Nested dialogs and canvases require direct selection. A missing component list defaults to the canvas, an empty list selects nothing.",
+                "Project resetData uses the selected datasets for dataset and primaryKey. Form recalculation by resetData, newData and loadData clears model keys under each selected root, including hidden children and parts. Nested dialogs and canvases require direct selection. A missing component list defaults to the canvas, an empty list selects nothing.",
             ),
             producer(
                 SPG,
@@ -1361,7 +1361,7 @@ const EDGE_TYPES: &[EdgeTypeSchema] = &[
                 "Each named component without its own submitField also receives a direct edge without field_path when no dataset is selected.",
             ),
         ],
-        absent_when: "Only load, reset or refresh actions produce this edge. A missing target component produces no Component edge. An unsupported resetData range produces a diagnostic and no load edges.",
+        absent_when: "Only load, reset or refresh actions produce this edge. A missing target component produces no Component edge. An unsupported form range produces a diagnostic and no load edges. With checked or highlighted rows, loadData stops on a deleted source component. An omitted row selector still permits form recalculation.",
     },
     EdgeTypeSchema {
         edge_type: EdgeType::EmbedsPage,

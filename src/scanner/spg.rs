@@ -302,7 +302,7 @@ pub fn scan_raw_occurrences(value: &serde_json::Value, logical_path: &str) -> Ve
 enum FormOperation {
     Submit,
     Validate,
-    Reset { missing_components: bool },
+    Recalculate { missing_components: bool },
 }
 
 /// 页面里可提交的输入组件，以及它们写入的 `<数据源>.<字段>`。
@@ -421,7 +421,7 @@ impl<'a> SubmitFields<'a> {
             .map(|(_, field)| field.as_ref())
     }
 
-    /// 提交、校验和重置动作包括的字段。范围的含义与平台执行时一致：点名容器时包括里面的全部输入；
+    /// 提交、校验和表单重算动作包括的字段。范围的含义与平台执行时一致：点名容器时包括里面的全部输入；
     /// 没设范围时是按钮所在的对话框，不在对话框里才是整页。
     fn of_action(
         &self,
@@ -439,7 +439,7 @@ impl<'a> SubmitFields<'a> {
             let found = around.find(|component| component.component_type == "dialog")?;
             self.names.registered_dialog(&found.id)
         };
-        let resetting = matches!(operation, FormOperation::Reset { .. });
+        let recalculating = matches!(operation, FormOperation::Recalculate { .. });
         let submitting = operation == FormOperation::Submit;
         // 平台按固定的 canvas id 查找整页。若同名组件覆盖了它，按实际登记的子树算。
         let page = || {
@@ -457,7 +457,7 @@ impl<'a> SubmitFields<'a> {
             Some("component")
                 if matches!(
                     operation,
-                    FormOperation::Reset {
+                    FormOperation::Recalculate {
                         missing_components: true
                     }
                 ) =>
@@ -493,10 +493,10 @@ impl<'a> SubmitFields<'a> {
         let blocked = match operation {
             FormOperation::Submit => Some(&self.blocked),
             FormOperation::Validate => Some(&self.hidden),
-            FormOperation::Reset { .. } => None,
+            FormOperation::Recalculate { .. } => None,
         };
         let unrestricted = blocked.is_none_or(HashSet::is_empty)
-            && (resetting || self.skipped_parts.is_empty())
+            && (recalculating || self.skipped_parts.is_empty())
             && (submitting || self.nested_canvases.is_empty());
         if roots.is_none() && unrestricted {
             return self.all();
@@ -525,9 +525,9 @@ impl<'a> SubmitFields<'a> {
                 {
                     return true;
                 }
-                // 校验和重置不会从外层递归进入对话框或嵌套画布。直接点名时已在上面命中。
+                // 校验和表单重算不会从外层递归进入对话框或嵌套画布。直接点名时已在上面命中。
                 if (!submitting && self.nested_canvases.contains(component.id.as_str()))
-                    || (!resetting && self.skipped_parts.contains(component.id.as_str()))
+                    || (!recalculating && self.skipped_parts.contains(component.id.as_str()))
                 {
                     return false;
                 }
@@ -2620,17 +2620,25 @@ pub(super) fn process_parsed_page(
                 "resetData" | "newData" | "refreshModels" | "refreshData" | "loadData" => {
                     let selected = action.submit_component.iter().filter_map(action_target);
                     let mut targets = std::collections::BTreeSet::new();
-                    if scope.enabled && action.action_type == "resetData" {
+                    if scope.enabled
+                        && matches!(
+                            action.action_type.as_str(),
+                            "newData" | "loadData" | "resetData"
+                        )
+                    {
+                        if references.missing_rows(&comp.id, &action.id) {
+                            continue;
+                        }
                         if matches!(
                             action.submit_range.as_deref(),
                             Some("dataset" | "primaryKey")
                         ) {
                             targets.extend(submit_fields.names.data_sets(&action.data_sets));
                         } else {
-                            let operation = FormOperation::Reset {
+                            let operation = FormOperation::Recalculate {
                                 missing_components: settings
                                     .as_ref()
-                                    .is_some_and(|s| s.missing_reset_components(&comp.id, index)),
+                                    .is_some_and(|s| s.missing_form_components(&comp.id, index)),
                             };
                             // 行键按模型清除。重叠的根及多个同源输入只贡献一条模型关系。
                             for field in submit_fields.of_action(comp, action, operation) {

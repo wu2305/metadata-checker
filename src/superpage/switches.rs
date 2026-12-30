@@ -45,12 +45,13 @@ const WITHOUT_VALUE: [&str; 4] = ["canvas", "panel", "list", "dialog"];
 
 /// 平台动作对范围做严格比较。省略时由属性定义填入默认值；未知枚举不会进入默认分支。
 pub(crate) fn invalid_form_range(kind: &str, range: &str) -> bool {
-    match range {
-        "default" | "page" | "dialog" | "component" => false,
-        "dataset" => kind == "validateForm",
-        "primaryKey" => matches!(kind, "submitData" | "validateForm"),
-        _ => matches!(kind, "submitData" | "validateForm" | "resetData"),
-    }
+    let form = matches!(
+        kind,
+        "submitData" | "validateForm" | "resetData" | "newData" | "loadData"
+    );
+    form && !matches!(range, "default" | "page" | "dialog" | "component")
+        && !(range == "dataset" && matches!(kind, "submitData" | "resetData"))
+        && !(range == "primaryKey" && kind == "resetData")
 }
 
 /// 每种动作只读自己的范围开关。切换动作类型时另一套旧设置可能还在。
@@ -60,7 +61,7 @@ fn action_settings(object: &mut Map<String, Value>) {
         kind,
         Some("resetData" | "submitData" | "newData" | "loadData" | "validateData" | "validateForm")
     );
-    let default_scope = matches!(kind, Some("submitData" | "validateForm" | "resetData"));
+    let default_scope = submit && kind != Some("validateData");
     let row_action = matches!(kind, Some("copyDataTo" | "updateData" | "deleteData"));
     let deleting = kind == Some("deleteData");
     let draft_submit = kind == Some("submitData") && On::Checked.matches(object.get("saveDraft"));
@@ -71,11 +72,20 @@ fn action_settings(object: &mut Map<String, Value>) {
         .and_then(Value::as_str)
         .is_some_and(|value| invalid_form_range(kind.unwrap_or_default(), value));
     let by_key = !invalid && On::Is("primaryKey").matches(range);
-    let unused_selector = row_action
-        && matches!(
-            range.and_then(Value::as_str),
-            None | Some("currentRow" | "resultset" | "primaryKey" | "all")
-        );
+    // loadData 同时使用两个范围，先按 dataRange 选来源行，再按 submitRange 重算表单。
+    let unused_selector = if default_scope {
+        kind != Some("loadData")
+            || !matches!(
+                object.get("dataRange").and_then(Value::as_str),
+                Some("checked" | "highlight")
+            )
+    } else {
+        row_action
+            && matches!(
+                range.and_then(Value::as_str),
+                None | Some("currentRow" | "resultset" | "primaryKey" | "all")
+            )
+    };
     if invalid {
         object.remove("submitComponent");
         object.remove("dataSet");
