@@ -1671,29 +1671,7 @@ pub(super) fn process_parsed_page(
     } else {
         Default::default()
     };
-    // 表单短名已按 BI 规则编译，下面的组件和动作共同使用列的真实标识。
-    // 取不到外部表清单时只能保留逻辑绑定。确定缺列的引用只留下原处诊断。
-    references.found.retain_mut(|reference| {
-        use crate::superpage::references::{ReferenceTarget,UnresolvedName};
-        if reference.key == "submitField"
-            && let ReferenceTarget::Model {source, field:Some(field)} = &mut reference.target
-            && let Some(fields) = sources.fields_of(source)
-        {
-            if let Some(column) = fields.submit_column(field) {
-                if field != column {
-                    column.clone_into(field);
-                }
-            } else if !custom_fields.contains(&(source.as_str(),field.as_str())) {
-                references.unresolved.push(UnresolvedName {
-                    owner: reference.owner.clone(),
-                    json_path: reference.json_path.clone(),
-                    detail:format!("{source} has no column {field} available to submitField (columns are defined in {})",fields.target.path),
-                });
-                return false;
-            }
-        }
-        true
-    });
+    sources.bind_component_fields(&mut references, &custom_fields);
     sources.resolve_references(&page_key, &meta, &references, identity_mode)?;
     // 按原始引用位置报告，随后才为复制同名列的动作展开隐式列。
     if let Some((raw, counts)) = diagnostics {

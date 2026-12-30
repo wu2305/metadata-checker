@@ -358,6 +358,8 @@ fn uploads_and_signatures_write_their_columns() {
              "moreFields": [{"name": "owner", "valueType": "exp", "value": "input1.value"}]},
             {"id": "upload2", "type": "upload", "submitData": false, "dataSet": "MODEL1",
              "fileId": "Model1.id", "moreFields": true},
+            {"id": "upload3", "type": "upload", "submitData": false, "dataSet": "model1",
+             "fileId": "model1.id"},
             {"id": "sign1", "type": "signinput", "dataSet": "model1", "contentField": "amount"},
             {"id": "rich1", "type": "richtextinput", "submitField": "model1.amount",
              "attachUploadEnable": false, "dataSet": "model2", "fileId": "id"},
@@ -382,7 +384,9 @@ fn uploads_and_signatures_write_their_columns() {
     };
     let upload = set(&["archive.tbl|id", "archive.tbl|total", "archive.tbl|owner"]);
     assert_eq!(writes(component("upload1")), upload);
-    assert_eq!(writes(component("upload2")), set(&["orders.tbl|id"]));
+    // getModel 区分大小写，MODEL1 和 Model1 都不能解析成 model1。
+    assert!(writes(component("upload2")).is_empty());
+    assert_eq!(writes(component("upload3")), set(&["orders.tbl|id"]));
     assert_eq!(writes(component("sign1")), set(&["orders.tbl|amount"]));
     assert_eq!(writes(component("rich1")), set(&["orders.tbl|amount"]));
     // 说明为什么写：组件整体读数据集、依赖输入框，但不「读」它写的列
@@ -399,17 +403,40 @@ fn uploads_and_signatures_write_their_columns() {
     );
 
     let mut all = upload.clone();
-    // `upload2` 不参与提交
+    // `upload3` 有列绑定，但未启用提交
     all.extend(set(&["orders.tbl|status", "orders.tbl|amount"]));
     assert_eq!(writes(action("a1")), all);
     assert_eq!(writes(action("a2")), upload);
-    assert!(
-        project
-            .diagnostics()
-            .iter()
-            .all(|(_, entry)| { !entry.contains("SCANNER_UN") }),
-        "{:?}",
-        project.diagnostics()
+    let diagnostics = project.diagnostics();
+    let entries: Vec<_> = diagnostics
+        .iter()
+        .map(|(path, text)| {
+            let value: Value = serde_json::from_str(text).unwrap();
+            if path != PAGE {
+                assert!(
+                    value["occurrences"].as_array().is_none_or(Vec::is_empty),
+                    "{path} {value}"
+                );
+            }
+            (path, value)
+        })
+        .collect();
+    let entry = &entries.iter().find(|(path, _)| *path == PAGE).unwrap().1;
+    let issues = entry["occurrences"].as_array().unwrap();
+    assert_eq!(issues.len(), 2, "{issues:?}");
+    let paths = issues
+        .iter()
+        .map(|d| {
+            assert_eq!(d["code"], "SCANNER_UNRESOLVED_REFERENCE");
+            d["location"]["json_path"].as_str().unwrap().to_owned()
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        paths,
+        set(&[
+            "canvas.components[2].fileId",
+            "canvas.components[2].dataSet"
+        ])
     );
 }
 
@@ -2507,4 +2534,88 @@ fn equal_field_endpoints_keep_the_actual_inputs_for_each_operation() {
     for op in ["ActionWrites", "ActionValidates"] {
         inspect("save", op, "id", &["x", "x@2"]);
     }
+}
+
+/// 上传、富文本附件和签名列同样走 compileSubmitField。短名可继承，限定名可以改写目标模型。
+/// 富文本只编译文件标识、内容、文件名和额外列，不读残留的上传大小与修改时间。
+#[test]
+fn specialized_inputs_compile_their_columns_in_the_right_model() {
+    let project = Project::with_page(
+        "specialized",
+        json!([
+            {"id":"box","type":"panel","dataSet":"model1","components":[
+                {"id":"u","type":"upload","fileId":"ID","fileName":"model2.owner",
+                 "fileContent":"gone","moreFields":[{"name":"amount","valueType":"constant","value":7}]},
+                {"id":"sig","type":"signinput","contentField":"model2.total","modifyTimeField":"status"},
+                {"id":"editor","type":"richtextinput","dataSet":"model2","attachUploadEnable":true,
+                 "fileId":"owner","fileName":"model1.status","fileSize":"model1.amount","modifyTime":"model2.total"},
+                {"id":"wrong","type":"upload","dataSet":"MODEL2","fileContent":"Model2.owner"},
+                {"id":"disabled","type":"richtextinput","attachUploadEnable":false,"fileName":"model1.amount"}]},
+            {"id":"sig2","type":"signinput","contentField":"model2.total"},
+            button(json!([
+                {"id":"up","actionType":"submitData","submitRange":"component","submitComponent":["u"]},
+                {"id":"sig","actionType":"submitData","submitRange":"component","submitComponent":["sig","sig2"]},
+                {"id":"rt","actionType":"submitData","submitRange":"component","submitComponent":["editor"]},
+                {"id":"none","actionType":"submitData","submitRange":"component","submitComponent":["wrong","disabled"]}
+            ]))
+        ]),
+    );
+    let writes = |id: &str| {
+        project
+            .links(&component(id))
+            .into_iter()
+            .filter_map(|s| s.strip_prefix("FieldWrite ").map(String::from))
+            .collect::<BTreeSet<_>>()
+    };
+    let one = set(&[
+        "field:model1.id",
+        "field:data/tables/orders.tbl|id",
+        "field:model1.amount",
+        "field:data/tables/orders.tbl|amount",
+        "field:model2.owner",
+        "field:data/tables/archive.tbl|owner",
+    ]);
+    let two = set(&[
+        "field:model2.total",
+        "field:data/tables/archive.tbl|total",
+        "field:model1.status",
+        "field:data/tables/orders.tbl|status",
+    ]);
+    let three = set(&[
+        "field:model2.owner",
+        "field:data/tables/archive.tbl|owner",
+        "field:model1.status",
+        "field:data/tables/orders.tbl|status",
+    ]);
+    assert_eq!(writes("u"), one);
+    assert_eq!(writes("sig"), two);
+    assert_eq!(
+        writes("sig2"),
+        set(&["field:model2.total", "field:data/tables/archive.tbl|total"])
+    );
+    assert_eq!(writes("editor"), three);
+    for (actor, expect) in [
+        ("up", one),
+        ("sig", two),
+        ("rt", three),
+        ("none", BTreeSet::new()),
+    ] {
+        for op in ["ActionWrites", "ActionValidates"] {
+            assert_eq!(project.action_fields(actor, op), expect, "{actor} {op}");
+        }
+    }
+    for id in ["u", "editor", "sig", "sig2", "wrong", "disabled"] {
+        let links = project.links(&component(id));
+        assert!(
+            !links.iter().any(|l| l.starts_with("Reads field:")),
+            "{id}: {links:?}"
+        );
+    }
+    let issues = project.diagnostics();
+    let at = |k: &str| issues.iter().any(|(_, d)| d.contains(k));
+    assert!(
+        at("components[0].components[0].fileContent")
+            && at("components[0].components[3].fileContent"),
+        "{issues:?}"
+    );
 }

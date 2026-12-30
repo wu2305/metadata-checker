@@ -175,10 +175,15 @@ impl<'v> PageNames<'v> {
         self.sources.find(name)
     }
 
+    /// 组件的 getCurrentDataSet 和 getFieldById 都调用 getModel，按声明 id 精确匹配。
+    pub(crate) fn model(&self, id: &str) -> Option<&'v str> {
+        self.sources.exact.get(id).copied()
+    }
+
     /// 运行时 getDataset 先查已加载的 id，再按显示名找首个模型，最后按 id 创建。
     /// 名称撞 id 时静态图保留声明的 id，由引用收集同时报告另一种可能。
     pub(crate) fn dataset(&self, name: &str) -> Option<&'v str> {
-        self.sources.exact.get(name).copied().or_else(|| {
+        self.model(name).or_else(|| {
             let declared = *self.dataset_names.get(name)?;
             // 同 id 的多个模型共用一个缓存槽。按声明 id 预加载后，槽中是第一个。
             Some(

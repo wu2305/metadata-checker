@@ -101,6 +101,47 @@ impl PageSources {
         Ok(found)
     }
 
+    /// 将表单短名编译为实际列标识。组件和动作共用结果，避免误指同名列。
+    /// 外部表未提供清单时保留逻辑绑定；能确定缺列时只留下原位置的诊断。
+    pub(super) fn bind_component_fields(
+        &self,
+        refs: &mut PageReferences,
+        custom: &std::collections::HashSet<(&str, &str)>,
+    ) {
+        use crate::superpage::references::{ReferenceOwner, ReferenceUse, UnresolvedName};
+        refs.found.retain_mut(|r| {
+            if !matches!(r.owner, ReferenceOwner::Component(_)) || r.usage != ReferenceUse::Write {
+                return true;
+            }
+            let ReferenceTarget::Model { source, field: Some(field) } = &mut r.target else {
+                return true;
+            };
+            let Some(fields) = self.fields_of(source) else {
+                return true;
+            };
+            if let Some(column) = fields.submit_column(field) {
+                if field != column {
+                    column.clone_into(field);
+                }
+                return true;
+            }
+            if custom.contains(&(source.as_str(), field.as_str())) {
+                return true;
+            }
+            let key = &r.key;
+            let holder = &fields.target.path;
+            let detail = format!(
+                "{source} has no column {field} available to {key} (columns are defined in {holder})"
+            );
+            refs.unresolved.push(UnresolvedName {
+                owner: r.owner.clone(),
+                json_path: r.json_path.clone(),
+                detail,
+            });
+            false
+        });
+    }
+
     /// 先有数据源列清单才能确定 submitField 的归属，再处理引用涉及的选项表和维表。
     pub(super) fn resolve_references(
         &mut self,

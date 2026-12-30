@@ -686,10 +686,16 @@ impl<'v> Collector<'v> {
         {
             scope.owner = Some(ReferenceOwner::Component(id.to_string()));
             scope.action = None;
-            let own_data_set = ["dataSet", "source"]
-                .iter()
-                .filter_map(|name| object.get(*name))
-                .find_map(|value| self.first_source(value));
+            let current = text("dataSet").and_then(|id| self.names.model(id));
+            let own_data_set = match object.get("dataSet") {
+                Some(sets @ Value::Array(_)) => self.first_source(sets),
+                _ => current,
+            }
+            .or_else(|| {
+                object
+                    .get("source")
+                    .and_then(|value| self.first_source(value))
+            });
             scope.data_set = own_data_set.or(outer.data_set).or_else(|| {
                 // 输入表达式找不到宿主数据集时，还可以使用 dimension 指向的模型。
                 if text("type") == Some("input") {
@@ -698,41 +704,13 @@ impl<'v> Collector<'v> {
                     None
                 }
             });
-            // getModel 按完整 id 精确匹配；getField 才在模型内部忽略大小写。
-            let model = |id: &str| self.names.source(id).filter(|&found| found == id);
-            scope.submit_model = text("dataSet").and_then(model).or(outer.submit_model);
+            scope.submit_model = current.or(outer.submit_model);
             if let Some(field) = text("submitField").filter(|f| !f.is_empty())
                 && object.get("submitData") != Some(&Value::Bool(false))
             {
-                let (source, column) = match field.split_once('.') {
-                    Some((name, column))
-                        if !scope
-                            .submit_model
-                            .is_some_and(|id| (self.has_field)(id, field)) =>
-                    {
-                        (model(name), column)
-                    }
-                    _ => (scope.submit_model, field),
-                };
-                let path = format!("{path}.submitField");
-                if let Some(source) = source.filter(|_| !column.is_empty()) {
-                    self.push(
-                        model_field(source, column),
-                        ReferenceUse::Write,
-                        ("submitField", field, &path),
-                        &scope,
-                    );
-                } else {
-                    self.unresolved(
-                        &path,
-                        format!("no declared data set for submitField '{field}'"),
-                        &scope,
-                    );
-                }
+                self.submit_field("submitField", field, &format!("{path}.submitField"), &scope);
             }
-            if let Some(source) = own_data_set {
-                self.component_writes(object, source, path, &scope);
-            }
+            self.component_writes(object, path, &scope);
         }
         for (name, child) in object {
             // 目标模型和字段赋值都不能成为写入证据。动作本身、条件及缺失的组件诊断仍保留。
@@ -839,12 +817,39 @@ impl<'v> Collector<'v> {
             .find_map(|name| self.names.source(name))
     }
 
-    /// 上传、富文本、签名组件把结果拆开写进 `dataSet` 的几列：列名单独写在各自的属性里，
-    /// 平台编译页面时把它们逐个补全成提交字段。
+    /// 普通输入、上传和签名都由 compileSubmitField 绑定。先尝试最近模型中的完整短名，
+    /// 再按第一个点解析显式来源，显式来源不要求组件另有 dataSet。
+    fn submit_field(&mut self, key: &str, written: &str, path: &str, scope: &Scope<'v>) {
+        let (source, column) = match written.split_once('.') {
+            Some((name, column))
+                if !scope
+                    .submit_model
+                    .is_some_and(|id| (self.has_field)(id, written)) =>
+            {
+                (self.names.model(name), column)
+            }
+            _ => (scope.submit_model, written),
+        };
+        if let Some(source) = source.filter(|_| !column.is_empty()) {
+            self.push(
+                model_field(source, column),
+                ReferenceUse::Write,
+                (key, written, path),
+                scope,
+            );
+        } else {
+            self.unresolved(
+                path,
+                format!("no declared data set for {key} '{written}'"),
+                scope,
+            );
+        }
+    }
+
+    /// 附件和签名组件只有各自编译的属性参与写入。已关闭或不支持的旧属性也不能被解释为读列。
     fn component_writes(
         &mut self,
         component: &'v Map<String, Value>,
-        source: &'v str,
         path: &str,
         scope: &Scope<'v>,
     ) {
@@ -856,8 +861,17 @@ impl<'v> Collector<'v> {
         };
         let keys = match kind {
             Some("upload") => &UPLOAD_COLUMN_KEYS[..],
-            // 富文本只有打开「附件上传」才写附件表
-            Some("richtextinput") if checked("attachUploadEnable") => &UPLOAD_COLUMN_KEYS[..],
+            Some("richtextinput") => {
+                for key in UPLOAD_COLUMN_KEYS {
+                    if component.contains_key(key) {
+                        self.written.insert(format!("{path}.{key}"));
+                    }
+                }
+                if !checked("attachUploadEnable") {
+                    return;
+                }
+                &["fileId", "fileName", "fileContent"][..]
+            }
             Some("signinput") => &SIGN_COLUMN_KEYS[..],
             _ => return,
         };
@@ -878,14 +892,8 @@ impl<'v> Collector<'v> {
             let Some(written) = column.and_then(Value::as_str) else {
                 continue;
             };
-            let column = match written.split_once('.') {
-                Some((first, rest)) if self.names.source(first) == Some(source) => rest,
-                _ => written,
-            };
-            let column = column.trim();
-            if !column.is_empty() {
-                let target = model_field(source, column);
-                self.push(target, ReferenceUse::Write, (key, written, &path), scope);
+            if !written.is_empty() {
+                self.submit_field(key, written, &path, scope);
                 self.written.insert(path);
             }
         }
@@ -1046,7 +1054,9 @@ impl<'v> Collector<'v> {
             };
             return self.push(target, source_use(key, scope.action_type()), place, scope);
         }
-        if self.names_undeclared_source(key, text) {
+        let missing_model =
+            key == "dataSet" && scope.action.is_none() && self.names.model(text).is_none();
+        if missing_model || self.names_undeclared_source(key, text) {
             let detail = format!("data source of '{text}' is not declared on this page");
             return self.unresolved(path, detail, scope);
         }
