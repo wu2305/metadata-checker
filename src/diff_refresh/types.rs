@@ -169,7 +169,9 @@ pub(crate) fn sort_and_dedup_events(events: &mut Vec<ChangedRemoteFile>) {
             .cmp(&right.updated_at_ms)
             .then_with(|| left.event_id.cmp(&right.event_id))
     });
-    events.dedup_by(|next, prev| next.event_id == prev.event_id);
+    // 同一事件在重投时可能带着另一个时间戳，排序后两份不一定相邻。
+    let mut seen = std::collections::HashSet::with_capacity(events.len());
+    events.retain(|event| seen.insert(event.event_id.clone()));
 }
 
 /// 按单路已接收事件推进 cursor：

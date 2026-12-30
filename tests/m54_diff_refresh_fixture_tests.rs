@@ -202,3 +202,32 @@ fn m54_diff_refresh_fixture_bootstrap_emits_only_changed_and_missing() {
         SourceCursor::new(1999, vec!["deleted:uuid-w-1".into()])
     );
 }
+
+/// 一条重投事件的时间发生变化，排序后中间还夹着别的文件。重复不能跨过第二条更新。
+#[test]
+fn a_replayed_event_cannot_override_a_later_edit_after_interleaving() {
+    let events: Vec<_> = ["2", "3", "2"]
+        .iter()
+        .enumerate()
+        .map(|(pos, version)| {
+            serde_json::json!({
+                "event_id":format!("active:file-a:{version}"), "file_id":"file-a",
+                "source_path":"app/a.spg","previous_source_path":null,"content_type":"super_page",
+                "updated_at_ms":1000+pos, "deleted":false
+            })
+        })
+        .collect();
+    let raw = serde_json::json!({"schema_version":1,"events":events}).to_string();
+    let source = FixtureMetaFilesChangeSource::from_json_str(&raw).unwrap();
+    let first = source.poll(&zero_watermark()).unwrap();
+    assert_eq!(
+        first
+            .changed
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect::<Vec<_>>(),
+        ["active:file-a:2", "active:file-a:3"]
+    );
+    assert_eq!(first.next_watermark.active.updated_at_ms, 1002);
+    assert_eq!(source.poll(&first.next_watermark).unwrap().change_count, 0);
+}
