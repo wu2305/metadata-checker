@@ -73,6 +73,12 @@ impl<'v> PageSettings<'v> {
             != Some(&Value::Bool(false))
     }
 
+    /// 重置请求未传组件列表时计算器会选画布。显式空数组或空字符串都不能走这个分支。
+    pub(super) fn missing_reset_components(&self, component: &str, index: usize) -> bool {
+        self.action(component, index)
+            .is_some_and(|a| a.get("submitComponent").is_none_or(Value::is_null))
+    }
+
     /// 把组件原文里的设置补进节点的 `meta`。
     pub fn describe_component(&self, id: &str, meta: &mut Value) {
         let Some(component) = self.components.get(id) else {

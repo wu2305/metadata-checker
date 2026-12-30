@@ -421,7 +421,7 @@ fn resetting_components_keeps_the_ones_without_a_column() {
         json!([
             {"id": "input1", "type": "input"},
             {"id": "upload1", "type": "upload", "dataSet": "model2", "fileId": "id"},
-            button(json!([{"id": "a1", "actionType": "resetData",
+            button(json!([{"id": "a1", "actionType": "resetData", "submitRange": "component",
                            "submitComponent": ["input1", "upload1"]}]))
         ]),
     );
@@ -1501,7 +1501,21 @@ fn controlled_components_and_resets_never_fall_back_to_generated_ids() {
             "{id}"
         );
     }
-    for id in ["reset", "default", "suffix"] {
+    let resets = project.links(&action("default"));
+    assert!(!resets.iter().any(|e| e.starts_with("ActionReads ")));
+    assert_eq!(
+        resets
+            .into_iter()
+            .filter(|e| e.starts_with("ActionLoadsData "))
+            .collect::<BTreeSet<_>>(),
+        set(&[
+            "ActionLoadsData model:model1",
+            "ActionLoadsData model:model2",
+            "ActionLoadsData model:data/tables/orders.tbl",
+            "ActionLoadsData model:data/tables/archive.tbl"
+        ])
+    );
+    for id in ["reset", "suffix"] {
         assert_eq!(project.links(&action(id)), set(&[]), "{id}");
     }
     assert!(
@@ -2104,4 +2118,59 @@ fn invalid_form_ranges_do_not_expand_to_the_page() {
         );
         assert!(item["detail"].as_str().unwrap().contains(range), "{item}");
     }
+}
+
+/// 重置沿组件树清除模型行键。隐藏、暂存条件不阻拦重置，嵌套对话框要直接点名。
+#[test]
+fn reset_walks_the_registered_subtree_and_distinguishes_missing_from_empty() {
+    let project = Project::with_page(
+        "reset-form",
+        json!([
+            {"id":"box","type":"panel","components":[{"type":"input","id":"x","submitField":"model1.id"}]},
+            {"id":"BOX","type":"panel","submitCondition":false,"visible":false,"components":[
+                {"id":"rows","type":"list","components":[
+                    {"type":"text","id":"label"},
+                    {"type":"list.column","id":"cell","components":[{"type":"input","id":"x","submitField":"model2.total"}]}
+                ]},
+                {"id":"d","type":"dialog","components":[{"type":"input","id":"y","submitField":"model1.amount"}]}
+            ]},
+            button(json!([
+                {"id":"box","actionType":"resetData","submitRange":"component","submitComponent":"box"},
+                {"id":"cell","actionType":"resetData","submitRange":"component","submitComponent":["rows.cell","x"]},
+                {"id":"dialog","actionType":"resetData","submitRange":"component","submitComponent":"d"},
+                {"id":"default","actionType":"resetData","dataSet":"model2","submitComponent":"d"},
+                {"id":"empty","actionType":"resetData","submitRange":"component","submitComponent":[]},
+                {"id":"missing","actionType":"resetData","submitRange":"component"},
+                {"id":"unknown","actionType":"resetData","submitRange":"typo","submitComponent":"x","dataSet":"model2"}
+            ]))
+        ]),
+    );
+    let orders = set(&["model:model1", "model:data/tables/orders.tbl"]);
+    let archive = set(&["model:model2", "model:data/tables/archive.tbl"]);
+    let both = orders.union(&archive).cloned().collect();
+    for (id, expected) in [
+        ("box", &archive),
+        ("cell", &archive),
+        ("dialog", &orders),
+        ("default", &both),
+        ("missing", &both),
+        ("empty", &set(&[])),
+        ("unknown", &set(&[])),
+    ] {
+        let links = project.links(&action(id));
+        let actual = links
+            .iter()
+            .filter_map(|edge| edge.strip_prefix("ActionLoadsData model:"))
+            .map(|name| format!("model:{name}"))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(&actual, expected, "{id} {links:?}");
+        assert!(project.action_fields(id, "ActionWrites").is_empty());
+        assert!(project.action_fields(id, "ActionValidates").is_empty());
+    }
+    assert!(
+        !project
+            .links(&action("default"))
+            .iter()
+            .any(|e| e.starts_with("ActionReads "))
+    );
 }

@@ -302,6 +302,7 @@ pub fn scan_raw_occurrences(value: &serde_json::Value, logical_path: &str) -> Ve
 enum FormOperation {
     Submit,
     Validate,
+    Reset { missing_components: bool },
 }
 
 /// 页面里可提交的输入组件，以及它们写入的 `<数据源>.<字段>`。
@@ -420,7 +421,7 @@ impl<'a> SubmitFields<'a> {
             .map(|(_, field)| field.as_ref())
     }
 
-    /// 提交、校验动作包括的字段。范围的含义与平台执行时一致：点名容器时包括里面的全部输入；
+    /// 提交、校验和重置动作包括的字段。范围的含义与平台执行时一致：点名容器时包括里面的全部输入；
     /// 没设范围时是按钮所在的对话框，不在对话框里才是整页。
     fn of_action(
         &self,
@@ -438,6 +439,7 @@ impl<'a> SubmitFields<'a> {
             let found = around.find(|component| component.component_type == "dialog")?;
             self.names.registered_dialog(&found.id)
         };
+        let resetting = matches!(operation, FormOperation::Reset { .. });
         let submitting = operation == FormOperation::Submit;
         // 平台按固定的 canvas id 查找整页。若同名组件覆盖了它，按实际登记的子树算。
         let page = || {
@@ -452,6 +454,16 @@ impl<'a> SubmitFields<'a> {
         };
         let roots: Option<Vec<&str>> = match action.submit_range.as_deref() {
             Some("page") => page(),
+            Some("component")
+                if matches!(
+                    operation,
+                    FormOperation::Reset {
+                        missing_components: true
+                    }
+                ) =>
+            {
+                page()
+            }
             // 正式提交按数据集调用 makeDataPackage，只收集已修改的行，不遍历输入。
             // 数据集本身的写入由 dataSet 引用连边。此处保留旧 validateData 的字段语义。
             Some("dataset") if action.action_type != "validateData" => {
@@ -477,13 +489,14 @@ impl<'a> SubmitFields<'a> {
             Some("dialog") => Some(dialog().into_iter().collect()),
             _ => dialog().map(|id| vec![id]).or_else(page),
         };
-        let blocked = if submitting {
-            &self.blocked
-        } else {
-            &self.hidden
+        // requestCalcFormData 同时遍历普通子组件和部件，不读取可见性或暂存条件。
+        let blocked = match operation {
+            FormOperation::Submit => Some(&self.blocked),
+            FormOperation::Validate => Some(&self.hidden),
+            FormOperation::Reset { .. } => None,
         };
-        let unrestricted = blocked.is_empty()
-            && self.skipped_parts.is_empty()
+        let unrestricted = blocked.is_none_or(HashSet::is_empty)
+            && (resetting || self.skipped_parts.is_empty())
             && (submitting || self.nested_canvases.is_empty());
         if roots.is_none() && unrestricted {
             return self.all();
@@ -503,7 +516,7 @@ impl<'a> SubmitFields<'a> {
             // BI 从每个被点名的根独立调用 saveDraft0。即使外层根被拦截，也要
             // 保留点名的内层根。合并区间只给出候选，不影响判定时使用的原始根集合。
             for component in self.with_ancestors(id) {
-                if blocked.contains(component.id.as_str()) {
+                if blocked.is_some_and(|ids| ids.contains(component.id.as_str())) {
                     return false;
                 }
                 if roots
@@ -512,9 +525,9 @@ impl<'a> SubmitFields<'a> {
                 {
                     return true;
                 }
-                // 校验不会从外层递归进入对话框或嵌套画布。直接点名时已在上面命中。
+                // 校验和重置不会从外层递归进入对话框或嵌套画布。直接点名时已在上面命中。
                 if (!submitting && self.nested_canvases.contains(component.id.as_str()))
-                    || self.skipped_parts.contains(component.id.as_str())
+                    || (!resetting && self.skipped_parts.contains(component.id.as_str()))
                 {
                     return false;
                 }
@@ -2605,24 +2618,32 @@ pub(super) fn process_parsed_page(
                     }
                 }
                 "resetData" | "newData" | "refreshModels" | "refreshData" | "loadData" => {
-                    let mut targets: Vec<String> =
-                        if scope.enabled && action.action_type == "resetData" {
-                            submit_fields
-                                .names
-                                .data_sets(&action.data_sets)
-                                .into_iter()
-                                .map(str::to_owned)
-                                .collect()
-                        } else {
-                            action.data_set.iter().cloned().collect()
-                        };
                     let selected = action.submit_component.iter().filter_map(action_target);
-                    for sc in selected.clone() {
-                        if let Some(submit_field) = submit_fields.of_component(sc) {
-                            let parts: Vec<&str> = submit_field.split('.').collect();
-                            if !parts.is_empty() {
-                                let model = parts[0].to_string();
-                                targets.push(model);
+                    let mut targets = std::collections::BTreeSet::new();
+                    if scope.enabled && action.action_type == "resetData" {
+                        if matches!(
+                            action.submit_range.as_deref(),
+                            Some("dataset" | "primaryKey")
+                        ) {
+                            targets.extend(submit_fields.names.data_sets(&action.data_sets));
+                        } else {
+                            let operation = FormOperation::Reset {
+                                missing_components: settings
+                                    .as_ref()
+                                    .is_some_and(|s| s.missing_reset_components(&comp.id, index)),
+                            };
+                            // 行键按模型清除。重叠的根及多个同源输入只贡献一条模型关系。
+                            for field in submit_fields.of_action(comp, action, operation) {
+                                if let Some((model, _)) = field.split_once('.') {
+                                    targets.insert(model);
+                                }
+                            }
+                        }
+                    } else {
+                        targets.extend(action.data_set.as_deref());
+                        for sc in selected.clone() {
+                            if let Some(field) = submit_fields.of_component(sc) {
+                                targets.insert(field.split('.').next().unwrap_or(field));
                             }
                         }
                     }
@@ -2663,7 +2684,7 @@ pub(super) fn process_parsed_page(
                         add_model_write_with_scope(
                             graph,
                             &action_id,
-                            &model,
+                            model,
                             "*",
                             EdgeType::ActionLoadsData,
                             load_meta,

@@ -60,7 +60,7 @@ fn action_settings(object: &mut Map<String, Value>) {
         kind,
         Some("resetData" | "submitData" | "newData" | "loadData" | "validateData" | "validateForm")
     );
-    let default_scope = matches!(kind, Some("submitData" | "validateForm"));
+    let default_scope = matches!(kind, Some("submitData" | "validateForm" | "resetData"));
     let row_action = matches!(kind, Some("copyDataTo" | "updateData" | "deleteData"));
     let deleting = kind == Some("deleteData");
     let draft_submit = kind == Some("submitData") && On::Checked.matches(object.get("saveDraft"));
