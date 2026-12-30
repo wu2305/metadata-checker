@@ -6,7 +6,9 @@
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 
@@ -94,6 +96,7 @@ fn sync_one_file(
 ) -> Result<()> {
     let source_path = &item.content.source_path;
     let relative_path = checked_relative_path(source_path)?;
+    let target_path = project_root.join(relative_path);
     let hash = hash_text(&item.content.raw_text);
     let size = item.size.or(Some(item.content.raw_text.len() as u64));
 
@@ -105,17 +108,18 @@ fn sync_one_file(
     if let Some(index) = existing_index {
         let existing = &manifest.files[index];
         if !existing.deleted
+            && existing.file_id == item.content.file_id
             && existing.revision == item.content.revision
             && existing.etag == item.etag
             && existing.hash.as_deref() == Some(hash.as_str())
+            && mirror_matches(&target_path, &item.content.raw_text)?
         {
             report.skipped += 1;
             return Ok(());
         }
     }
 
-    let target_path = project_root.join(relative_path);
-    atomic_write_text(&target_path, &item.content.raw_text)?;
+    StagedText::new(&target_path, &item.content.raw_text)?.install()?;
 
     // full/partial 同步直接完成入图：镜像内容即已索引内容。
     let file_record = RemoteSessionFile {
@@ -196,27 +200,91 @@ fn is_safe_logical_path(source_path: &str) -> bool {
     true
 }
 
-pub(crate) fn atomic_write_text(path: &Path, text: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create session file dir {}", parent.display()))?;
+/// 清单只能说明上次写入的内容。磁盘文件可能被移动、截断或改成相同长度的其他文本。
+pub(crate) fn mirror_matches(path: &Path, text: &str) -> Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        result => {
+            result.with_context(|| format!("failed to inspect session file {}", path.display()))?
+        }
+    };
+    if !meta.is_file() || meta.len() != text.len() as u64 {
+        return Ok(false);
     }
-    let tmp_path = path.with_extension(format!(
-        "{}tmp",
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| format!("{ext}."))
-            .unwrap_or_default()
-    ));
-    fs::write(&tmp_path, text).with_context(|| {
-        format!(
-            "failed to write temporary session file {}",
-            tmp_path.display()
-        )
-    })?;
-    fs::rename(&tmp_path, path)
-        .with_context(|| format!("failed to replace session file {}", path.display()))?;
-    Ok(())
+    let mut file = crate::storage_provider::open_regular(path)?;
+    let mut buf = [0; 16384];
+    for chunk in text.as_bytes().chunks(buf.len()) {
+        file.read_exact(&mut buf[..chunk.len()])?;
+        if chunk != &buf[..chunk.len()] {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut buf[..1])? == 0)
+}
+
+/// 同目录暂存，避免一批中后续下载失败时，前几个文件已经替换了旧图的来源。
+pub(crate) struct StagedText {
+    temp: PathBuf,
+    target: PathBuf,
+}
+
+impl StagedText {
+    pub(crate) fn new(path: &Path, text: &str) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create session file dir {}", parent.display())
+            })?;
+        }
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let (temp, mut file) = loop {
+            let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+            let temp = path.with_file_name(format!(".mc-{}-{serial}.tmp", std::process::id()));
+            match fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temp)
+            {
+                Ok(file) => break (temp, file),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed to create temporary session file for {}",
+                            path.display()
+                        )
+                    });
+                }
+            }
+        };
+        let staged = Self {
+            temp,
+            target: path.to_owned(),
+        };
+        let result = file.write_all(text.as_bytes());
+        drop(file);
+        result.with_context(|| {
+            format!(
+                "failed to write temporary session file for {}",
+                path.display()
+            )
+        })?;
+        Ok(staged)
+    }
+
+    pub(crate) fn install(mut self) -> Result<()> {
+        fs::rename(&self.temp, &self.target)
+            .with_context(|| format!("failed to replace session file {}", self.target.display()))?;
+        self.temp.clear();
+        Ok(())
+    }
+}
+
+impl Drop for StagedText {
+    fn drop(&mut self) {
+        if !self.temp.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.temp);
+        }
+    }
 }
 
 pub(crate) fn hash_text(text: &str) -> String {

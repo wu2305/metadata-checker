@@ -359,3 +359,156 @@ fn m54_diff_refresh_mirror_unchanged_content_skips_write() {
     assert_eq!(mirror_read(&root, "app/page_a.spg"), "A1");
     let _ = fs::remove_dir_all(root);
 }
+
+fn apply(
+    root: &std::path::Path,
+    manifest: &mut SessionManifest,
+    events: Vec<ChangedRemoteFile>,
+    provider: &CountingProvider,
+) -> Result<metadata_checker::diff_refresh::MirrorApplyReport> {
+    apply_changeset_to_mirror(
+        root,
+        manifest,
+        &ChangeSet::new(
+            events,
+            MetaFilesWatermark {
+                active: SourceCursor::new(500, vec![]),
+                deleted: SourceCursor::new(500, vec![]),
+            },
+        ),
+        provider,
+    )
+}
+
+/// bootstrap 会把改名事件的旧路径带回来。两页交换名字后，B 的旧路径刚好成了 A 的新路径。
+#[test]
+fn swapping_paths_keeps_both_pages_and_their_file_identities() {
+    let root = test_root("swap");
+    let mut manifest = make_manifest();
+    let mut provider = CountingProvider::new();
+    let a = "app/a.spg";
+    let b = "app/b.spg";
+    seed_file(&root, &mut manifest, a, "one", "1", "one-v1");
+    seed_file(&root, &mut manifest, b, "two", "1", "two-v1");
+    let prior = manifest.clone();
+    provider.register(b, "one", "2", "one-v2");
+    provider.register(a, "two", "2", "two-v2");
+    let events = vec![
+        active_event("active:one:2", "one", b, Some(a), 100),
+        active_event("active:two:2", "two", a, Some(b), 100),
+    ];
+    for _ in 0..2 {
+        apply(&root, &mut manifest, events.clone(), &provider).unwrap();
+        assert_eq!(manifest.files.len(), 2);
+        for (new, old, id, content) in [(a, b, "two", "two-v2"), (b, a, "one", "one-v2")] {
+            assert_eq!(mirror_read(&root, new), content);
+            let file = manifest_record(&manifest, new).unwrap();
+            assert_eq!(file.file_id.as_deref(), Some(id));
+            assert_eq!(
+                file.indexed_hash,
+                manifest_record(&prior, old).unwrap().indexed_hash
+            );
+            assert!(file.needs_index_retry());
+        }
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+/// bootstrap 同毫秒按 event_id 排序，active 先于 deleted。旧 file_id 的删除不得撤回另一条新记录。
+#[test]
+fn old_delete_cannot_erase_a_replacement_at_the_same_path() {
+    let root = test_root("replace-path");
+    let mut manifest = make_manifest();
+    let mut provider = CountingProvider::new();
+    let p = "app/keep.spg";
+    seed_file(&root, &mut manifest, p, "old", "1", "old");
+    provider.register(p, "new", "1", "new");
+    apply(
+        &root,
+        &mut manifest,
+        vec![
+            active_event("active:new:1", "new", p, None, 200),
+            delete_event("deleted:old", "old", p, 200),
+        ],
+        &provider,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(project_mirror_root(&root).join(p))
+            .ok()
+            .as_deref(),
+        Some("new")
+    );
+    assert_eq!(manifest.files.len(), 1);
+    assert!(!manifest.files[0].deleted);
+    assert_eq!(manifest.files[0].file_id.as_deref(), Some("new"));
+    assert!(manifest.files[0].needs_index_retry());
+    let _ = fs::remove_dir_all(root);
+}
+
+/// 镜像记录相同不说明文件内容相同，重投必须能修复被移走、截断或同长度改写的文件。
+#[test]
+fn fetched_content_repairs_a_missing_or_changed_mirror() {
+    let root = test_root("repair");
+    let mut manifest = make_manifest();
+    let mut provider = CountingProvider::new();
+    let p = "app/keep.spg";
+    seed_file(&root, &mut manifest, p, "id", "1", "good");
+    provider.register(p, "id", "2", "good");
+    let path = project_mirror_root(&root).join(p);
+    for bytes in [None, Some("evil"), Some("")] {
+        if let Some(s) = bytes {
+            fs::write(&path, s).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        let r = apply(
+            &root,
+            &mut manifest,
+            vec![active_event("active:id:2", "id", p, None, 200)],
+            &provider,
+        )
+        .unwrap();
+        assert_eq!(r.written, 1);
+        assert_eq!(mirror_read(&root, p), "good");
+        assert_eq!(manifest.files[0].revision.as_deref(), Some("2"));
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+/// 后一次下载失败时，第一次下载与前面的删除都不可提前生效。重试同一批仍能完整替换。
+#[test]
+fn a_late_fetch_failure_keeps_files_and_manifest_together() {
+    let root = test_root("late-download");
+    let mut manifest = make_manifest();
+    let a = "app/a.spg";
+    let b = "app/b.spg";
+    let c = "app/c.spg";
+    seed_file(&root, &mut manifest, a, "a", "1", "old-a");
+    seed_file(&root, &mut manifest, b, "b", "1", "old-b");
+    let mut provider = CountingProvider::new();
+    provider.register(a, "a", "2", "new-a");
+    let original = manifest.clone();
+    let events = vec![
+        delete_event("deleted:b", "b", b, 1),
+        active_event("active:a:2", "a", a, None, 2),
+        active_event("active:c:1", "c", c, None, 3),
+    ];
+    assert!(apply(&root, &mut manifest, events.clone(), &provider).is_err());
+    assert_eq!(provider.fetch_count.get(), 2);
+    assert_eq!(manifest, original);
+    assert_eq!(mirror_read(&root, a), "old-a");
+    assert_eq!(mirror_read(&root, b), "old-b");
+    assert_eq!(
+        fs::read_dir(project_mirror_root(&root).join("app"))
+            .unwrap()
+            .count(),
+        2
+    );
+    provider.register(c, "c", "1", "new-c");
+    apply(&root, &mut manifest, events, &provider).unwrap();
+    assert_eq!(mirror_read(&root, a), "new-a");
+    assert!(!project_mirror_root(&root).join(b).exists());
+    assert_eq!(mirror_read(&root, c), "new-c");
+    let _ = fs::remove_dir_all(root);
+}
