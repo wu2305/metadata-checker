@@ -577,22 +577,27 @@ pub type EdgeFactKey = (
 pub fn edge_storage_key(edge: &Edge) -> String {
     // 关系排序前缀保留既有重启后的邻接顺序；它只负责排序，不负责唯一性。
     // NUL 后的完整 JSON 负责身份，JSON 会转义输入中的 NUL，段边界不可混淆。
-    let relation_order = format!(
-        "{}|{}|{}|{}",
-        edge.from,
-        edge.to,
-        serde_json::json!(edge.edge_type),
-        edge.field_path.as_deref().unwrap_or("")
+    // 直接序列化借用的元组，避免 json! 深拷贝每条边的整份 meta。
+    let field = edge.field_path.as_deref().unwrap_or("");
+    let mut key = Vec::with_capacity(2 * (edge.from.len() + edge.to.len() + field.len()) + 96);
+    key.extend_from_slice(edge.from.as_bytes());
+    key.push(b'|');
+    key.extend_from_slice(edge.to.as_bytes());
+    key.push(b'|');
+    serde_json::to_writer(&mut key, &edge.edge_type).expect("边类型可以序列化");
+    key.push(b'|');
+    key.extend_from_slice(field.as_bytes());
+    key.push(0);
+    let fact = (
+        &edge.from,
+        &edge.to,
+        &edge.edge_type,
+        &edge.field_path,
+        &edge.meta,
+        &edge.origin_file,
     );
-    let fact = serde_json::json!([
-        edge.from,
-        edge.to,
-        edge.edge_type,
-        edge.field_path,
-        edge.meta,
-        edge.origin_file
-    ]);
-    format!("{relation_order}\0{fact}")
+    serde_json::to_writer(&mut key, &fact).expect("边只含字符串和 JSON 值");
+    String::from_utf8(key).expect("存储键只包含 UTF-8 字符串和 JSON")
 }
 
 /// 构造跨 memory/redb/dense 共用的事实键。

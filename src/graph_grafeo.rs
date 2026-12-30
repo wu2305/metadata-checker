@@ -1747,25 +1747,29 @@ impl GraphWriteStore for GrafeoGraphStore {
         nodes: &[Cow<'_, Node>],
         edges: &[&Edge],
     ) -> GraphStoreResult<bool> {
-        let wanted_edges: EdgeSet<&Edge> = edges.iter().copied().collect();
-        let stale_edges: EdgeSet<Edge> = self
-            .seen_edges
-            .iter()
-            .filter(|edge| !wanted_edges.contains(edge))
-            .cloned()
-            .collect();
-        drop(wanted_edges);
-        self.remove_edges(&stale_edges)?;
-
-        let wanted_ids: HashSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
-        let stale_ids: Vec<String> = self
-            .node_ids
-            .keys()
-            .filter(|id| !wanted_ids.contains(id.as_str()))
-            .cloned()
-            .collect();
-        if !stale_ids.is_empty() {
-            self.remove_nodes_by_ids(&stale_ids)?;
+        // 新库没有待撤回的内容，不为全部事实再建两张临时哈希表。
+        if !self.seen_edges.is_empty() {
+            let wanted_edges: EdgeSet<&Edge> = edges.iter().copied().collect();
+            let stale_edges: EdgeSet<Edge> = self
+                .seen_edges
+                .iter()
+                .filter(|edge| !wanted_edges.contains(edge))
+                .cloned()
+                .collect();
+            drop(wanted_edges);
+            self.remove_edges(&stale_edges)?;
+        }
+        if !self.node_ids.is_empty() {
+            let wanted_ids: HashSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
+            let stale_ids: Vec<String> = self
+                .node_ids
+                .keys()
+                .filter(|id| !wanted_ids.contains(id.as_str()))
+                .cloned()
+                .collect();
+            if !stale_ids.is_empty() {
+                self.remove_nodes_by_ids(&stale_ids)?;
+            }
         }
 
         for node in nodes {

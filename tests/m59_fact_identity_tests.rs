@@ -258,3 +258,41 @@ fn shadow_only_database_cannot_be_silently_upgraded() {
         });
     assert_eq!(marker, None);
 }
+
+/// 与既有 redb 键逐字节比较，尤其覆盖空串、分隔符、转义字符和嵌套元数据。
+#[test]
+fn stored_fact_keys_stay_byte_compatible() {
+    let strings = ["", "a", "a|b", "\0", "a!", "中.文", "值\n\t\"\\", "🤝"];
+    for from in strings {
+        for to in strings {
+            for field_path in [None, Some(String::new()), Some(format!("{from}|{to}"))] {
+                for meta in [None, Some(json!({"b":[from,to,null,12.5],"a":{"k":true}}))] {
+                    let edge = Edge {
+                        from: from.into(),
+                        to: to.into(),
+                        edge_type: EdgeType::ActionReads,
+                        field_path: field_path.clone(),
+                        meta,
+                        origin_file: Some(format!("{to}/{from}.spg")),
+                    };
+                    let prefix = format!(
+                        "{}|{}|{}|{}",
+                        edge.from,
+                        edge.to,
+                        json!(edge.edge_type),
+                        edge.field_path.as_deref().unwrap_or("")
+                    );
+                    let old = json!([
+                        edge.from,
+                        edge.to,
+                        edge.edge_type,
+                        edge.field_path,
+                        edge.meta,
+                        edge.origin_file
+                    ]);
+                    assert_eq!(edge_storage_key(&edge), format!("{prefix}\0{old}"));
+                }
+            }
+        }
+    }
+}

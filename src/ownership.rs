@@ -313,7 +313,21 @@ fn desired_edges(ledgers: &BTreeMap<String, FileContributionLedger>) -> Vec<&Edg
 
 /// 按内容排序，使同一批边每次写入的先后一致。
 pub(crate) fn sort_edges(edges: &mut [&Edge]) {
-    edges.sort_by_cached_key(|edge| sort_text(edge));
+    // 完整 JSON 中前四项按固定顺序出现，字段名相同。先比这四个值的 JSON，
+    // 只有关系相同的平行边才需要展开 meta 和 origin_file 来打破平局。
+    let relation =
+        |edge: &Edge| sort_text(&(&edge.from, &edge.to, &edge.edge_type, &edge.field_path));
+    edges.sort_by_cached_key(|edge| relation(edge));
+    for group in edges.chunk_by_mut(|a, b| {
+        a.from == b.from
+            && a.to == b.to
+            && a.edge_type == b.edge_type
+            && a.field_path == b.field_path
+    }) {
+        if group.len() > 1 {
+            group.sort_by_cached_key(|edge| sort_text(edge));
+        }
+    }
 }
 
 /// 排序用的完整内容文本。
@@ -487,5 +501,35 @@ mod tests {
         let conflicts = rebuild_graph_from_ledgers(&mut store, &ledgers).unwrap();
         assert_eq!(conflicts, Vec::new());
         assert_eq!(store.iter_nodes().unwrap().count(), 1);
+    }
+
+    /// 旧版按完整 JSON 排序。引号、空格和短前缀会使 JSON 顺序不同于 Rust 字符串顺序。
+    #[test]
+    fn relation_sort_preserves_full_json_order() {
+        let mut data = Vec::new();
+        for part in ["a", "a ", "a!", "a\n", "a|b", "a\0", "a\"", "中文"] {
+            for to in ["t", "t@2", "t ", "t\u{1}"] {
+                for ty in [EdgeType::ActionReads, EdgeType::FieldWrite] {
+                    for path in [None, Some(String::new()), Some(format!("{part}.{to}"))] {
+                        for rev in [2, 0, 1] {
+                            data.push(Edge {
+                                from: part.into(),
+                                to: to.into(),
+                                edge_type: ty.clone(),
+                                field_path: path.clone(),
+                                meta: Some(serde_json::json!({"x":rev%2,"text":part})),
+                                origin_file: Some(format!("{rev}.spg")),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut expected: Vec<_> = data.iter().collect();
+        let mut actual = expected.clone();
+        expected.sort_by_cached_key(|edge| sort_text(edge));
+        actual.reverse();
+        sort_edges(&mut actual);
+        assert_eq!(actual, expected);
     }
 }

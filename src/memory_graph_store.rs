@@ -10,6 +10,7 @@ use crate::graph_store::{
 };
 use crate::ownership::FileContributionLedger;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// 内存图存储
 ///
@@ -25,10 +26,11 @@ pub struct MemoryGraphStore {
     /// 同一个节点从两条路径读出两种内容。redb 侧走 petgraph 的
     /// `node_weight` 实时查，从来没有这个问题。现在读时按 id 现查
     /// （见 `neighbors_of`），结构上消除了不一致的可能。
-    outgoing: HashMap<String, Vec<Edge>>,
-    incoming: HashMap<String, Vec<Edge>>,
+    outgoing: HashMap<String, Vec<Arc<Edge>>>,
+    incoming: HashMap<String, Vec<Arc<Edge>>>,
     /// M59-B1：边去重键集合，与 `graph_redb` 的 `seen_edges` 同口径。
-    seen_edges: HashSet<crate::graph_store::EdgeFactKey>,
+    /// 同一份边供出边表、入边表和去重集合共享，按内容（包括来源和元数据）比较。
+    seen_edges: crate::graph::EdgeSet<Arc<Edge>>,
     file_states: HashMap<String, FileState>,
     checkpoint: Option<crate::diff_refresh::DiffRefreshCheckpoint>,
     /// M59 S2 P2-2：内存账本。测试替身要让 `rebuild_graph_from_ledgers` 的
@@ -43,7 +45,7 @@ impl MemoryGraphStore {
             nodes: HashMap::new(),
             outgoing: HashMap::new(),
             incoming: HashMap::new(),
-            seen_edges: HashSet::new(),
+            seen_edges: Default::default(),
             file_states: HashMap::new(),
             checkpoint: None,
             ownership_ledgers: BTreeMap::new(),
@@ -58,12 +60,15 @@ impl MemoryGraphStore {
         nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         let mut outgoing = self.outgoing;
         let mut edges = Vec::with_capacity(self.seen_edges.len());
+        // 两个索引释放后，出边表持有唯一引用，转到账本时直接移交边的所有权。
+        drop(self.incoming);
+        drop(self.seen_edges);
         for node in &nodes {
             if let Some(mut bucket) = outgoing.remove(&node.id) {
                 bucket.sort_by_cached_key(|edge| {
                     std::cmp::Reverse(crate::graph_store::edge_storage_key(edge))
                 });
-                edges.append(&mut bucket);
+                edges.extend(bucket.into_iter().map(Arc::unwrap_or_clone));
             }
         }
         (nodes, edges)
@@ -118,7 +123,11 @@ impl MemoryGraphStore {
 
     /// 按 id 现查端点，拼出邻居视图。端点必然存在（建边时校验过、
     /// 删节点时连带删边），缺失只可能是内部不变量被破坏，故跳过而非 panic。
-    fn neighbors_of(&self, edges: Option<&Vec<Edge>>, take_target: bool) -> Vec<GraphEdgeView> {
+    fn neighbors_of(
+        &self,
+        edges: Option<&Vec<Arc<Edge>>>,
+        take_target: bool,
+    ) -> Vec<GraphEdgeView> {
         let Some(edges) = edges else {
             return Vec::new();
         };
@@ -128,7 +137,7 @@ impl MemoryGraphStore {
                 let other = if take_target { &e.to } else { &e.from };
                 self.nodes.get(other).map(|n| GraphEdgeView {
                     node: n.clone(),
-                    edge: e.clone(),
+                    edge: e.as_ref().clone(),
                 })
             })
             .collect()
@@ -170,7 +179,7 @@ impl GraphReadStore for MemoryGraphStore {
     }
 
     fn edge_count(&self) -> GraphStoreResult<usize> {
-        Ok(self.outgoing.values().map(|v| v.len()).sum())
+        Ok(self.seen_edges.len())
     }
 
     fn iter_nodes(&self) -> GraphStoreResult<Box<dyn Iterator<Item = Node> + '_>> {
@@ -201,10 +210,8 @@ impl GraphWriteStore for MemoryGraphStore {
             return Ok(());
         }
         // M59-B1：按完整事实去重，保留不同来源的证据，与 redb 的 seen_edges 同口径。
-        if !self
-            .seen_edges
-            .insert(crate::graph_store::edge_dedup_key(&edge))
-        {
+        let edge = Arc::new(edge);
+        if !self.seen_edges.insert(Arc::clone(&edge)) {
             return Ok(());
         }
         self.outgoing
@@ -234,8 +241,8 @@ impl GraphWriteStore for MemoryGraphStore {
 
         // M59-B1：去重键必须一起清，否则节点被删又重建后，原来那条边会被
         // 当成重复边丢弃——图里永久缺一条边。redb 侧对 seen_edges 做同样的 retain。
-        self.seen_edges.retain(|(from, to, _, _, _, _)| {
-            !removed_ids.contains(from.as_str()) && !removed_ids.contains(to.as_str())
+        self.seen_edges.retain(|edge| {
+            !removed_ids.contains(edge.from.as_str()) && !removed_ids.contains(edge.to.as_str())
         });
         Ok(())
     }
