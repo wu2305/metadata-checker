@@ -14,12 +14,30 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+/// BI formatVarName 和 ModelFieldBuilder.getShortId 用于表单的字段键。
+/// 首位数字、点号、空格等都需要方括号，右括号写两次。getField 对生成的键转大写。
+fn submit_field_key(name: &str) -> String {
+    let bare = name.chars().enumerate().all(|(index, c)| {
+        c.is_ascii_alphabetic()
+            || matches!(c, '_' | '$' | '@' | '一'..='龥')
+            || (index != 0 && c.is_ascii_digit())
+    });
+    let upper = name.to_uppercase();
+    if bare {
+        upper
+    } else {
+        format!("[{}]", upper.replace(']', "]]"))
+    }
+}
+
 /// 一个数据模型：它的身份，以及从引用写法到列的对应。
 #[derive(Debug, Clone)]
 pub struct ModelFields {
     pub target: Arc<ModelTarget>,
     /// 小写 `dbfield` 到列的标识，见 [`super::columns`]。
     columns: HashMap<String, String>,
+    /// 表单按可见列的短 id 查找，不接受任意显示名。
+    submit_columns: HashMap<String, String>,
     /// 显示名到列的标识。
     display_names: HashMap<String, String>,
     /// 定义里声明的参数名。
@@ -35,6 +53,7 @@ impl ModelFields {
     pub fn new(target: ModelTarget, definition: Value) -> Self {
         let fields = crate::tbl_single::with_all_fields(definition);
         let mut columns = HashMap::new();
+        let mut submit_columns = HashMap::new();
         let mut display_names = HashMap::new();
         let mut names = HashMap::new();
         let mut dimension_tables = HashMap::new();
@@ -44,9 +63,15 @@ impl ModelFields {
             let column = text("dbfield")
                 .filter(|name| !name.is_empty())
                 .unwrap_or(&key);
-            columns
+            let physical = columns
                 .entry(column.to_lowercase())
                 .or_insert_with(|| key.clone());
+            // createField 在登记字段前跳过隐藏列；物理表定义仍要保留。
+            if field.get("hidden") != Some(&Value::Bool(true))
+                && field.get("isFolder") != Some(&Value::Bool(true))
+            {
+                submit_columns.insert(submit_field_key(column), physical.clone());
+            }
             if let Some(name) = text("name").filter(|name| !name.is_empty()) {
                 display_names.insert(name.to_string(), key.clone());
                 names.insert(key.clone(), name.to_string());
@@ -64,6 +89,7 @@ impl ModelFields {
             params,
             target: Arc::new(target),
             columns,
+            submit_columns,
             display_names,
             names,
             dimension_tables,
@@ -73,6 +99,13 @@ impl ModelFields {
     /// 物理列名对应的列标识；大小写不敏感。
     pub fn column(&self, column: &str) -> Option<&str> {
         self.columns.get(&column.to_lowercase()).map(String::as_str)
+    }
+
+    /// 仅处理 compileSubmitField 所用的模型字段短名。
+    pub(crate) fn submit_column(&self, written: &str) -> Option<&str> {
+        self.submit_columns
+            .get(&written.to_uppercase())
+            .map(String::as_str)
     }
 
     /// 同 [`Self::column`]，物理列名对不上时再按显示名找：`.spg` 页面两种写法都有。

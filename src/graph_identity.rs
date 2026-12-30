@@ -257,9 +257,28 @@ pub(crate) fn is_table_field_id(id: &str) -> bool {
     id.strip_prefix("field:").and_then(table_file_of).is_some()
 }
 
+/// 只转义页面字段 id 里的来源段。路径和列允许原有点号，不参与转义。
+/// 先转义字面百分号，保证 `m.a`、`m%2Ea` 与 `m` 的 `a.id` 列不会相互覆盖。
+pub(crate) fn page_field_local(source: &str, column: &str) -> String {
+    if source.contains(['.', '%']) {
+        let escaped = source.replace('%', "%25").replace('.', "%2E");
+        format!("{escaped}.{column}")
+    } else {
+        format!("{source}.{column}")
+    }
+}
+
+/// 与 [`page_field_local`] 相反。禁止在页面路径、普通模型节点或物理字段上反转义。
+fn field_source(encoded: &str) -> String {
+    encoded.replace("%2E", ".").replace("%25", "%")
+}
+
 /// 模型 `model_id` 的列 `column` 的节点 id：表文件的列用 `|` 隔开，其余用 `.`。
 pub fn field_node_id(model_id: &str, column: &str) -> String {
     let local = model_id.strip_prefix("model:").unwrap_or(model_id);
+    if let Some((page, source)) = local.split_once('|') {
+        return format!("field:{page}|{}", page_field_local(source, column));
+    }
     let separator = if is_table_file(local) { '|' } else { '.' };
     format!("field:{local}{separator}{column}")
 }
@@ -302,16 +321,34 @@ pub fn defined_field_id(model_id: &str, definition: &serde_json::Value) -> Optio
 /// 列所属的模型 id 与列；[`field_node_id`] 的逆运算。
 pub fn split_field_id(field_id: &str) -> Option<(String, &str)> {
     let local = field_id.strip_prefix("field:")?;
-    let (model, column) = match table_file_of(local) {
-        Some(parts) => parts,
-        // 页面路径里也有 `.`，要从局部名开始找
-        None => {
-            let start = local.find('|').map_or(0, |bar| bar + 1);
-            let dot = start + local[start..].find('.')?;
-            (&local[..dot], &local[dot + 1..])
-        }
-    };
+    if let Some((table, column)) = table_file_of(local) {
+        return Some((format!("model:{table}"), column));
+    }
+    if let Some((page, field)) = local.split_once('|') {
+        let (source, column) = field.split_once('.')?;
+        let model = if source.contains('%') {
+            format!("model:{page}|{}", field_source(source))
+        } else {
+            format!("model:{page}|{source}")
+        };
+        return Some((model, column));
+    }
+    let (model, column) = local.split_once('.')?;
     Some((format!("model:{model}"), column))
+}
+
+/// 人输入的字段短名按数据源原名匹配。边界不同而拼写相同的两个目标都要交给调用方。
+fn matches_short_name(kind: NodeIdKind, local: &str, target: &str) -> bool {
+    let short = short_name(local);
+    if kind == NodeIdKind::Field
+        && table_file_of(local).is_none()
+        && local.contains('|')
+        && let Some((source, column)) = short.split_once('.')
+        && source.contains('%')
+    {
+        return format!("{}.{column}", field_source(source)) == target;
+    }
+    short == target
 }
 
 /// 人写目标时用的短名，`local` 是 id 里 kind 之后的部分：表文件取文件名，页面局部名去掉页面段，字段再接 `.列`。
@@ -585,7 +622,7 @@ pub fn resolve_node_target(
         };
         if node.id == target {
             exact = Some(node);
-        } else if short_name(node_rest) == rest {
+        } else if matches_short_name(kind, node_rest, rest) {
             candidates.push(node);
         }
     }
@@ -608,6 +645,65 @@ pub fn resolve_node_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 页面数据源可以自带点号、百分号及看似转义的字面量。列名和路径必须原样保留。
+    #[test]
+    fn page_fields_are_injective_and_invertible_across_dotted_model_boundaries() {
+        assert!(matches_short_name(
+            NodeIdKind::Field,
+            "p.spg|m%2Ea.id",
+            "m.a.id"
+        ));
+        assert!(matches_short_name(
+            NodeIdKind::Field,
+            "p.spg|m.a.id",
+            "m.a.id"
+        ));
+        assert!(matches_short_name(
+            NodeIdKind::Field,
+            "p.spg|m%252Ea.id",
+            "m%2Ea.id"
+        ));
+        assert!(!matches_short_name(
+            NodeIdKind::Field,
+            "p.spg|m%252Ea.id",
+            "m.a.id"
+        ));
+        assert!(matches_short_name(
+            NodeIdKind::Model,
+            "p.spg|m%2Ea",
+            "m%2Ea"
+        ));
+        let mut ids = std::collections::BTreeSet::new();
+        for source in [
+            "m",
+            "m.a",
+            "m%2Ea",
+            "m%2ea",
+            "m%252Ea",
+            "%",
+            ".",
+            "门.店%号",
+            "m.a.b",
+        ] {
+            for column in ["id", "a.id", "b.id", "a.b.id", "*", "%2E", "客户.姓名"] {
+                let model = format!("model:app/a%2Eb.app/p.spg|{source}");
+                let field = field_node_id(&model, column);
+                assert_eq!(split_field_id(&field), Some((model, column)), "{field}");
+                assert_eq!(id_shape_problem(&field), None);
+                assert!(ids.insert(field.clone()), "{field}");
+            }
+        }
+        assert_eq!(
+            field_node_id("model:p.spg|m.a", "id"),
+            "field:p.spg|m%2Ea.id"
+        );
+        assert_eq!(
+            field_node_id("model:p.spg|m%2Ea", "id"),
+            "field:p.spg|m%252Ea.id"
+        );
+        assert_eq!(field_node_id("model:m.a.tbl", "a.id"), "field:m.a.tbl|a.id");
+    }
 
     /// 目的：列的 id 能拆回所属模型和列，不受路径里的点影响；短名是人写目标时的写法。
     #[test]

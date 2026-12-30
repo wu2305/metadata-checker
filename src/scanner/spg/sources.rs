@@ -82,7 +82,6 @@ impl PageSources {
     pub(super) fn resolve(
         page: &str,
         meta: &SuperPageMetadata,
-        references: &PageReferences,
         identity: PageIdentityMode<'_>,
     ) -> Result<Self> {
         let mut found = Self::default();
@@ -99,26 +98,42 @@ impl PageSources {
                 found.read_flow(page, source, content, &json_path, identity)?;
             }
         }
+        Ok(found)
+    }
+
+    /// 先有数据源列清单才能确定 submitField 的归属，再处理引用涉及的选项表和维表。
+    pub(super) fn resolve_references(
+        &mut self,
+        page: &str,
+        meta: &SuperPageMetadata,
+        references: &PageReferences,
+        identity: PageIdentityMode<'_>,
+    ) -> Result<()> {
         if let PageIdentityMode::InProject(project) = identity {
             for reference in &references.found {
                 if let ReferenceTarget::OptionColumn { source, field, .. } = &reference.target {
                     let key = (source.clone(), field.clone());
-                    if !found.option_tables.contains_key(&key) {
-                        let table = found.option_table(page, source, field, project)?;
-                        found.option_tables.insert(key, table);
+                    if !self.option_tables.contains_key(&key) {
+                        let table = self.option_table(page, source, field, project)?;
+                        self.option_tables.insert(key, table);
                     }
                 }
             }
             let of_sources = source_expressions(meta);
             let of_sources = of_sources.iter().flat_map(|found| &found.references);
-            let targets = references.found.iter().map(|found| &found.target);
+            // 写入绑定的是整列，不沿列名中的点号访问维表。
+            let targets = references
+                .found
+                .iter()
+                .filter(|r| r.usage != crate::superpage::references::ReferenceUse::Write)
+                .map(|r| &r.target);
             for target in targets.chain(of_sources.map(|(_, target)| target)) {
-                if !found.dimension_columns.contains_key(target) {
-                    found.follow_dimensions(page, target, project)?;
+                if !self.dimension_columns.contains_key(target) {
+                    self.follow_dimensions(page, target, project)?;
                 }
             }
         }
-        Ok(found)
+        Ok(())
     }
 
     /// 沿 `字段.维表属性.…` 逐级找到维表的列。

@@ -2299,3 +2299,121 @@ fn action_reads_keep_row_and_form_roles_when_the_endpoint_matches() {
         set(&["field:model2.*", "field:data/tables/archive.tbl|*"])
     );
 }
+
+/// (m.a, id) 和 (m, a.id) 写入的物理列不同。不可把二者都编码为 m.a.id。
+#[test]
+fn dotted_source_and_dotted_column_remain_distinct_through_form_operations() {
+    let project = Project::new("dotted-bindings");
+    let mut content = page(json!([
+        {"id":"box","type":"panel","dataSet":"m.a","components":[
+            {"id":"x","type":"input","submitField":"id"}]},
+        {"id":"other","type":"panel","components":[
+            {"id":"x","type":"input","submitField":"m.[a.id]"}]},
+        button(json!([
+            {"id":"one","actionType":"submitData","submitRange":"component","submitComponent":["box"]},
+            {"id":"two","actionType":"submitData","submitRange":"component","submitComponent":["x"]},
+            {"id":"both","actionType":"validateForm","submitRange":"page"},
+            {"id":"clear","actionType":"resetData","submitRange":"component","submitComponent":["box"]}
+        ]))
+    ]));
+    content["sources"][0]["id"] = json!("m");
+    content["sources"][1]["id"] = json!("m.a");
+    project.write(
+        "data/tables/orders.tbl",
+        &json!({"dimensions":[
+            {"name":"a","dbfield":"a"},{"name":"a.id","dbfield":"a.id"}
+        ]}),
+    );
+    project.write(PAGE, &content);
+    project.scan();
+    let one = set(&["field:m%2Ea.id", "field:data/tables/archive.tbl|id"]);
+    let two = set(&["field:m.a.id", "field:data/tables/orders.tbl|a.id"]);
+    for op in ["ActionWrites", "ActionValidates"] {
+        assert_eq!(project.action_fields("one", op), one);
+        assert_eq!(project.action_fields("two", op), two);
+    }
+    assert_eq!(
+        project.action_fields("both", "ActionValidates"),
+        one.union(&two).cloned().collect()
+    );
+    assert_eq!(
+        project.action_fields("clear", "ActionLoadsData"),
+        set(&["field:m%2Ea.*", "field:data/tables/archive.tbl|*"])
+    );
+    for (instance, fields) in [("x", one), ("x@2", two)] {
+        let links = project.links(&component(instance));
+        let got = links
+            .iter()
+            .filter_map(|s| s.strip_prefix("FieldWrite ").map(String::from))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(got, fields);
+    }
+    assert!(
+        project
+            .diagnostics()
+            .iter()
+            .all(|(_, d)| !d.contains("has no column"))
+    );
+}
+
+/// ModelFieldBuilder 用 formatVarName 注册短名。带点列必须加方括号，隐藏列不会注册。
+/// 普通 m.ID 即使和宿主物理列的名字相同，也只是 m 的 id。
+#[test]
+fn literal_submit_columns_require_platform_spelling_and_follow_table_only_edits() {
+    let project = Project::with_page(
+        "literal-column",
+        json!([
+            {"id":"box","type":"panel","dataSet":"model2","components":[
+                {"id":"x","type":"input","submitField":"model1.ID"},
+                {"id":"y","type":"input","submitField":"[model1.ID]"},
+                {"id":"escaped","type":"input","submitField":"model2.[a]]b]"},
+                {"id":"hidden","type":"input","submitField":"secret"},
+                {"id":"bad","type":"input","submitField":"model2.model1.ID"},
+                {"id":"label","type":"input","submitField":"标签"}]},
+            button(json!([
+                {"id":"one","actionType":"submitData","submitRange":"component","submitComponent":["x","label","bad"]},
+                {"id":"two","actionType":"submitData","submitRange":"component","submitComponent":["y","hidden","escaped"]}
+            ]))
+        ]),
+    );
+    for (present, hidden) in [(true, true), (false, false), (true, false), (true, true)] {
+        let mut fields = vec![
+            json!({"name":"标签","dbfield":"id"}),
+            json!({"name":"secret","dbfield":"secret","hidden":hidden}),
+            json!({"name":"a]b","dbfield":"a]b"}),
+        ];
+        if present {
+            fields.push(json!({"name":"model1.id","dbfield":"model1.id"}));
+        }
+        project.write("data/tables/archive.tbl", &json!({"dimensions":fields}));
+        project.scan();
+        let one = set(&["field:model1.id", "field:data/tables/orders.tbl|id"]);
+        let mut two = set(&["field:model2.a]b", "field:data/tables/archive.tbl|a]b"]);
+        if present {
+            two.extend(set(&[
+                "field:model2.model1.id",
+                "field:data/tables/archive.tbl|model1.id",
+            ]));
+        }
+        if !hidden {
+            two.extend(set(&[
+                "field:model2.secret",
+                "field:data/tables/archive.tbl|secret",
+            ]));
+        }
+        for op in ["ActionWrites", "ActionValidates"] {
+            assert_eq!(project.action_fields("one", op), one);
+            assert_eq!(project.action_fields("two", op), two);
+        }
+        let diagnostics = project.diagnostics();
+        let reported = |i| {
+            diagnostics.iter().any(|(_, d)| {
+                d.contains(&format!("canvas.components[0].components[{i}].submitField"))
+            })
+        };
+        assert!(!reported(0) && !reported(2), "{diagnostics:?}");
+        assert_eq!(reported(1), !present, "{diagnostics:?}");
+        assert_eq!(reported(3), hidden, "{diagnostics:?}");
+        assert!(reported(4) && reported(5), "{diagnostics:?}");
+    }
+}

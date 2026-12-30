@@ -384,7 +384,7 @@ const NODE_TYPES: &[NodeTypeSchema] = &[
         id_prefixes: &["field", "param", "user", "system"],
         id_formats: &[
             "field:<path of the .tbl file>|<dbfield> (a column of a table; name holds the display name)",
-            "field:<page path>|<source id>.<dbfield> (a column used through, or defined by, a source of one page)",
+            "field:<page path>|<source id>.<dbfield> (in the source segment of page field ids, encode % as %25 and . as %2E. Keep the column and path verbatim)",
             "field:<path of the .tbl file>|* and field:<page path>|<source id>.* (stand for all columns; target of loadData-style writes)",
             "field:<model>.<display name> (only in a redb graph scanned without a project binding; see the Model notes)",
             "param:<page path>|<param name>",

@@ -283,8 +283,18 @@ impl PageReferences {
 ///
 /// 数据源自己的过滤条件不在这里：它们是 Condition 节点，见 [`crate::conditions`]。
 pub fn page_references(meta: &SuperPageMetadata) -> PageReferences {
+    page_references_with_fields(meta, &|_, _| false)
+}
+
+/// BI 的 compileSubmitField 优先尝试宿主模型上的完整列名，再按来源与列拆分。
+/// 只有项目扫描可以查询外部表的实际列清单。
+pub(crate) fn page_references_with_fields(
+    meta: &SuperPageMetadata,
+    has_field: &dyn Fn(&str, &str) -> bool,
+) -> PageReferences {
     let mut collector = Collector {
         names: PageNames::new(meta),
+        has_field,
         written: HashSet::new(),
         result: PageReferences::default(),
     };
@@ -562,6 +572,7 @@ enum Reading {
 }
 
 struct Collector<'v> {
+    has_field: &'v dyn Fn(&str, &str) -> bool,
     names: PageNames<'v>,
     /// 已经作为写入的列名收集过的位置，不再按读取解释。
     written: HashSet<String>,
@@ -694,8 +705,14 @@ impl<'v> Collector<'v> {
                 && object.get("submitData") != Some(&Value::Bool(false))
             {
                 let (source, column) = match field.split_once('.') {
-                    Some((name, column)) => (model(name), column),
-                    None => (scope.submit_model, field),
+                    Some((name, column))
+                        if !scope
+                            .submit_model
+                            .is_some_and(|id| (self.has_field)(id, field)) =>
+                    {
+                        (model(name), column)
+                    }
+                    _ => (scope.submit_model, field),
                 };
                 let path = format!("{path}.submitField");
                 if let Some(source) = source.filter(|_| !column.is_empty()) {

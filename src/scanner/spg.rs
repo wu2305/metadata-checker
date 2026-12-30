@@ -13,7 +13,6 @@ use crate::graph_write_guard::SchemaGuard;
 use crate::superpage::{ActionEnabled, SpgAction, SpgComponent, links_to_resource};
 use crate::ui_sources::{ModelFields, ModelTarget, TableIdentity, UiProject, columns};
 use anyhow::{Context, Result};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -92,8 +91,8 @@ struct PageScope<'a> {
     sources: &'a PageSources,
     /// 数据源里写的表路径。
     source_paths: &'a HashMap<String, String>,
-    /// 数据源上用表达式定义的字段（`<数据源>.<字段>`）；它们只在本页存在，表里没有这一列。
-    custom_fields: HashSet<String>,
+    /// 数据源上用表达式定义的字段，只在本页存在。
+    custom_fields: HashSet<(&'a str, &'a str)>,
     /// 本页声明的参数，按 id 查。
     params: HashMap<&'a str, &'a crate::superpage::SpgParam>,
     /// 是否启用页面局部身份；false 时所有 model/field 保持全局。
@@ -148,15 +147,17 @@ impl<'a> PageScope<'a> {
         ModelTarget::table(path, TableIdentity::Name).map(Some)
     }
 
-    /// 引用写到的字段所在的列。`客户.名称` 是先取本表的 `客户` 列，再取维表的 `名称`，
-    /// 本表里没有叫 `客户.名称` 的列。
-    ///
-    /// 写法只差大小写，或写的是显示名时，换成表里登记的标识，使一列只有一个节点。
-    fn column<'f>(&'f self, model: &str, field: &'f str) -> &'f str {
-        if !self.enabled {
+    /// 读表达式的 `客户.名称` 先取本表的 `客户`，再取维表列。写入已经绑定到整列，
+    /// 不能把列名中的点解释为维表路径。列名统一为表内登记的标识。
+    fn column<'f>(&'f self, model: &str, field: &'f str, writing: bool) -> &'f str {
+        if !self.enabled || field.is_empty() {
             return field;
         }
-        let column = field.split_once('.').map_or(field, |(column, _)| column);
+        let column = if writing {
+            field
+        } else {
+            field.split_once('.').map_or(field, |(column, _)| column)
+        };
         match self.sources.column(model, column) {
             Column::Known(key) if !self.is_custom(model, column) => key,
             _ => column,
@@ -189,7 +190,7 @@ impl<'a> PageScope<'a> {
     }
 
     fn is_custom(&self, model: &str, column: &str) -> bool {
-        self.custom_fields.contains(&format!("{model}.{column}"))
+        self.custom_fields.contains(&(model, column))
     }
 
     /// 模型 id：局部 source 带页面段，其余走全局身份。
@@ -209,8 +210,8 @@ impl<'a> PageScope<'a> {
 
     /// 字段 id：归属判断沿用其模型（`model.field` 的 model 段）。
     fn field_id(&self, model: &str, field: &str) -> Result<String> {
-        let local = format!("{model}.{field}");
         if self.is_local(model) {
+            let local = crate::graph_identity::page_field_local(model, field);
             crate::graph_identity::page_local_node_id(
                 crate::graph_identity::NodeIdKind::Field,
                 self.page,
@@ -218,6 +219,7 @@ impl<'a> PageScope<'a> {
             )
             .with_context(|| format!("invalid page-local field id {local}"))
         } else {
+            let local = format!("{model}.{field}");
             crate::graph_identity::global_node_id(crate::graph_identity::NodeIdKind::Field, &local)
                 .with_context(|| format!("invalid global field id {local}"))
         }
@@ -305,7 +307,10 @@ enum FormOperation {
     Recalculate { missing_components: bool },
 }
 
-/// 页面里可提交的输入组件，以及它们写入的 `<数据源>.<字段>`。
+/// 数据源 id 和列名都可能带点。编译后保持这两段独立，避免动作再拆一次时改写归属。
+type SubmitField<'a> = (&'a str, &'a str);
+
+/// 页面里可提交的输入组件，以及它们写入的数据源和列。
 struct SubmitFields<'a> {
     names: crate::superpage::page_names::PageNames<'a>,
     blocked: HashSet<&'a str>,
@@ -314,7 +319,7 @@ struct SubmitFields<'a> {
     nested_canvases: HashSet<&'a str>,
     skipped_parts: HashSet<&'a str>,
     /// `(组件 id, submitField)`，按页面顺序；上传、签名一类组件一个写几列，各占一项。
-    fields: Vec<(&'a str, Cow<'a, str>)>,
+    fields: Vec<(&'a str, SubmitField<'a>)>,
     /// 按先序提取组件，因此一个子树的全部字段连续。旧库的重复 id 无法唯一定位子树。
     subtrees: Option<HashMap<&'a str, std::ops::Range<usize>>>,
     components: HashMap<&'a str, &'a SpgComponent>,
@@ -354,10 +359,9 @@ impl<'a> SubmitFields<'a> {
                 blocked.insert(component.id.as_str());
             }
         }
-        let mut columns: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut columns: HashMap<&str, Vec<SubmitField<'a>>> = HashMap::new();
         for (owner, source, column) in references.component_writes() {
-            let column = format!("{source}.{column}");
-            columns.entry(owner).or_default().push(column);
+            columns.entry(owner).or_default().push((source, column));
         }
         let mut fields = Vec::new();
         let mut subtrees =
@@ -377,10 +381,12 @@ impl<'a> SubmitFields<'a> {
                 if settings.is_none()
                     && let Some(field) = component.properties.get("submitField")
                 {
-                    fields.push((id, Cow::Borrowed(field.as_str())));
+                    // 未绑定项目的旧图使用原始属性，没有编译后的引用表。
+                    fields.push((id, field.split_once('.').unwrap_or((field, ""))));
                 }
-                let columns = columns.remove(id).unwrap_or_default();
-                fields.extend(columns.into_iter().map(|column| (id, Cow::Owned(column))));
+                if let Some(own) = columns.remove(id) {
+                    fields.extend(own.into_iter().map(|field| (id, field)));
+                }
             }
             if let Some(spans) = &mut subtrees {
                 spans.insert(id, first..fields.len());
@@ -409,16 +415,16 @@ impl<'a> SubmitFields<'a> {
         }
     }
 
-    fn of_component(&self, id: &str) -> Option<&str> {
+    fn of_component(&self, id: &str) -> Option<SubmitField<'a>> {
         if let Some(spans) = &self.subtrees {
             // 子树可能只有后代有字段，重置单个组件时不能把后代的字段算给它。
             let (owner, field) = self.fields.get(spans.get(id)?.start)?;
-            return (*owner == id).then_some(field.as_ref());
+            return (*owner == id).then_some(*field);
         }
         self.fields
             .iter()
             .find(|(owner, _)| *owner == id)
-            .map(|(_, field)| field.as_ref())
+            .map(|(_, field)| *field)
     }
 
     /// 提交、校验和表单重算动作包括的字段。范围的含义与平台执行时一致：点名容器时包括里面的全部输入；
@@ -428,7 +434,7 @@ impl<'a> SubmitFields<'a> {
         host: &SpgComponent,
         action: &SpgAction,
         operation: FormOperation,
-    ) -> Vec<&str> {
+    ) -> Vec<SubmitField<'a>> {
         if action.submit_range.as_deref().is_some_and(|range| {
             crate::superpage::switches::invalid_form_range(&action.action_type, range)
         }) {
@@ -471,10 +477,9 @@ impl<'a> SubmitFields<'a> {
             }
             Some("dataset") => {
                 let sources = self.names.data_sets(&action.data_sets);
-                let in_source = |field: &&str| {
-                    field
-                        .split_once('.')
-                        .and_then(|(id, _)| self.names.source(id))
+                let in_source = |(source, _): &SubmitField<'_>| {
+                    self.names
+                        .source(source)
                         .is_some_and(|id| sources.contains(&id))
                 };
                 return self.all().into_iter().filter(in_source).collect();
@@ -542,7 +547,7 @@ impl<'a> SubmitFields<'a> {
             }
             for (id, field) in &self.fields[span.start.max(covered)..span.end] {
                 if in_scope(id) {
-                    result.push(field.as_ref());
+                    result.push(*field);
                 }
             }
             covered = span.end;
@@ -550,9 +555,9 @@ impl<'a> SubmitFields<'a> {
         result
     }
 
-    fn all(&self) -> Vec<&str> {
+    fn all(&self) -> Vec<SubmitField<'a>> {
         let fields = self.fields.iter();
-        fields.map(|(_, field)| field.as_ref()).collect()
+        fields.map(|(_, field)| *field).collect()
     }
 
     /// 组件自己和它外面的各层。旧库里重复的 id 没有编号，父子可能互指，所以限定层数。
@@ -686,14 +691,18 @@ fn report_tables(
 
     let custom_fields = custom_fields(value);
     // 目标列不在表里时的说明
-    let missing_column = |target: &ReferenceTarget| match target {
+    let missing_column = |target: &ReferenceTarget, writing: bool| match target {
         ReferenceTarget::Model {
             source,
             field: Some(field),
         } => {
-            let column = field.split('.').next().unwrap_or(field);
+            let column = if writing {
+                field.as_str()
+            } else {
+                field.split('.').next().unwrap_or(field)
+            };
             let missing = sources.column(source, column) == Column::Missing
-                && !custom_fields.contains(&format!("{source}.{column}"));
+                && !custom_fields.contains(&(source.as_str(), column));
             let table = sources.table_of(source);
             let holder = table.map_or(page, |table| &table.target.path);
             missing.then(|| {
@@ -732,7 +741,7 @@ fn report_tables(
         let source = ModelTarget::embedded(page, &expression.source, identity)?;
         let location = location(source.node_id(), &expression.json_path);
         let targets = expression.references.iter();
-        let missing = targets.filter_map(|(_, target)| missing_column(target));
+        let missing = targets.filter_map(|(_, target)| missing_column(target, false));
         for detail in expression.unresolved.iter().cloned().chain(missing) {
             diags.record_unresolved_reference(location.clone(), detail);
         }
@@ -745,7 +754,8 @@ fn report_tables(
         }
     }
     for reference in &references.found {
-        if let Some(detail) = missing_column(&reference.target) {
+        let writing = reference.usage == crate::superpage::references::ReferenceUse::Write;
+        if let Some(detail) = missing_column(&reference.target, writing) {
             diags.record_unresolved_reference(
                 location(reference.owner.node_id(page), &reference.json_path),
                 detail,
@@ -1285,7 +1295,7 @@ fn array_items<'v>(
 }
 
 /// 页面数据源的自定义字段；引用时写 `dbfield`，也可以写业务名。
-fn custom_fields(page: &serde_json::Value) -> HashSet<String> {
+fn custom_fields(page: &serde_json::Value) -> HashSet<(&str, &str)> {
     let mut names = HashSet::new();
     for source in array_items(page, "sources") {
         let Some(id) = source.get("id").and_then(|id| id.as_str()) else {
@@ -1294,7 +1304,7 @@ fn custom_fields(page: &serde_json::Value) -> HashSet<String> {
         for field in array_items(source, "customFields") {
             for key in ["dbfield", "name"] {
                 if let Some(name) = field.get(key).and_then(|name| name.as_str()) {
-                    names.insert(format!("{id}.{name}"));
+                    names.insert((id, name));
                 }
             }
         }
@@ -1320,15 +1330,10 @@ struct PhysicalNodes {
 fn ensure_referenced_nodes(
     graph: &mut dyn GraphWriteStore,
     model: &str,
-    field: &str,
+    column: &str,
     scope: &PageScope<'_>,
 ) -> Result<ReferencedNodes> {
     let model_path = scope.model_path(model);
-    // 只写了模型名时不找列：没有登记数据库列名的列，列名也是空的
-    let column = match field {
-        "" => "",
-        field => scope.column(model, field),
-    };
     let model_id = scope.model_id(model)?;
     let field_id = match column {
         "" => None,
@@ -1398,7 +1403,8 @@ fn link_model_reference(
     if scope.rejects(model) {
         return Ok(());
     }
-    let nodes = ensure_referenced_nodes(graph, model, field, scope)?;
+    let column = scope.column(model, field, field_edge_type == EdgeType::FieldWrite);
+    let nodes = ensure_referenced_nodes(graph, model, column, scope)?;
     let mut link = |to: &str, edge_type: &EdgeType, name: &str| {
         add_edge_with_meta(
             graph,
@@ -1638,12 +1644,42 @@ pub(super) fn process_parsed_page(
         .iter()
         .map(|source| source.id.clone())
         .collect();
+    let mut sources = PageSources::resolve(&page_key, &meta, identity_mode)?;
+    let custom_fields = custom_fields(&meta.raw);
     let mut references = if identity_mode.page_local() {
-        crate::superpage::references::page_references(&meta)
+        crate::superpage::references::page_references_with_fields(&meta, &|source, field| {
+            sources
+                .fields_of(source)
+                .is_some_and(|fields| fields.submit_column(field).is_some())
+                || custom_fields.contains(&(source, field))
+        })
     } else {
         Default::default()
     };
-    let sources = PageSources::resolve(&page_key, &meta, &references, identity_mode)?;
+    // 表单短名已按 BI 规则编译，下面的组件和动作共同使用列的真实标识。
+    // 取不到外部表清单时只能保留逻辑绑定。确定缺列的引用只留下原处诊断。
+    references.found.retain_mut(|reference| {
+        use crate::superpage::references::{ReferenceTarget,UnresolvedName};
+        if reference.key == "submitField"
+            && let ReferenceTarget::Model {source, field:Some(field)} = &mut reference.target
+            && let Some(fields) = sources.fields_of(source)
+        {
+            if let Some(column) = fields.submit_column(field) {
+                if field != column {
+                    column.clone_into(field);
+                }
+            } else if !custom_fields.contains(&(source.as_str(),field.as_str())) {
+                references.unresolved.push(UnresolvedName {
+                    owner: reference.owner.clone(),
+                    json_path: reference.json_path.clone(),
+                    detail:format!("{source} has no column {field} available to submitField (columns are defined in {})",fields.target.path),
+                });
+                return false;
+            }
+        }
+        true
+    });
+    sources.resolve_references(&page_key, &meta, &references, identity_mode)?;
     // 按原始引用位置报告，随后才为复制同名列的动作展开隐式列。
     if let Some((raw, counts)) = diagnostics {
         scan_page_reference_failures(
@@ -1655,21 +1691,6 @@ pub(super) fn process_parsed_page(
             counts,
         )?;
     }
-    let custom_fields = custom_fields(&meta.raw);
-    // 有权威列清单且编译失败时，诊断仍保留，组件及动作都不再对这列产生写入。
-    // 暂时取不到清单的外部表仍保留逻辑绑定。
-    references.found.retain(|reference| {
-        if reference.key == "submitField"
-            && let crate::superpage::references::ReferenceTarget::Model {
-                source,
-                field: Some(field),
-            } = &reference.target
-            && sources.column(source, field) == Column::Missing
-        {
-            return custom_fields.contains(&format!("{source}.{field}"));
-        }
-        true
-    });
     references.expand_copies(|id| sources.fields_of(id));
     let scope = PageScope {
         page: &page_key,
@@ -2237,10 +2258,10 @@ pub(super) fn process_parsed_page(
                         if !enabled {
                             continue;
                         }
-                        for submit_field in submit_fields.of_action(comp, action, operation) {
-                            let Some((model, field)) = submit_field.split_once('.') else {
+                        for (model, field) in submit_fields.of_action(comp, action, operation) {
+                            if field.is_empty() {
                                 continue;
-                            };
+                            }
                             let action_meta = serde_json::json!({
                                 "reason": format!("Action '{}' {verb} field '{field}'", action.action_type),
                                 "actor_kind": "action",
@@ -2249,7 +2270,7 @@ pub(super) fn process_parsed_page(
                                 "trigger": action.trigger_type,
                                 "target_model": model,
                                 "target_field": field,
-                                "source_expr": submit_field,
+                                "source_expr": format!("{model}.{field}"),
                             });
                             add_model_write_with_scope(
                                 graph,
@@ -2640,17 +2661,15 @@ pub(super) fn process_parsed_page(
                                     .is_some_and(|s| s.missing_form_components(&comp.id, index)),
                             };
                             // 行键按模型清除。重叠的根及多个同源输入只贡献一条模型关系。
-                            for field in submit_fields.of_action(comp, action, operation) {
-                                if let Some((model, _)) = field.split_once('.') {
-                                    targets.insert(model);
-                                }
+                            for (model, _) in submit_fields.of_action(comp, action, operation) {
+                                targets.insert(model);
                             }
                         }
                     } else {
                         targets.extend(action.data_set.as_deref());
                         for sc in selected.clone() {
-                            if let Some(field) = submit_fields.of_component(sc) {
-                                targets.insert(field.split('.').next().unwrap_or(field));
+                            if let Some((model, _)) = submit_fields.of_component(sc) {
+                                targets.insert(model);
                             }
                         }
                     }
@@ -3116,7 +3135,7 @@ mod submit_scope_tests {
             let fields = SubmitFields::new(&meta, &references, Some(&settings));
             assert_eq!(fields.of_component("left"), None);
             assert_eq!(fields.of_component("empty"), None);
-            assert_eq!(fields.of_component("x@3"), Some("s.right"));
+            assert_eq!(fields.of_component("x@3"), Some(("s", "right")));
             let host = meta.components.last().unwrap();
             let mut action = host.actions[0].clone();
             for mask in 0..256 {
@@ -3145,13 +3164,13 @@ mod submit_scope_tests {
                     let inner = (right || chosen(3)) && allowed(4);
                     let mut wanted = Vec::new();
                     if left {
-                        wanted.push("s.left");
+                        wanted.push(("s", "left"));
                     }
                     if (inner || chosen(4)) && allowed(8) {
-                        wanted.push("s.right");
+                        wanted.push(("s", "right"));
                     }
                     if all || chosen(5) {
-                        wanted.push("s.literal");
+                        wanted.push(("s", "literal"));
                     }
                     assert_eq!(
                         fields.of_action(

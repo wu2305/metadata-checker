@@ -144,7 +144,12 @@ pub(super) fn link_condition(
         let nodes = match target {
             ReferenceTarget::Model { source, field } => {
                 let field = field.as_deref().unwrap_or_default();
-                let nodes = ensure_referenced_nodes(graph, source, field, scope)?;
+                let nodes = ensure_referenced_nodes(
+                    graph,
+                    source,
+                    scope.column(source, field, false),
+                    scope,
+                )?;
                 let own = nodes.field_id.into_iter().chain([nodes.model_id]);
                 own.chain(dimension_column_nodes(graph, target, scope)?)
                     .collect()
@@ -296,7 +301,7 @@ fn link_reference(
         let (target, target_edge) = if field.is_empty() {
             (scope.model_id(source)?, edge_type.clone())
         } else {
-            let id = scope.field_id(source, scope.column(source, field))?;
+            let id = scope.field_id(source, scope.column(source, field, writes))?;
             let on_field = if writes {
                 EdgeType::FieldWrite
             } else {
