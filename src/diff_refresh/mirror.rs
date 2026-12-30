@@ -77,12 +77,21 @@ pub fn apply_changeset_to_mirror(
             report.deleted += 1;
             continue;
         }
-        let file_ref = RemoteFileRef::try_new(
+        let mut file_ref = RemoteFileRef::try_new(
             &manifest.project_ref,
             &event.source_path,
             Some(event.file_id.clone()),
         )
         .map_err(|e| anyhow!("invalid diff refresh file ref: {e}"))?;
+        // getFileContent 只返回正文，版本来自已经读取的活动清单。完整前缀
+        // 包含文件 ID，不能简单地用冒号切割文件 ID 或版本字符串。
+        file_ref.revision = event
+            .event_id
+            .strip_prefix("active:")
+            .and_then(|text| text.strip_prefix(id))
+            .and_then(|text| text.strip_prefix(':'))
+            .filter(|version| !version.is_empty())
+            .map(str::to_owned);
         let content = provider
             .fetch_metafile_content(&file_ref)
             .with_context(|| format!("failed to fetch diff refresh file {}", event.source_path))?;
@@ -110,17 +119,27 @@ pub fn apply_changeset_to_mirror(
                 report.written += 1;
             }
         }
+        // 恢复、仅改路径的操作即使没有改动字节，也必须等新路径提交后再确认。
+        let indexed_hash = prior.and_then(|file| {
+            if (file.deleted || file.source_path != event.source_path)
+                && file.indexed_hash.as_ref() == Some(&hash)
+            {
+                None
+            } else {
+                file.indexed_hash
+            }
+        });
         changed.insert(
             id,
             RemoteSessionFile {
                 source_path: event.source_path.clone(),
                 file_id: Some(event.file_id.clone()),
-                revision: content.revision,
+                revision: content.revision.or(file_ref.revision),
                 etag: None,
                 mtime: Some(event.updated_at_ms),
                 size: Some(content.raw_text.len() as u64),
                 hash: Some(hash),
-                indexed_hash: prior.and_then(|file| file.indexed_hash),
+                indexed_hash,
                 deleted: false,
             },
         );

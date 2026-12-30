@@ -13,7 +13,7 @@
 //! `INVALID_DELETE_EVENT_ID`；任一错误使整次 poll 失败、双 cursor 均不推进。
 //! bootstrap 的字段错误统一返回 `DIFF_REFRESH_BOOTSTRAP_FAILED`。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Deserializer};
@@ -300,26 +300,42 @@ impl<T: BiMetaFilesTransport> BiMetaFilesChangeSource<T> {
     }
 }
 
-impl<T: BiMetaFilesTransport> MetaFilesChangeSource for BiMetaFilesChangeSource<T> {
-    /// 双 cursor 独立过滤：active 只走 `since.active`，deleted 只走
-    /// `since.deleted`；任一映射错误使整次 poll 失败、双 cursor 均不推进。
-    fn poll(&self, since: &MetaFilesWatermark) -> Result<ChangeSet> {
-        let active_list = self.transport.list_active_files(&self.project_ref)?;
-        let deleted_list = self.transport.list_deleted_files(&self.project_ref)?;
-
-        let mut accepted_active: Vec<ChangedRemoteFile> = Vec::new();
-        for info in &active_list {
-            // 先过滤非 spg/tbl 与文件夹（真实清单含 ts/docx/json 等），
-            // 避免对无关文件做字段校验、产生事件并触发 mirror fetch
-            if !info.is_analyzable(&self.project_ref) {
-                continue;
-            }
-            let event = self.map_active_event(info)?;
-            if cursor_accepts(&since.active, event.updated_at_ms, &event.event_id) {
-                accepted_active.push(event);
-            }
+/// 全量同步可能保留改名前的历史墓碑，同一文件以活动记录为准。
+fn manifest_index(manifest: &SessionManifest) -> HashMap<&str, &RemoteSessionFile> {
+    let mut by_id = HashMap::new();
+    for entry in &manifest.files {
+        if let Some(id) = entry.file_id.as_deref()
+            && (!entry.deleted || !by_id.contains_key(id))
+        {
+            by_id.insert(id, entry);
         }
-        let mut accepted_deleted: Vec<ChangedRemoteFile> = Vec::new();
+    }
+    by_id
+}
+
+impl<T: BiMetaFilesTransport> BiMetaFilesChangeSource<T> {
+    /// 两路游标只按各自的新事件推进。BI 接口已经给出全量清单，因此会话还可以
+    /// 对照路径、版本和上次成功的摘要，补上时间落在旧游标之前的变更。
+    fn poll_lists(
+        &self,
+        since: &MetaFilesWatermark,
+        session: Option<(&SessionManifest, &HashMap<String, String>)>,
+    ) -> Result<ChangeSet> {
+        // 有清单时按 bootstrap 的顺序读取，最后取得的活动快照决定同一 ID 是否仍存在。
+        let (active_list, deleted_list) = if session.is_some() {
+            let deleted = self.transport.list_deleted_files(&self.project_ref)?;
+            (
+                self.transport.list_active_files(&self.project_ref)?,
+                deleted,
+            )
+        } else {
+            let active = self.transport.list_active_files(&self.project_ref)?;
+            (
+                active,
+                self.transport.list_deleted_files(&self.project_ref)?,
+            )
+        };
+        let mut accepted_deleted = Vec::new();
         for info in &deleted_list {
             if !info.is_analyzable(&self.project_ref) {
                 continue;
@@ -329,17 +345,68 @@ impl<T: BiMetaFilesTransport> MetaFilesChangeSource for BiMetaFilesChangeSource<
                 accepted_deleted.push(event);
             }
         }
-
+        let by_id = session.map(|(manifest, _)| manifest_index(manifest));
+        let deleted_ids: HashSet<_> = accepted_deleted
+            .iter()
+            .map(|e| e.file_id.as_str())
+            .collect();
+        let mut restored = HashSet::new();
+        let mut accepted_active = Vec::new();
+        let mut replay = Vec::new();
+        for info in &active_list {
+            if !info.is_analyzable(&self.project_ref) {
+                continue;
+            }
+            let event = self.map_active_event(info)?;
+            let mut reconcile = false;
+            if let (Some(known), Some((_, pending))) = (&by_id, session) {
+                // 恢复可保留原来的版本和修改时间。迟到的回收站记录仍需消费，但
+                // 不能在同一轮删除刚刚从活动清单确认过的文件。
+                if deleted_ids.contains(event.file_id.as_str()) {
+                    restored.insert(event.file_id.clone());
+                    reconcile = true;
+                }
+                reconcile |= known.get(event.file_id.as_str()).is_none_or(|old| {
+                    old.deleted
+                        || old.source_path != event.source_path
+                        || old.revision != info.revision
+                        || (old.needs_index_retry()
+                            && pending.get(&old.source_path) != old.hash.as_ref())
+                });
+            }
+            if cursor_accepts(&since.active, event.updated_at_ms, &event.event_id) {
+                accepted_active.push(event);
+            } else if reconcile {
+                replay.push(event);
+            }
+        }
         let next_watermark = MetaFilesWatermark {
             active: advance_cursor(&since.active, &accepted_active),
             deleted: advance_cursor(&since.deleted, &accepted_deleted),
         };
-        let mut changed: Vec<ChangedRemoteFile> = accepted_active
-            .into_iter()
-            .chain(accepted_deleted)
-            .collect();
-        sort_and_dedup_events(&mut changed);
-        Ok(ChangeSet::new(changed, next_watermark))
+        accepted_active.extend(replay);
+        accepted_active.extend(
+            accepted_deleted
+                .into_iter()
+                .filter(|item| !restored.contains(&item.file_id)),
+        );
+        sort_and_dedup_events(&mut accepted_active);
+        Ok(ChangeSet::new(accepted_active, next_watermark))
+    }
+}
+
+impl<T: BiMetaFilesTransport> MetaFilesChangeSource for BiMetaFilesChangeSource<T> {
+    fn poll(&self, since: &MetaFilesWatermark) -> Result<ChangeSet> {
+        self.poll_lists(since, None)
+    }
+
+    fn poll_for_session(
+        &self,
+        since: &MetaFilesWatermark,
+        manifest: &SessionManifest,
+        pending_hashes: &HashMap<String, String>,
+    ) -> Result<ChangeSet> {
+        self.poll_lists(since, Some((manifest, pending_hashes)))
     }
 
     /// 真实 bootstrap：固定请求顺序 deleted 完整快照 → active 完整快照。
@@ -384,10 +451,11 @@ impl<T: BiMetaFilesTransport> MetaFilesChangeSource for BiMetaFilesChangeSource<
             .transport
             .list_active_files(&self.project_ref)
             .context("DIFF_REFRESH_BOOTSTRAP_FAILED: fetch active snapshot")?;
-        let manifest_by_id: HashMap<&str, &RemoteSessionFile> = manifest
-            .files
+        let manifest_by_id = manifest_index(manifest);
+        let active_ids: HashSet<_> = active_list
             .iter()
-            .filter_map(|entry| entry.file_id.as_deref().map(|id| (id, entry)))
+            .filter(|info| !info.is_folder)
+            .filter_map(|info| info.file_id.as_deref())
             .collect();
 
         let mut changed: Vec<ChangedRemoteFile> = Vec::new();
@@ -449,10 +517,7 @@ impl<T: BiMetaFilesTransport> MetaFilesChangeSource for BiMetaFilesChangeSource<
             let Some(file_id) = entry.file_id.as_deref() else {
                 continue;
             };
-            let still_active = active_list
-                .iter()
-                .any(|info| !info.is_folder && info.file_id.as_deref() == Some(file_id));
-            if still_active {
+            if active_ids.contains(file_id) {
                 continue;
             }
             let tombstone = tombstones.get(file_id);

@@ -88,16 +88,17 @@ fn good_table(fields: &[&str]) -> String {
 }
 
 /// 可控远端快照：active/deleted 列表可逐轮改写，模拟「远端快照不变」的场景。
+#[derive(Clone)]
 struct SnapshotTransport {
-    active: RefCell<Vec<BiActiveFileInfo>>,
-    deleted: RefCell<Vec<BiDeletedMetaFileInfo>>,
+    active: Rc<RefCell<Vec<BiActiveFileInfo>>>,
+    deleted: Rc<RefCell<Vec<BiDeletedMetaFileInfo>>>,
 }
 
 impl SnapshotTransport {
     fn new(active: Vec<BiActiveFileInfo>) -> Self {
         Self {
-            active: RefCell::new(active),
-            deleted: RefCell::new(Vec::new()),
+            active: Rc::new(RefCell::new(active)),
+            deleted: Rc::default(),
         }
     }
 }
@@ -1114,4 +1115,139 @@ fn mirror_repair_cannot_race_a_new_server_revision() {
         "field:data/tables/orders.tbl|future"
     ));
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// 使用真实 BI 的双清单轮询，首轮之后编辑其中一份。内容接口和生产实现一样只返回正文。
+fn poll_after_snapshot(
+    tag: &str,
+    scenario: impl FnOnce(
+        &mut DiffRefreshOrchestrator,
+        &SnapshotTransport,
+        &Rc<RefCell<std::collections::HashMap<String, String>>>,
+        &Path,
+        &ProjectBinding,
+    ),
+) {
+    let (manager, dir, manifest, db, binding) = setup_bootstrap_session(tag, &good_table(&["old"]));
+    let transport = SnapshotTransport::new(vec![
+        active_info("file-a", "proj/app/page_a.spg", "1", 2000),
+        active_info("file-t", "proj/data/tables/orders.tbl", "1", 900),
+    ]);
+    let provider = PathProvider::new();
+    let content = provider.handle();
+    let mut app = build_orchestrator(
+        manager,
+        &dir,
+        manifest,
+        transport.clone(),
+        provider,
+        &binding,
+    );
+    app.set_one_shot_mode(true);
+    let bootstrap = app.refresh_once().unwrap();
+    assert_eq!(bootstrap.change_count, 0);
+    assert_eq!(bootstrap.checkpoint.unwrap().active.updated_at_ms, 2000);
+    scenario(&mut app, &transport, &content, &db, &binding);
+    drop(app);
+    let _ = fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// 页面先写入了较大的时间戳，另一份表的随后编辑落在旧水位之前。
+/// 路径改名也可能保留 revision 与 modifyTime，失败后必须能重新投递。
+#[test]
+fn bi_session_poll_reconciles_a_backdated_or_moved_file_without_regressing_the_cursor() {
+    for rename in [false, true] {
+        poll_after_snapshot("backdated", |app, transport, content, db, binding| {
+            let name = if rename { "moved" } else { "orders" };
+            let path = format!("data/tables/{name}.tbl");
+            let rev = if rename { "1" } else { "2" };
+            transport.active.borrow_mut()[1] =
+                active_info("file-t", &format!("proj/{path}"), rev, 900);
+            content.borrow_mut().insert(path.clone(), BAD_TABLE.into());
+            let bad = app.refresh_once().unwrap();
+            assert_eq!(
+                bad.parse_failures,
+                [path.clone()],
+                "有明确路径或版本差异，时间却早于其他文件"
+            );
+            assert_eq!(bad.checkpoint.unwrap().active.updated_at_ms, 2000);
+            content
+                .borrow_mut()
+                .insert(path.clone(), good_table(&["new_field"]));
+            let fixed = app.refresh_once().unwrap();
+            assert!(fixed.parse_failures.is_empty());
+            assert_eq!(fixed.checkpoint.unwrap().active.updated_at_ms, 2000);
+            assert!(field_present(
+                db,
+                binding,
+                &format!("field:{path}|new_field")
+            ));
+            assert!(!field_present(
+                db,
+                binding,
+                "field:data/tables/orders.tbl|old"
+            ));
+            content.borrow_mut().clear();
+            assert_eq!(app.refresh_once().unwrap().change_count, 0);
+        });
+    }
+}
+
+/// 同一文件恢复后仍有历史回收站条目，恢复保留了原时间与 revision。
+#[test]
+fn bi_session_poll_does_not_remove_a_restored_live_id_on_a_late_recycle_record() {
+    poll_after_snapshot("recycled", |app, transport, content, db, binding| {
+        let table = "data/tables/orders.tbl";
+        content
+            .borrow_mut()
+            .insert(table.into(), good_table(&["old"]));
+        transport.deleted.borrow_mut().push(BiDeletedMetaFileInfo {
+            file_id: Some("file-t".into()),
+            parent_dir: Some("/proj/data/tables".into()),
+            name: Some("orders.tbl".into()),
+            file_type: Some("tbl".into()),
+            delete_time: Some(2400),
+            uuid: Some("t-recycle".into()),
+            is_folder: false,
+        });
+        let report = app.refresh_once().unwrap();
+        assert_eq!(report.checkpoint.unwrap().deleted.updated_at_ms, 2400);
+        assert!(
+            field_present(db, binding, "field:data/tables/orders.tbl|old"),
+            "活动清单仍有该文件，历史墓碑却删掉了它"
+        );
+        content.borrow_mut().clear();
+        assert_eq!(app.refresh_once().unwrap().change_count, 0);
+    });
+}
+
+/// getFileContent 不回送版本，不能因此丢掉清单中的 revision，否则下一次对账反复下载。
+#[test]
+fn bi_session_poll_keeps_list_revision_when_content_has_no_revision() {
+    poll_after_snapshot("list-rev", |app, transport, content, _, _| {
+        let table = "data/tables/orders.tbl";
+        transport.active.borrow_mut()[1] = active_info("file-t", table, "2", 2100);
+        content
+            .borrow_mut()
+            .insert(table.into(), good_table(&["new"]));
+        app.set_one_shot_mode(false);
+        app.set_persist_policy(LongLivedPersistPolicy {
+            dirty_node_threshold: usize::MAX,
+            max_pending_rounds: 2,
+        });
+        let report = app.refresh_once().unwrap();
+        assert!(!report.persisted);
+        let state = app
+            .manifest()
+            .files
+            .iter()
+            .find(|f| f.source_path == table)
+            .unwrap();
+        assert_eq!(state.revision.as_deref(), Some("2"));
+        assert!(state.needs_index_retry());
+        content.borrow_mut().clear();
+        let flush = app.refresh_once().unwrap();
+        assert_eq!(flush.change_count, 0);
+        assert!(flush.persisted);
+    });
 }

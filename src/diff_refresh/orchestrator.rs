@@ -272,7 +272,7 @@ impl DiffRefreshOrchestrator {
                     deleted: checkpoint.deleted.clone(),
                 };
                 self.source
-                    .poll(&since)
+                    .poll_for_session(&since, &self.manifest, &self.pending_indexed_hashes)
                     .context("poll meta files changes")?
             }
             None => self
