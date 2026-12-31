@@ -80,7 +80,8 @@ pub struct IndexPlan {
 ///   列表的列（`list1.column1.value`）、图片字段、条件样式的规则、看板跳转传的组件值；
 ///   画布、面板、列表、弹窗上残留的 `exp`/`value` 不再入图；组件名、参数名不分大小写。
 /// - 20：零字节 JSON 元数据不是目标；损坏文件的旧引用不能保留已消失的目标。
-const SCANNER_SEMANTICS_VERSION: u32 = 20;
+/// - 21：动作引用只属于页面里实际声明它的组件。
+const SCANNER_SEMANTICS_VERSION: u32 = 21;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
@@ -330,6 +331,8 @@ fn apply_ownership_changes(
         .iter()
         .map(|failure| failure.logical_path.as_str())
         .collect();
+    // Keep the last readable local definitions for failed files, but never let
+    // their previous outward references veto removal of known-deleted targets.
     crate::graph_invariants::withdraw_stale_references(&mut ledgers, &unreadable);
     crate::graph_invariants::check_ledgers(&ledgers, &unreadable)?;
     let conflicts = crate::ownership::rebuild_graph_from_ledgers(store, &ledgers)?;
@@ -404,7 +407,8 @@ fn rebuilt_after_damage(damage: &str) -> crate::output::Diagnostic {
 /// 下次内容不变直接跳过，「读不出来」就此变成「模型不存在」。
 ///
 /// 现在解析失败的文件**整个跳过**：
-/// - 不进 `updates` ⇒ `previous_node_ids` 不进 `merged_removed` ⇒ 旧图原样保留；
+/// - 不进 `updates`，原来的本地定义保留；绑定项目中，上次记录的外部引用若已知
+///   目标被删除（包括文件变为空或字段被移除），账本会撤销这条旧断言及失效端点；
 /// - 不写 `new_states` ⇒ 旧 `file_hash` 保留 ⇒ 文件下一轮仍是脏的，会重试；
 /// - 写一条 `SCANNER_FILE_PARSE_FAILED` 诊断 entry ⇒ 图里这部分是**陈旧**而非缺失，
 ///   查询方能区分这两件事。
@@ -1683,7 +1687,11 @@ impl ProjectIndexer {
             // inventory for the dependency resolver, scan plan, and no-change fast path.
             // Empty TypeScript is still a valid program; non-empty broken JSON still gets
             // its ordinary diagnostic. A stat error must not be mistaken for a deletion.
-            if project_bound && json_metadata && std::fs::metadata(&path)?.len() == 0 {
+            if project_bound
+                && json_metadata
+                && std::fs::metadata(&path)
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+            {
                 continue;
             }
             if !(json_metadata

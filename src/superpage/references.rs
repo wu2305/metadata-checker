@@ -13,10 +13,10 @@
 //! 对不上任何声明的名称不猜测，放进 [`PageReferences::unresolved`]，由扫描诊断如实报告。
 
 use super::page_names::PageNames;
-use super::{ActionEnabled, NON_COMPONENT_CONTAINER_KEYS, SuperPageMetadata};
+use super::{ActionEnabled, SuperPageMetadata, components_by_id};
 use crate::ui_sources::expression;
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// 整个值是数据源 id 的属性。
 const SOURCE_KEYS: [&str; 6] = [
@@ -227,6 +227,7 @@ impl PageReferences {
 pub fn page_references(meta: &SuperPageMetadata) -> PageReferences {
     let mut collector = Collector {
         names: PageNames::new(meta),
+        component_objects: components_by_id(&meta.raw),
         written: HashSet::new(),
         result: PageReferences::default(),
     };
@@ -480,6 +481,9 @@ enum Reading {
 }
 
 struct Collector<'v> {
+    /// Exact declarations in the same immutable JSON tree. A field descriptor can
+    /// contain an id and even an actions list without being a component.
+    component_objects: HashMap<&'v str, &'v Map<String, Value>>,
     names: PageNames<'v>,
     /// 已经作为写入的列名收集过的位置，不再按读取解释。
     written: HashSet<String>,
@@ -503,6 +507,12 @@ impl<'v> Collector<'v> {
     fn object(&mut self, object: &'v Map<String, Value>, key: &str, path: &str, outer: &Scope<'v>) {
         let mut scope = outer.clone();
         let text = |name: &str| object.get(name).and_then(Value::as_str);
+        let declared_component = text("id").filter(|id| {
+            self.component_objects
+                .get(id)
+                .is_some_and(|&decl| std::ptr::eq(decl, object))
+                && self.names.component(id) == Some(*id)
+        });
         if key == "actions" && ActionEnabled::of_action(object.get("enabled")) == ActionEnabled::Off
         {
             return;
@@ -517,10 +527,7 @@ impl<'v> Collector<'v> {
             scope.action = Some(object);
             self.field_writes(object, path, &scope);
             self.key_reads(object, path, &scope);
-        } else if !NON_COMPONENT_CONTAINER_KEYS.contains(&key)
-            && let (Some(id), Some(_)) = (text("id"), text("type"))
-            && self.names.component(id) == Some(id)
-        {
+        } else if let Some(id) = declared_component {
             scope.owner = Some(ReferenceOwner::Component(id.to_string()));
             scope.action = None;
             let own_data_set = ["dataSet", "source"]
@@ -552,6 +559,15 @@ impl<'v> Collector<'v> {
                 _ => false,
             };
             let child_path = format!("{path}.{name}");
+            // Only a component's own actions array declares actions. Its ordinary
+            // property objects still inherit the component for valid field expressions;
+            // actions buried in such properties must never acquire that owner.
+            if name == "actions" && declared_component.is_none() {
+                if child.as_array().is_some_and(|actions| !actions.is_empty()) {
+                    self.unresolved(&child_path, "action list is not attached to a declared component; it has no action owner".to_owned(), &scope);
+                }
+                continue;
+            }
             match child {
                 Value::String(filter) if name == "itemFilter" && !filter.is_empty() => {
                     let mut scope = scope.clone();

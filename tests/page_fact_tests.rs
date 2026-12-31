@@ -1383,3 +1383,92 @@ fn two_unreadable_pages_in_a_cycle_do_not_hold_a_removed_target() {
         1
     );
 }
+
+/// A descriptor can duplicate both a real component's ID and its action's local ID.
+/// Neither is evidence that the descriptor's nested action belongs to that component.
+#[test]
+fn nested_action_requires_a_physical_component_declaration() {
+    for (container, parent_action, enabled, defined) in [
+        ("operateButtons", "shared", true, true),
+        ("labelFields", "shared", true, false),
+        ("labelFields", "different", true, false),
+        ("labelFields", "shared", false, false),
+        ("operateButtons", "shared", false, true),
+    ] {
+        let project = Project::new(&format!("owner-{container}-{parent_action}-{enabled}"));
+        let page = page(json!([{
+            "id":"parent","type":"button",
+            "actions":[{"id":parent_action,"actionType":"refreshModels"}],
+            (container):[{"id":"child","type":"button","caption":"${model1.status}",
+                          "actions":[{"id":"shared","enabled":enabled,"actionType":"webAPI","url":"/demo",
+                                      "params":[{"name":"flag","valueType":"exp","value":"param1"}]}]}]
+        }]));
+        project.write(PAGE, &page);
+        project.scan();
+        assert!(project.skipped().is_empty());
+        let child = format!("action:{PAGE}|child|shared");
+        let parent = format!("action:{PAGE}|parent|{parent_action}");
+        let read = "ActionReads param:order_id";
+        assert!(!project.links(&parent).contains(read));
+        assert_eq!(project.links(&child).contains(read), defined && enabled);
+        assert_eq!(
+            project
+                .rows(&format!(
+                    "MATCH (n:Node) WHERE n.id = '{child}' RETURN n.id"
+                ))
+                .len(),
+            usize::from(defined)
+        );
+        let caption_owner = component(if defined { "child" } else { "parent" });
+        assert!(
+            project
+                .links(&caption_owner)
+                .contains("Reads field:model1.status"),
+            "ordinary property lost"
+        );
+        let diagnostics = project
+            .diagnostics()
+            .iter()
+            .any(|(_, s)| s.contains("no action owner"));
+        assert_eq!(diagnostics, !defined);
+    }
+}
+
+/// A non-component descriptor can impersonate a real component id. It is still
+/// a property of its real owner, not a second declaration of that id.
+#[test]
+fn descriptor_with_component_id_does_not_steal_field_or_action_reference() {
+    let project = Project::with_page(
+        "descriptor-id-collision",
+        json!([
+            {"id":"child","type":"button","actions":[{"id":"shared","actionType":"refreshModels"}]},
+            {"id":"parent","type":"button","labelFields":[
+               {"id":"child","type":"button","caption":"${model1.status}",
+                "actions":[{"id":"shared","actionType":"webAPI","url":"/demo",
+                    "params":[{"name":"flag","valueType":"exp","value":"param1"}]}]}
+            ]}
+        ]),
+    );
+    assert!(project.skipped().is_empty());
+    assert!(
+        project
+            .links(&component("parent"))
+            .contains("Reads field:model1.status")
+    );
+    assert!(
+        !project
+            .links(&component("child"))
+            .contains("Reads field:model1.status")
+    );
+    assert!(
+        !project
+            .links(&format!("action:{PAGE}|child|shared"))
+            .contains("ActionReads param:order_id")
+    );
+    assert!(
+        project
+            .diagnostics()
+            .iter()
+            .any(|(_, s)| s.contains("no action owner"))
+    );
+}
