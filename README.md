@@ -116,6 +116,11 @@ Release 二进制约 1.6MB，支持跨平台编译（`windows_amd64`、`macos_ar
 ./target/release/metadata-checker --graph-db-path /tmp/my_project.grafeo --project-ref my_project --gql "MATCH (a:Node)-[r:Reads]->(b:Node) RETURN a.id, b.id, r.field_path"
 ./target/release/metadata-checker --graph-db-path /tmp/my_project.grafeo --project-ref my_project --human --gql-max-rows 20 --gql "MATCH (n:Node) RETURN n.node_type AS type, count(n) AS total"
 
+同一逻辑 `.grafeo` 路径只允许一个建图进程，包括无变化检查。另一个建图请求会返回
+`GRAPH_WRITER_BUSY`；等待当前构建结束，再从最新元数据重新执行。读取已发布图库以及构建
+不同图库不受此写锁影响。文件旁的 `.grafeo.writer.lock` 是操作系统锁的固定载体，
+不要手动删除（即使它不再被持有或大小为零）；进程退出或崩溃时系统自动释放锁。
+
 ### 长驻 session diff refresh / stdio
 
 已有 session 需要连续查询时，使用 `--serve-stdio --runtime-session-id <ID>` 绑定远端 session；用户名和密码只用于本次进程登录，不落盘。绑定成功后，stdio 请求使用 `diff_refresh` 执行一轮刷新：

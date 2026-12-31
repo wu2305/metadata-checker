@@ -1345,6 +1345,61 @@ fn remove_if_exists(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// One logical Grafeo database has one writer, including the no-change check,
+/// candidate construction, persistence and pointer publication. The lock belongs
+/// to the OS (not a PID file): process termination automatically releases it.
+/// Never remove the lock file, even on successful completion. A second opener
+/// could otherwise lock a different inode while a writer still owns the first.
+/// Readers open the published generation and do not take this lock.
+#[cfg(feature = "grafeo-store")]
+fn lock_grafeo_writer(db_path: &Path) -> Result<std::fs::File> {
+    use fs2::FileExt;
+
+    let pointer = crate::grafeo_generation::ActivePointer::for_database(db_path);
+    let pointer_path = pointer.path();
+    let lock_path = pointer_path.with_extension("writer.lock");
+    // Grafeo already permits first builds into a new output directory. Create
+    // that directory before opening the lock; an empty parent means cwd.
+    if let Some(parent) = lock_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "GRAPH_COMMIT_UNAVAILABLE: cannot create graph directory {}",
+                parent.display()
+            )
+        })?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| {
+            format!(
+                "GRAPH_COMMIT_UNAVAILABLE: cannot open writer lock {}",
+                lock_path.display()
+            )
+        })?;
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(file),
+        Err(err) if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            anyhow::bail!(
+                "GRAPH_WRITER_BUSY: another build is in progress for {}; retry from the current project files after it completes",
+                db_path.display()
+            )
+        }
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "GRAPH_COMMIT_UNAVAILABLE: cannot acquire writer lock {}",
+                lock_path.display()
+            )
+        }),
+    }
+}
+
 impl ScanBackend {
     /// 磁盘上的图坏了、本次从源文件重建时，返回坏在哪里。
     fn damage(&self) -> Option<&str> {
@@ -2216,6 +2271,11 @@ impl ProjectIndexer {
         if crate::graph_store::is_grafeo_db_path(db_path) {
             #[cfg(feature = "grafeo-store")]
             {
+                // Acquire before inspecting the active generation and hold until
+                // scan_store_body returns and the candidate has been dropped.
+                // Do not queue a snapshot which may be obsolete by the time
+                // a previous writer publishes.
+                let _writer = lock_grafeo_writer(db_path)?;
                 // M59 S2 P2-2：ownership 扫描已接线。入口按 (绑定, ownership)
                 // 分两路，**不是**三路：
                 // - 带绑定：无论是否启用 ownership 都走 `open_with_ownership`
