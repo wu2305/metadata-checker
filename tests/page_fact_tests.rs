@@ -1216,3 +1216,170 @@ fn a_dashboard_link_reads_the_components_it_passes_on() {
     );
     assert_eq!(rows, [[json!("comp:ana/a.dash|combobox1")]]);
 }
+
+/// 只有零字节是未提供的 JSON 元数据。它不占用解析器的错误名额，也不能成为引用目标。
+/// 脚本可合法为空；空格和半个 JSON 则要有解析失败诊断。
+#[test]
+fn empty_json_is_absent_but_empty_script_is_real() {
+    let project = Project::new("zero-json");
+    for ext in ["spg", "tbl", "dash", "rpt", "tpg", "mpg"] {
+        project.write_text(&format!("absent.{ext}"), "");
+    }
+    project.write_text("plugins/zero.action.ts", "");
+    project.write_text("space.spg", " ");
+    project.write_text("broken.tbl", "{");
+    project.scan();
+    assert_eq!(project.skipped(), ["broken.tbl", "space.spg"]);
+    assert!(
+        project
+            .rows("MATCH (n:Node) WHERE n.path STARTS WITH 'absent.' RETURN n.id")
+            .is_empty()
+    );
+    assert_eq!(
+        project
+            .rows("MATCH (n:Node) WHERE n.id = 'script:plugins/zero.action.ts' RETURN n.id")
+            .len(),
+        1
+    );
+}
+
+fn embeds(target: &str) -> Value {
+    json!({"version":"4.19.7", "params":[], "sources":[], "referenceResources":[target],
+        "canvas":{"id":"canvas","type":"canvas","components":[
+            {"type":"embedsuperpage","id":"embed","resPath":"0"}]}})
+}
+
+fn graph_facts(project: &Project) -> Vec<Vec<String>> {
+    [
+        "MATCH (n:Node) RETURN n.id,n.node_type,n.path,n.name,n.meta,n.origin_file",
+        "MATCH (a:Node)-[r]->(b:Node) RETURN a.id,type(r),b.id,r.field_path,r.meta,r.origin_file",
+    ]
+    .map(|q| {
+        let mut rows: Vec<_> = project
+            .rows(q)
+            .into_iter()
+            .map(|r| serde_json::to_string(&r).unwrap())
+            .collect();
+        rows.sort();
+        rows
+    })
+    .to_vec()
+}
+
+/// 坏掉的 B 可以用诊断保留旧的本地对象，但不能挡住无关 D 的变更；
+/// C 被删除或清零时，B 上一次引用的 C 和那条边必须从当前代撤销。
+#[test]
+fn failed_referrer_does_not_hold_deleted_or_empty_target_alive() {
+    for clear in [false, true] {
+        let project = Project::new(if clear {
+            "clear-after-failure"
+        } else {
+            "delete-after-failure"
+        });
+        let current_d = json!({"canvas":{"id":"canvas","type":"canvas","components":[{"id":"updated","type":"text"}]}});
+        let c = json!({"canvas":{"id":"canvas","type":"canvas"}});
+        project.write("a.spg", &embeds("b.spg"));
+        project.write("b.spg", &embeds("c.spg"));
+        project.write("c.spg", &c);
+        project.write("d.spg", &c);
+        project.scan();
+        assert_eq!(
+            project
+                .rows(
+                    "MATCH (n:Node)-[r:EmbedsPage]->(m:Node) WHERE m.id = 'page:c.spg' RETURN n.id"
+                )
+                .len(),
+            1
+        );
+        project.write_text("b.spg", "{");
+        project.scan();
+        assert_eq!(project.skipped(), ["b.spg"]);
+        if clear {
+            project.write_text("c.spg", "");
+        } else {
+            std::fs::remove_file(project.sources().join("c.spg")).unwrap();
+        }
+        project.write("d.spg", &current_d);
+        project.scan();
+        assert_eq!(project.skipped(), ["b.spg"]);
+        assert_eq!(
+            project
+                .rows("MATCH (n:Node) WHERE n.id = 'comp:d.spg|updated' RETURN n.id")
+                .len(),
+            1
+        );
+        assert!(
+            project
+                .rows("MATCH (n:Node) WHERE n.id = 'page:c.spg' RETURN n.id")
+                .is_empty()
+        );
+        // 原样恢复，B 的字节和上次成功的指纹一样，也必须重算其依赖。
+        project.write("b.spg", &embeds("c.spg"));
+        project.write("c.spg", &c);
+        project.scan();
+        assert!(project.skipped().is_empty());
+        let fresh = Project::new(if clear { "fresh-clear" } else { "fresh-delete" });
+        for (path, body) in [
+            ("a.spg", embeds("b.spg")),
+            ("b.spg", embeds("c.spg")),
+            ("c.spg", c),
+            ("d.spg", current_d),
+        ] {
+            fresh.write(path, &body);
+        }
+        fresh.scan();
+        assert_eq!(graph_facts(&project), graph_facts(&fresh));
+    }
+}
+/// 同一原则也适用于表的列被换掉，而不是只识别被删的页面。
+#[test]
+fn unreadable_page_must_not_keep_renamed_physical_column() {
+    let project = Project::new("column-withdrawal");
+    let body = page(json!([{"id":"bar1","type":"dataBar","value":"model1.amount"}]));
+    project.write(PAGE, &body);
+    project.scan();
+    let count = |id: &str| {
+        project
+            .rows(&format!("MATCH (n:Node) WHERE n.id = '{id}' RETURN n.id"))
+            .len()
+    };
+    let field = "field:data/tables/orders.tbl|amount";
+    assert_eq!(count(field), 1);
+    project.write_text(PAGE, "{");
+    project.scan();
+    project.write(
+        "data/tables/orders.tbl",
+        &json!({"properties":{},"dimensions":[{"name":"tax","dbfield":"tax"}]}),
+    );
+    project.scan();
+    assert_eq!(project.skipped(), [PAGE]);
+    assert_eq!(count(field), 0);
+    assert_eq!(count("field:data/tables/orders.tbl|tax"), 1);
+}
+
+/// 两个同时读不懂的页面彼此保留老定义，不得保留已删的第三个页面。
+#[test]
+fn two_unreadable_pages_in_a_cycle_do_not_hold_a_removed_target() {
+    let project = Project::new("cycle-withdrawal");
+    for (p, q) in [("a.spg", "b.spg"), ("b.spg", "c.spg"), ("c.spg", "a.spg")] {
+        project.write(p, &embeds(q));
+    }
+    project.scan();
+    project.write_text("a.spg", "{");
+    project.write_text("b.spg", "{");
+    project.scan();
+    std::fs::remove_file(project.sources().join("c.spg")).unwrap();
+    project.scan();
+    assert_eq!(project.skipped(), ["a.spg", "b.spg"]);
+    assert!(
+        project
+            .rows("MATCH (n:Node) WHERE n.id = 'page:c.spg' RETURN n.id")
+            .is_empty()
+    );
+    assert_eq!(
+        project
+            .rows("MATCH (n:Node)-[r:EmbedsPage]->(m:Node) WHERE m.id = 'page:b.spg' RETURN n.id")
+            .len(),
+        1
+    );
+}

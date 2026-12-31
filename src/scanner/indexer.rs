@@ -79,7 +79,8 @@ pub struct IndexPlan {
 /// - 19：按平台自己的页面编译结果补齐：自动过滤数据源的输入组件、经字段取到的维表列、
 ///   列表的列（`list1.column1.value`）、图片字段、条件样式的规则、看板跳转传的组件值；
 ///   画布、面板、列表、弹窗上残留的 `exp`/`value` 不再入图；组件名、参数名不分大小写。
-const SCANNER_SEMANTICS_VERSION: u32 = 19;
+/// - 20：零字节 JSON 元数据不是目标；损坏文件的旧引用不能保留已消失的目标。
+const SCANNER_SEMANTICS_VERSION: u32 = 20;
 
 /// 纳入扫描的文件扩展名（区分大小写）。
 const SCANNED_EXTENSIONS: [&str; 6] = ["spg", "tbl", "dash", "rpt", "tpg", "mpg"];
@@ -329,6 +330,7 @@ fn apply_ownership_changes(
         .iter()
         .map(|failure| failure.logical_path.as_str())
         .collect();
+    crate::graph_invariants::withdraw_stale_references(&mut ledgers, &unreadable);
     crate::graph_invariants::check_ledgers(&ledgers, &unreadable)?;
     let conflicts = crate::ownership::rebuild_graph_from_ledgers(store, &ledgers)?;
     let node_ids = updates
@@ -1674,11 +1676,19 @@ impl ProjectIndexer {
                 outer.pop();
                 continue;
             }
-            let is_scanned = path
+            let json_metadata = path
                 .extension()
-                .is_some_and(|found| SCANNED_EXTENSIONS.iter().any(|known| found == *known))
-                || (project_bound && ScriptKind::from_path(&path.to_string_lossy()).is_some());
-            if !is_scanned {
+                .is_some_and(|found| SCANNED_EXTENSIONS.iter().any(|known| found == *known));
+            // A zero-byte JSON export is an absent input, not a parse failure. Use the same
+            // inventory for the dependency resolver, scan plan, and no-change fast path.
+            // Empty TypeScript is still a valid program; non-empty broken JSON still gets
+            // its ordinary diagnostic. A stat error must not be mistaken for a deletion.
+            if project_bound && json_metadata && std::fs::metadata(&path)?.len() == 0 {
+                continue;
+            }
+            if !(json_metadata
+                || project_bound && ScriptKind::from_path(&path.to_string_lossy()).is_some())
+            {
                 if has_scanned_extension_in_other_case(&path) {
                     unusable(
                         "the file extension is not in lower case, so the file was not read"

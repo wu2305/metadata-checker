@@ -124,6 +124,65 @@ fn same_object(earlier: &Node, later: &Node) -> bool {
     agree && (&earlier.name, &earlier.path) == (&later.name, &later.path)
 }
 
+/// Keep a last-known contribution only while its target still exists. A file which
+/// failed to parse cannot rescan its outgoing links after another file is removed
+/// or one of its fields disappears. Do not hide errors from *current* contributions:
+/// the invariant checker below must still reject those.
+pub(crate) fn withdraw_stale_references(
+    ledgers: &mut BTreeMap<String, FileContributionLedger>,
+    unreadable: &[&str],
+) {
+    if unreadable.is_empty() {
+        return;
+    }
+    let defined: HashSet<&str> = ledgers
+        .values()
+        .flat_map(|ledger| &ledger.entities)
+        .filter(|entry| entry.kind == ContributionKind::Definition)
+        .map(|entry| entry.node.id.as_str())
+        .collect();
+    let mut removals = Vec::new();
+    for &file in unreadable {
+        let Some(ledger) = ledgers.get(file) else {
+            continue;
+        };
+        let mut ids = HashSet::new();
+        for entry in &ledger.entities {
+            let id = &entry.node.id;
+            if entry.kind != ContributionKind::Reference || defined.contains(id.as_str()) {
+                continue;
+            }
+            // Preserve platform/global and legitimately undeclared entities, subject to
+            // the target table still existing for a wildcard column.
+            let permitted = if is_wildcard(id) {
+                id.strip_prefix("field:")
+                    .and_then(|s| s.split_once('|'))
+                    .is_some_and(|(table, _)| {
+                        ledgers.contains_key(table) || unreadable.contains(&table)
+                    })
+            } else {
+                needs_no_definition(id, ledgers)
+            };
+            if !permitted && !unreadable.iter().any(|path| belongs_to(id, path)) {
+                ids.insert(id.clone());
+            }
+        }
+        if !ids.is_empty() {
+            removals.push((file, ids));
+        }
+    }
+    for (file, missing) in removals {
+        if let Some(ledger) = ledgers.get_mut(file) {
+            ledger
+                .entities
+                .retain(|entry| !missing.contains(&entry.node.id));
+            ledger.edges.retain(|entry| {
+                !missing.contains(&entry.edge.from) && !missing.contains(&entry.edge.to)
+            });
+        }
+    }
+}
+
 /// 检查全部文件合起来的图，规则 1 到 5。`unreadable` 是在项目里、但读不出内容的文件：
 /// 别的文件仍会提到它，而它没有机会定义自己。
 ///
