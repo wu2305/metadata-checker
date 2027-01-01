@@ -1,6 +1,6 @@
 # metadata-checker 文档入口
 
-> 所有文档、里程碑与计划的单一导航。`docs/` 根目录旧路径保留 stub 一周期；以本页链接为准。
+> 当前实现的 Wiki 见 [knowledge/README.md](knowledge/README.md)。本页是全部文档、里程碑与计划的导航。`docs/` 根目录旧路径保留 stub 一周期；以本页链接为准。
 
 ## 治理与协作
 
@@ -25,7 +25,7 @@
 | M47–M48 | browser | planned | [INDEX.md](milestones/INDEX.md) |
 | M58 | ai-eval（理解力评测闭环） | closed（范围收口） | [m58](milestones/ai-eval/m58-cheap-model-comprehension-eval.md) |
 | M59 | performance（Grafeo 后端迁移） | active | [m59](milestones/performance/m59-grafeo-backend-migration.md) / [plan](plans/2026-09-06-m59-grafeo-implementation-plan.md) |
-| 待排期 | formats（rpt/dash，原 M59 占位） | planned | [INDEX.md](milestones/INDEX.md) |
+| — | formats（rpt/dash，原 M59 占位） | done（见 [扫描与血缘](knowledge/02-scanner-lineage.md)） | [INDEX.md](milestones/INDEX.md) |
 
 完整表见 [milestones/INDEX.md](milestones/INDEX.md)。
 
@@ -54,6 +54,7 @@ CNB 知识库只索引 `docs/knowledge/**`、`AGENTS.md`、`SKILL.md`（白名�
 （状态分层、源码依据、自包含、否定结论、脱敏）。
 
 - 设计规范：[specs/2026-09-06-knowledge-base-corpus-design.md](specs/2026-09-06-knowledge-base-corpus-design.md)
+- 强制重建手册（不入库）：[runbooks/cnb-knowledge-base-rebuild.md](runbooks/cnb-knowledge-base-rebuild.md)
 - 验收问题集（不入库）：[knowledge-acceptance/knowledge-acceptance-questions.md](knowledge-acceptance/knowledge-acceptance-questions.md)
 
 ## 根目录其它文档

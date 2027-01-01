@@ -4,7 +4,7 @@
 > 里程碑：[M59](../milestones/performance/m59-grafeo-backend-migration.md)（active）；承接 plan 账本中 deferred 的 M59-F3 / M59-FACTS
 > 上游：[Grafeo 后端迁移设计](2026-09-05-grafeo-backend-migration-design.md)（schema 一次性冻结的风险）、
 > [语义完整性修复](2026-09-21-semantic-integrity-design.md)（事实键与证据契约）、
-> [`--gql` 现状](../knowledge/topic-grafeo-gql.md)
+> [`--gql` 现状](../knowledge/04-cli-runtime-query.md)
 > 方向来源：2026-10-02 用户——「需要一份 schema 定义，既指导小模型写查询，也约束工具实现」
 
 ## 1. 目标与证据

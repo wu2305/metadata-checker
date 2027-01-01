@@ -664,7 +664,7 @@ fn attach_confidence(result: &mut serde_json::Value) {
 /// 也不静默吞掉一个可能给出不同答案的补充块。
 ///
 /// 新增接线 resolver 的命令时应同步加入本表（见
-/// `docs/knowledge/topic-cli-stdio-to-query.md` 1.8 的入口清单）。
+/// `docs/knowledge/04-cli-runtime-query.md` 的运行时查询流程）。
 fn shares_legacy_target_resolution(command: metadata_checker::tool_contract::ToolCommand) -> bool {
     use metadata_checker::tool_contract::ToolCommand;
     matches!(

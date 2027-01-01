@@ -4,7 +4,7 @@
 
 ## 项目简介
 
-`metadata-checker` 是一个 Rust CLI 工具，用于解析低代码平台的 SuperPage（`.spg`）和 Table（`.tbl`）元数据文件。核心能力包括组件树提取、表达式解析、依赖图构建、值来源追溯、计算优先级分析和跨文件图数据库查询。
+`metadata-checker` 是一个 Rust CLI 工具，用于解析低代码平台的 SuperPage（`.spg`）、Table（`.tbl`）、报表（`.rpt`）、看板（`.dash`）、门户（`.tpg` / `.mpg`）和脚本元数据文件。当前实现的 Wiki 见 [docs/knowledge/README.md](docs/knowledge/README.md)。核心能力包括组件树提取、表达式解析、依赖图构建、值来源追溯、计算优先级分析和跨文件图数据库查询。
 
 ## 技术约束
 
@@ -85,7 +85,7 @@
 
 | 模块 | 职责 | 修改前必读 |
 |---|---|---|
-| `superpage.rs` | JSON 反序列化、组件树递归提取（白名单键 + 形态感知递归）、表达式引用正则解析 | 理解 `RawComponent`（含 flatten `extra`）和 `SpgComponent` 的映射关系 |
+| `superpage/mod.rs` | JSON 反序列化、组件树递归提取（白名单键 + 形态感知递归）、表达式引用正则解析 | 理解 `RawComponent`（含 flatten `extra`）和 `SpgComponent` 的映射关系 |
 | `dependency.rs` | 依赖图构建、拓扑排序、循环检测、值来源递归追溯 | 了解 `RefType` 分类和 `ValueTrace` 结构 |
 | `priority.rs` | `defaultValue`/`exp`/`calcCondition` 优先级判定 | 优先级规则：`calcCondition` > `exp` > `defaultValue` |
 | `output.rs` | human/JSON 双模式输出、交互式查询循环 | 修改输出格式需同步更新两种模式 |
@@ -97,7 +97,7 @@
 | `graph_write_guard.rs` | 写入校验 `SchemaGuard`：扫描器写图前对照契约表拒收违规节点/边（端点类型不符、缺必需 `meta` 键、未登记类型），违规即让扫描报错，不丢弃不吞 | 装在 `scanner/spg.rs`、`scanner/tbl.rs` 两个入口上；新增 `GraphWriteStore` 实现须实现 `node_type_of`；改动须跑 `tests/graph_write_validation_tests.rs` 与 `tests/graph_schema_tests.rs` |
 | `graph_invariants.rs` | 绑定项目的图每次构建都检查的规则：边两端都在、一个 id 一个定义、每个节点有定义它的文件、文件只陈述自己的事实、恰好一个容器；违反即构建失败，旧图保留 | 只收「文件内容不可能造成」的规则，文件能造成的情况记诊断；改动须跑 `tests/graph_invariant_tests.rs` 并在真实语料上构建 |
 | `graph_store.rs` | GraphReadStore / GraphWriteStore / IndexStateStore 抽象 | query 层不得重新绑定具体 redb 实现 |
-| `scanner.rs` | 目录扫描、增量更新（mtime+size+hash）、SPG/TBL 处理、扫描诊断（SCANNER_*）持久化 | 增量逻辑涉及文件状态比较，改动需谨慎 |
+| `scanner/mod.rs`、`scanner/indexer.rs` | 目录扫描、按内容指纹增量更新、扫描诊断（SCANNER_*）持久化 | 增量逻辑涉及文件状态比较，改动需谨慎 |
 | `query.rs` | 图查询接口：`query_model`/`query_page`/`query_cross`/`query_dataflow` | DataFlow 子图展开涉及字段级追溯，较复杂 |
 | `remote_metadata.rs` | 远程元数据 provider contract、WASM fetch 骨架、测试 provider | provider 只返回 raw text，不解析、不建图 |
 | `persistence/` | Memory / redb / IndexedDB stub 持久化 provider（stub 不代表真实 IndexedDB 持久化已实现） | redb 不得另建第二套 graph snapshot；browser-wasm 不得引入 redb |

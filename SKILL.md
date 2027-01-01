@@ -388,7 +388,7 @@ metadata-checker table.tbl --budget compact
 关键字段：
 - `summary.what_is_it`：页面一句话摘要。
 - `summary.page_role`：`form_submit_page` / `readonly_dashboard` / `navigation_page` / `data_maintenance_page` / `mixed_interaction_page` / `unknown`。
-- `summary.page_jump_count`：真实页面跳转数量。判据是 `OpensPage` **或** `ActionNavigates` 指向 `page:` 节点；**但 `OpensPage` 当前 `emitted=false`（扫描器从不写），所以实际只由 `ActionNavigates` 产出**。`page_role` 与结论中的「跳转」以此为准；**不要把 `OpensPage` 当作可查询的边**。
+- `summary.page_jump_count`：真实页面跳转数量。判据是 `OpensPage` **或** `ActionNavigates` 指向 `page:` 节点。`OpensPage` 表示门户菜单列出页面，`ActionNavigates` 表示页面内部的跳转动作；两者都可查询。`page_role` 与结论中的「跳转」以此为准。
 - `summary.page_embed_count`：嵌入页面数量（只统计 `EmbedsPage` 边），表示页面组合关系，不是用户跳转。
 - `summary.navigation_count`：导航相关边总数，含页面嵌入、组件控制与传参边；不要与 `page_jump_count` 混用。
 - `details.entrypoints`：用户可触发入口，不含普通 input。
@@ -511,7 +511,4 @@ metadata-checker --project-dir /path/to/project --relations 'page:app/合同管�
 - **禁止在 GQL 里用 `LOAD`（`LOAD CSV` / `LOAD DATA`）读本地文件。** 它会被形态闸整条拒绝
   （`GQL_READ_ONLY`）；即便没被拒，读本地文件也越出了图查询的边界。含 `load` 一词的合法
   查询也一并被拒——改个变量名或属性名即可，不要试图绕过闸门。
-- **禁止把 `Script` 节点缺失当成「项目没有脚本」或「脚本副作用已分析」。** `Script` 类型
-  已登记 schema，但扫描器当前不产出它（`discover_files` 只收 `.spg` / `.tbl`），
-  `ExecutesScript` / `LinksScript` 两条边也仍是 `emitted=false`。查不到脚本节点只说明
-  摄入未落地，不能推出「没有脚本」或「脚本没有副作用」。
+- **禁止把 `Script` 节点缺失当成「项目没有脚本」或「脚本副作用已分析」。** 只有带 `--project-ref` 的绑定扫描才会读取 `*.action.ts` 和 `custom.ts`，生成 `Script` 节点以及 `ExecutesScript` / `LinksScript` 边。扫描器只记录调用关系，不分析脚本函数体，因此不能据此推断脚本没有副作用。

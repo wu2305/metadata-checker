@@ -1,48 +1,52 @@
-# 知识库语料（白名单）
+# metadata-checker Wiki
 
-> 本目录是**唯一**被 CNB 知识库流水线索引的目录（除 `AGENTS.md` / `SKILL.md`）。
-> 写入本目录的文档必须遵守下方规范，否则会污染检索。
+`metadata-checker` 解析低代码平台的页面、数据表、数据流、报表、看板、门户和脚本，构建跨文件血缘图，供 CLI 和 stdio 服务查询。
 
-## 为什么单开一个目录
+> 分析基线：`main` @ `3a842b012d5eb43c22dae1f276b87913ae010256`。文档与源码冲突时以源码为准。
 
-`docs/` 下被跟踪的 Markdown 里，`archive/` 与 `ai-eval-runs/` 占大头（`ai-eval-runs/` 含评测答案键）。
-默认全量 Markdown 索引会把已归档的历史结论、评测答案键与当前事实混在一起召回，
-向量检索无法区分新旧。首版采用**显式白名单**：只有本目录 + `AGENTS.md` + `SKILL.md` 入库。
+```bash
+cargo build --release
+./target/release/metadata-checker --project-dir /path/to/project --project-ref my_project --build-graph
+./target/release/metadata-checker --project-dir /path/to/project --project-ref my_project --find orders
+```
 
-## 写文档规则
+## 目录
 
-| 规则 | 说明 |
-|------|------|
-| 状态分层 | 每个主题必须分「当前实现 / 已批准计划 / 已知缺陷 / 历史状态」四节，缺节写「无」 |
-| 源码依据 | 每条调用链结论必须带 `src/xxx.rs:NNN` 与分析 SHA；无源码依据标「未知」 |
-| 自包含 | 每个小节自带状态与限制，不依赖前文（分块会切断上下文，限定语不能与描述分离） |
-| 否定结论 | 「尚未实现」「未接入」「不代表验收」必须写在描述同一小节内 |
-| 显式问答 | 关键结论另配一句「问 X 吗？答：不是/没有」——限定语散在描述句里时，空上下文 agent 会答「未知」而不敢下结论（第 2 轮实测 ⚠C5/C6/C7） |
-| 文首速查 | 高频问题在文首放一块自包含速查；文首分块最容易被 top-k 命中，放正文中间会被 `chunkSize` 切断（第 2 轮实测 A1/A3/B1） |
-| 表格瘦身 | 表格列数压到最少，超过 5 列时合并列，避免被分块劈开 |
-| 脱敏 | 不含真实凭据、内网域名、本机绝对路径 |
+| 页面 | 内容 |
+|---|---|
+| [1. 项目概览与架构](01-overview-architecture.md) | 系统边界、总体架构图、Cargo 特性与模块地图 |
+| [2. 扫描与血缘流水线](02-scanner-lineage.md) | 支持的文件类型、解析与引用解析、节点和边类型 |
+| [3. 存储与候选代次生命周期](03-storage-generations.md) | redb 与 Grafeo、候选代次提交与重开、已知缺陷 |
+| [4. CLI 与运行时查询](04-cli-runtime-query.md) | 命令参数、默认图库、查询与影响分析、GQL、stdio、远端会话 |
+| [5. 验证与故障矩阵测试](05-verification-testing.md) | Rust 工具链、测试套件、故障注入与 CI |
 
-## 验收（验收集**不在本目录**）
+## 当前要点
 
-验收集在 [`docs/knowledge-acceptance/`](../knowledge-acceptance/)，**故意不被索引**：
-问题 + 期望答案 + 实测记录若入库，检索命中就是「用答案验答案」，验收结论没有意义。
-本目录内不得放验收问题或答案键。
+- 默认图库是 `<project-dir>/.metadata-checker.graphdb`，使用 redb。要使用 Grafeo，显式传入 `--graph-db-path <名称>.grafeo` 和 `--project-ref <项目>`。
+- 项目扫描读取 `.spg`、`.tbl`、`.dash`、`.rpt`、`.tpg`、`.mpg`；绑定项目时还读取 `*.action.ts` 和 `custom.ts`。
+- 已知运行时缺口见 [存储与候选代次](03-storage-generations.md#38-已知缺陷)：[#85](https://cnb.cool/wu2305/metadata-checker/-/issues/85) 和 [#60](https://cnb.cool/wu2305/metadata-checker/-/issues/60)。
+- 需要 Rust 1.100 或更高版本。
 
-- 验收问题集：[knowledge-acceptance-questions.md](../knowledge-acceptance/knowledge-acceptance-questions.md)
-  （32 题：24 道固定题 + 8 道改写/新题，含 8 条反误导题）
-- **术语口径**：题目参与过语料修正后即为**回归题**，结果只能作为回归证据；
-  只有「提问前冻结、未参与修正」的题目结果才可称为验收。本目录与验收目录均不得
-  把回归结果写成「验收通过」
-- 流程：重建索引后由**空上下文 agent** 逐题用**原始问法**查询，记录 top chunk 与
-  **agent 原话回答**（只记命中不算通过），判定对/部分对/错/编造
-- 第 1 轮结论已作废：当时问题集在索引内造成自我验证，且未保存 agent 回答
-- 第 2 轮是固定题多次调优后的历史自报，缺少完整请求与响应，不能作为独立验收。
-  新验收须保存逐题完整证据并加入提前冻结的改写题，详见不入库的验收目录。
-- 检索统一用 `--top-k 5`。历史运行曾观察到改变 top-k 后召回集合不同；
-  不应把一次低 top-k 漏召回推广为平台恒定行为，也不能仅凭高分判答案正确。
+## 扩展阅读
 
-## 索引配置
+以下目录不进入 CNB 知识库索引：
 
-见 `.cnb.yml` 的 `.knowledge_base_ci`：显式 `include` 白名单（本目录 + `AGENTS.md` + `SKILL.md`）、
-`exclude` 兜底 `docs/ai-eval-runs/**` / `docs/archive/**` / `docs/knowledge-acceptance/**`、
-`issueSyncEnabled: false`、`ignoreProcessFailures: false`。
+- [docs/README.md](../README.md)：全部文档、里程碑与协作规范的入口
+- [docs/reference/graph-schema.md](../reference/graph-schema.md)：由代码生成的完整图 Schema
+- [docs/governance/correctness.md](../governance/correctness.md)：图与查询的正确性原则
+
+## CNB 知识库索引与维护
+
+`.cnb.yml` 的 `.knowledge_base_ci` 在 `main.push` 时更新知识库。`include` 白名单为本目录的 `docs/knowledge/**/*.md`、`AGENTS.md` 和 `SKILL.md`；`exclude` 兜底排除 `docs/ai-eval-runs/**`、`docs/archive/**` 和 `docs/knowledge-acceptance/**`。源码和 Issue 不会被这条流水线索引。
+
+CNB 的 CodeWiki 自动生成内容可以直接写入同一个知识库，绕过上述白名单。不要用自动生成内容替代这里的人工维护文档（[#30](https://cnb.cool/wu2305/metadata-checker/-/issues/30)）。如果索引混入了白名单之外的内容，需要在合并后对固定的 `main` 提交执行一次 `forceRebuild: true`。强制重建会先删除整个知识库；完成后确认只召回白名单文档。常驻配置保持 `forceRebuild: false`。具体步骤见不入库的 [CNB 知识库强制重建](../runbooks/cnb-knowledge-base-rebuild.md)。
+
+维护本目录时遵守：
+
+- 每页标注分析基线 SHA，使用源码路径和符号名说明调用链；关键位置可附行号。
+- 每页区分当前实现、已批准计划、已知缺陷和历史状态。限制条件与所描述的行为写在同一小节，因为知识库按 `chunkSize: 1200`、`chunkOverlap: 150` 分块。
+- 不写入验收问题、评测答案、凭据、内网域名或本机绝对路径。
+- 表格不超过 5 列。
+- 行为变更时同步更新对应页面。
+
+验收问题集单独放在不入库的 [docs/knowledge-acceptance/](../knowledge-acceptance/README.md)。重建索引后，由看不到仓库文件的空上下文 agent 按其中的流程检查检索结果；参与过语料修正的题目只能作为回归证据。

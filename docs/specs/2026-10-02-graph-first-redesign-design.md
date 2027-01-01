@@ -3,7 +3,7 @@
 > 状态：**draft**（待用户批准；批准前不写实现代码，不删任何现有功能）
 > 里程碑：[M59](../milestones/performance/m59-grafeo-backend-migration.md)（active）之后的方向；与其承接账本并行，不改 M59 范围
 > 上游：[图 Schema 契约与图内事实设计](2026-10-02-graph-schema-contract-design.md)（PR #4，本文是它的上位框架；其 S1–S5 在 §6 被重新编号归位）、
-> [Grafeo 后端迁移设计](2026-09-05-grafeo-backend-migration-design.md)、[`--gql` 现状](../knowledge/topic-grafeo-gql.md)
+> [Grafeo 后端迁移设计](2026-09-05-grafeo-backend-migration-design.md)、[`--gql` 现状](../knowledge/04-cli-runtime-query.md)
 > 方向来源：2026-10-02 用户——「LLM 可以直接查 Grafeo，这个工具的功能可以大幅改变、重新判断」
 > 范围：`.fapp`、`.meta`、`.wfl` 三类文件不在本文考虑内，也不解析（用户，2026-10-03）
 > 不做什么：不删除任何现有命令；**本文档 PR 不引入依赖**（阶段 5 的 oxc 在各自的实现 PR 里引入，并按 AGENTS.md 记录二进制体积变化）
