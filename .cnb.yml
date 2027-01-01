@@ -1687,8 +1687,10 @@ main:
   # 建议与 api_trigger 一并挂在 $ 兜底分支下（M58 等既有 api_trigger 同此位置）。
   web_trigger_github_sync_from:
     - *github_sync_from_ci
+  # 所有项目共用一份 CI 配额，因此移除 PR 自动触发的 CI；
+  # 原有检查改为通过 API trigger 按需运行，日常验证在 CNB 远程开发工作区中进行。
+  api_trigger_pr_fast_ci: *pr_fast_ci
 
 "**":
   push:
     - *rust_ci_branch_push
-  pull_request: *pr_fast_ci
